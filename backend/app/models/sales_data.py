@@ -28,11 +28,12 @@ class SalesData(Base):
     sku: Mapped[str] = mapped_column(String(100), nullable=True)
 
     # Metrics
-    units_ordered: Mapped[int] = mapped_column(Integer, default=0)
-    units_ordered_b2b: Mapped[int] = mapped_column(Integer, default=0)
-    ordered_product_sales: Mapped[Decimal] = mapped_column(Numeric(12, 2), default=0)
-    ordered_product_sales_b2b: Mapped[Decimal] = mapped_column(Numeric(12, 2), default=0)
-    total_order_items: Mapped[int] = mapped_column(Integer, default=0)
+    # Sourcing-only Vendor reports expose shipped metrics but omit ordered metrics.
+    units_ordered: Mapped[int | None] = mapped_column(Integer, default=0)
+    units_ordered_b2b: Mapped[int | None] = mapped_column(Integer, default=0)
+    ordered_product_sales: Mapped[Decimal | None] = mapped_column(Numeric(12, 2), default=0)
+    ordered_product_sales_b2b: Mapped[Decimal | None] = mapped_column(Numeric(12, 2), default=0)
+    total_order_items: Mapped[int | None] = mapped_column(Integer, default=0)
 
     # Vendor-only sell-through (SOURCING view, matches Vendor Central "Ricavi
     # spediti"); null for sellers and not-yet-resynced rows. Displayed revenue
