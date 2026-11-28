@@ -22,6 +22,8 @@ Una sezione senza dati ha comunque la sua slide, con il messaggio «Nessun dato 
 
 Da **Performance**, nel riquadro **Report trimestrale**: scegli anno, trimestre, lingua (italiano o inglese) e almeno un account; ogni account è un paese. I filtri facoltativi sono **Brand**, **Categoria** e un elenco di **ASIN** (fino a 500, uno per riga o separati da virgola). Con **Genera report trimestrale** scarichi il file. Anche la Dashboard ha ora i filtri per brand e categoria.
 
+Per proiettare i risultati con il cliente sotto alias, attiva **Modalità presentazione**. Il file con suffisso `-presentation.pptx` contiene quattro slide con periodo e paesi, KPI e copertura dati, andamento mensile e totali del catalogo. I filtri selezionati si applicano ai dati aggregati. I nomi dei clienti e gli identificativi dei prodotti sono esclusi dal file.
+
 ## Programmarlo
 
 Nei report programmati scegli la frequenza **Trimestrale**: il report parte il primo giorno di ogni trimestre all'ora impostata e riguarda il trimestre appena concluso, per gli account scelti o per tutti. Il report trimestrale non si combina con gli altri report. L'invio via e-mail segue le stesse regole degli altri report programmati (vedi Report via e-mail).

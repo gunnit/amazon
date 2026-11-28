@@ -87,6 +87,8 @@ const en: Record<string, string> = {
   'quarterlyReport.asins': 'ASINs (optional)',
   'quarterlyReport.asinsPlaceholder': 'One ASIN per line, or comma separated',
   'quarterlyReport.asinsHint': '{n} of {max} ASINs',
+  'quarterlyReport.presentationMode': 'Presentation mode',
+  'quarterlyReport.presentationHint': 'Export only aggregate KPIs, trends and catalogue totals. Account and product identifiers are omitted.',
   'quarterlyReport.generate': 'Generate quarterly report',
   'quarterlyReport.generating': 'Generating...',
   'quarterlyReport.ready': 'Quarterly report ready',

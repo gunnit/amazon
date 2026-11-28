@@ -449,12 +449,21 @@ export const reportsApi = {
     category?: string
     asins?: string[]
     language: 'it' | 'en'
-  }): Promise<Blob> => {
+    presentation_mode?: boolean
+  }): Promise<{ blob: Blob; filename: string }> => {
     // Data, insights (possibly an AI call) and the deck are built in one request.
     const response = await withJsonError(
       api.post('/reports/quarterly', data, { responseType: 'blob', timeout: LONG_TIMEOUT_MS })
     )
-    return response.data
+    const suffix = data.presentation_mode ? '-presentation' : ''
+    const filename = `report-trimestrale-${data.year}-Q${data.quarter}${suffix}.pptx`
+    if (data.presentation_mode) {
+      // An older API can ignore the new flag and return the full identified report.
+      const disposition = String(response.headers['content-disposition'] ?? '')
+      const serverFilename = disposition.match(/(?:^|;)\s*filename="([^"]+)"/i)?.[1]
+      if (serverFilename !== filename) throw new Error('Quarterly presentation export unconfirmed')
+    }
+    return { blob: response.data, filename }
   },
 
   downloadScheduleRun: async (runId: string): Promise<Blob> => {

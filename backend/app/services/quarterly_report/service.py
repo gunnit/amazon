@@ -10,13 +10,15 @@ from app.services.quarterly_report.insights import build_insights
 PPTX_CONTENT_TYPE = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
 
 
-def quarterly_filename(year: int, quarter: int) -> str:
-    return f"report-trimestrale-{year}-Q{quarter}.pptx"
+def quarterly_filename(year: int, quarter: int, *, presentation_mode: bool = False) -> str:
+    suffix = "-presentation" if presentation_mode else ""
+    return f"report-trimestrale-{year}-Q{quarter}{suffix}.pptx"
 
 
 def _render(data) -> bytes:
     # build_insights may call Anthropic synchronously; keep it off the event loop.
-    return build_quarterly_deck(data, build_insights(data))
+    insights = [] if data.scope.presentation_mode else build_insights(data)
+    return build_quarterly_deck(data, insights)
 
 
 async def generate_quarterly_deck(db, scope: QuarterScope) -> bytes:
