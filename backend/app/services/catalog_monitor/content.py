@@ -58,6 +58,7 @@ class ListingContent:
     has_video: Optional[bool] = None
     aplus_module_count: Optional[int] = None
     aplus_available: bool = False
+    aplus_snapshot: Optional[dict] = None
     attributes: dict = field(default_factory=dict)
     product_type: Optional[str] = None
     classification_path: list[str] = field(default_factory=list)
@@ -214,9 +215,9 @@ def merge_listing(content: ListingContent, listing_payload: dict) -> ListingCont
 
 
 def with_aplus(
-    content: ListingContent, module_count: Optional[int], available: bool
+    content: ListingContent, module_count: Optional[int], available: bool, snapshot: Optional[dict] = None
 ) -> ListingContent:
-    return replace(content, aplus_module_count=module_count, aplus_available=available)
+    return replace(content, aplus_module_count=module_count, aplus_available=available, aplus_snapshot=snapshot)
 
 
 def carry_forward(
@@ -251,12 +252,17 @@ def carry_forward(
             result,
             aplus_available=previous.aplus_available,
             aplus_module_count=previous.aplus_module_count,
+            aplus_snapshot=previous.aplus_snapshot,
         )
     return result
 
 
 def content_to_dict(content: ListingContent) -> dict:
-    return asdict(content)
+    data = asdict(content)
+    # Preserve hashes of unobserved A+ and historical count-only versions.
+    if data["aplus_snapshot"] is None:
+        del data["aplus_snapshot"]
+    return data
 
 
 def content_from_dict(data: dict) -> ListingContent:
@@ -269,6 +275,11 @@ def content_from_dict(data: dict) -> ListingContent:
 def content_hash(content: ListingContent) -> str:
     """sha256 of canonical JSON, excluding listing status and issues."""
     data = content_to_dict(content)
+    if content.aplus_snapshot is not None:
+        # Page boundaries in the publish-record API can shift on an unchanged
+        # ASIN. Only old, count-only versions need the first-page counter.
+        data.pop("aplus_module_count")
+        data["aplus_snapshot"].pop("publish_record_count", None)
     for key in _HASH_EXCLUDED:
         data.pop(key, None)
     canonical = json.dumps(data, sort_keys=True, separators=(",", ":"), ensure_ascii=False)

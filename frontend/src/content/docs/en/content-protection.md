@@ -13,7 +13,7 @@ Both actions are for **administrators** only. Check that the live content really
 
 ## The daily comparison
 
-With the nightly scan (05:00 UTC, when the platform administrator has enabled it) or with **Start scan** the tool compares title, bullet points (text and order), description, images (replaced, missing, reordered), A+ content (missing or a different number of modules) and attributes. Prices, offers and stock are not compared.
+With the nightly scan (05:00 UTC, when the platform administrator has enabled it) or with **Start scan** the tool compares title, bullet points (text and order), description, images (replaced, missing, reordered), A+ content and attributes. For A+, approve a scan that read the published documents. Later scans can then detect edits to text or images and changes in module order, even when the module count stays the same. An incomplete A+ read keeps the last observation and any open alert.
 
 Each difference becomes a change to review, with its type: **Modified**, **Removed**, **Added**, **Reordered**. The statuses are:
 

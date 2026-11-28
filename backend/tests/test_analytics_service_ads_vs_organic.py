@@ -55,6 +55,7 @@ advertising_module.AdvertisingCampaign = _TableProxy(
     "advertising_campaigns",
     "id",
     "account_id",
+    "campaign_type",
 )
 advertising_module.AdvertisingMetrics = _TableProxy(
     "advertising_metrics",
@@ -62,10 +63,13 @@ advertising_module.AdvertisingMetrics = _TableProxy(
     "date",
     "attributed_sales_7d",
     "cost",
+    "clicks",
+    "impressions",
 )
 advertising_module.AdvertisingMetricsByAsin = _TableProxy(
     "advertising_metrics_by_asin",
     "account_id",
+    "campaign_id",
     "asin",
     "date",
     "cost",
@@ -197,7 +201,7 @@ def _coverage_row(ads_from=None, ads_until=None):
 
 
 def _period_coverage_row(current_days=0, previous_days=0):
-    return SimpleNamespace(current_days=current_days, previous_days=previous_days)
+    return SimpleNamespace(current_days=current_days, previous_days=previous_days, current_gaps=0, previous_gaps=0)
 
 
 def _asin_row(asin: str, title: str, total_sales: float):
@@ -499,23 +503,26 @@ async def test_get_ads_vs_organic_keeps_zero_for_an_unadvertised_asin_with_repor
 async def test_ads_coverage_counts_distinct_scoped_account_days_using_the_matching_report_source():
     engine = create_engine("sqlite://")
     with engine.begin() as connection:
-        connection.exec_driver_sql("CREATE TABLE advertising_campaigns (id TEXT, account_id TEXT)")
-        connection.exec_driver_sql("CREATE TABLE advertising_metrics (campaign_id TEXT, date TEXT)")
+        connection.exec_driver_sql("CREATE TABLE advertising_campaigns (id TEXT, account_id TEXT, campaign_type TEXT)")
+        connection.exec_driver_sql("CREATE TABLE advertising_metrics (campaign_id TEXT, date TEXT, impressions INT, "
+                                   "clicks INT, cost REAL, attributed_sales_7d REAL)")
         connection.exec_driver_sql(
-            "CREATE TABLE advertising_metrics_by_asin (account_id TEXT, asin TEXT, date TEXT)"
+            "CREATE TABLE advertising_metrics_by_asin (account_id TEXT, asin TEXT, date TEXT, campaign_id TEXT)"
         )
         connection.exec_driver_sql(
-            "INSERT INTO advertising_campaigns VALUES ('1', 'a'), ('2', 'a'), ('3', 'b'), ('4', 'other')"
+            "INSERT INTO advertising_campaigns VALUES ('1','a','sponsoredProducts'), ('2','a','sponsoredDisplay'), "
+            "('3','b','sponsoredProducts'), ('4','other','sponsoredBrands')"
         )
         connection.exec_driver_sql(
-            "INSERT INTO advertising_metrics VALUES (?, ?)",
+            "INSERT INTO advertising_metrics (campaign_id, date) VALUES (?, ?)",
             [("1", f"2026-08-{day:02}") for day in range(1, 7)]
             + [("3", f"2026-08-{day:02}") for day in (1, 2, 3, 4, 6)]
             + [("2", "2026-08-04"), ("4", "2026-08-05"), ("3", "2026-08-07")],
         )
         connection.exec_driver_sql(
-            "INSERT INTO advertising_metrics_by_asin VALUES (?, ?, ?)",
-            [(account, "B0OTHER", f"2026-08-{day:02}") for account in ("a", "b") for day in range(4, 7)],
+            "INSERT INTO advertising_metrics_by_asin VALUES (?, ?, ?, ?)",
+            [(account, "B0OTHER", f"2026-08-{day:02}", campaign)
+             for account, campaign in (("a","1"), ("b","3")) for day in range(4, 7)],
         )
 
         async def execute(query):
@@ -528,6 +535,14 @@ async def test_ads_coverage_counts_distinct_scoped_account_days_using_the_matchi
         assert await service._ads_period_coverage(accounts, start, end, previous_start, by_asin=False) == (
             "partial", "full",
         )
+        assert await service._ads_period_coverage(accounts, start, end, previous_start, by_asin=True) == (
+            "full", "none",
+        )
+        connection.exec_driver_sql("UPDATE advertising_metrics SET impressions=42 WHERE campaign_id='2'")
+        assert await service._ads_period_coverage(accounts, start, end, previous_start, by_asin=True) == (
+            "partial", "none",
+        )
+        connection.exec_driver_sql("INSERT INTO advertising_metrics_by_asin VALUES ('a','B0SD','2026-08-04','2')")
         assert await service._ads_period_coverage(accounts, start, end, previous_start, by_asin=True) == (
             "full", "none",
         )

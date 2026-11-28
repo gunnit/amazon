@@ -11,6 +11,7 @@ import time
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import delete, func, or_, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 
 from app.models.amazon_account import AmazonAccount, SyncStatus
 from app.models.advertising import AdvertisingCampaign, AdvertisingMetrics, AdvertisingMetricsByAsin
@@ -79,6 +80,12 @@ SELLER_BACKFILL_MAX_WINDOW_ATTEMPTS = 3
 # lookback per ad product (days back from today).
 ADS_REPORT_MAX_WINDOW_DAYS = 31
 ADS_LOOKBACK_DAYS = {"sp": 95, "sb": 60, "sd": 65}
+ADS_REPORTS_BY_PRODUCT = {
+    "sp": ["sp_campaigns", "sp_advertised_product", "sp_keyword_targeting"],
+    "sb": ["sb_campaigns", "sb_keyword_targeting"],
+    "sd": ["sd_campaigns", "sd_advertised_product"],
+}
+ADS_CAMPAIGN_TYPES = {"sp": "sponsoredProducts", "sb": "sponsoredBrands", "sd": "sponsoredDisplay"}
 
 
 def _day_windows(
@@ -2291,7 +2298,7 @@ class DataExtractionService:
         """Insert or update ASIN-level advertising metrics."""
         stmt = pg_insert(AdvertisingMetricsByAsin).values(**values)
         stmt = stmt.on_conflict_do_update(
-            constraint="uq_ad_asin_metrics_campaign_asin_date",
+            index_elements=["campaign_id", "asin", "date"],
             set_={
                 "account_id": stmt.excluded.account_id,
                 "impressions": stmt.excluded.impressions,
@@ -2324,6 +2331,7 @@ class DataExtractionService:
         here; the caller decides whether they are fatal."""
         total = 0
         failed: list[str] = []
+        reports = []
         for report_type in report_types:
             try:
                 report_id = client.request_report(
@@ -2331,40 +2339,45 @@ class DataExtractionService:
                     report_type=report_type,
                     date_range=(start_date, end_date),
                 )
-                if report_type in {"sp_advertised_product", "sp_keyword_targeting"}:
-                    total += await self._process_sp_breakdown_report(
-                        client, profile_id, report_type, report_id, account, campaign_id_map,
-                    )
-                else:
-                    total += await self._process_campaign_report(
-                        client, profile_id, report_type, report_id, account, campaign_id_map,
-                    )
+                reports.append((report_type, client.download_report(profile_id=profile_id, report_id=report_id)))
             except AmazonAPIError as exc:
                 logger.warning(
                     "Advertising report %s (%s..%s) failed for %s: %s",
                     report_type, start_date, end_date, account.account_name, exc,
                 )
                 failed.append(report_type)
+
+        # Finish all network polling before acquiring a snapshot replacement lock.
+        for report_type, payload in reports:
+            report_campaigns = campaign_id_map.copy()
+            try:
+                async with self.db.begin_nested():
+                    if report_type.endswith("_campaigns"):
+                        count = await self._process_campaign_report(report_type, payload, account, report_campaigns)
+                    else:
+                        count = await self._process_breakdown_report(
+                            report_type, payload, account, report_campaigns, start_date, end_date,
+                        )
+            except (AmazonAPIError, SQLAlchemyError) as exc:
+                if isinstance(exc, DBAPIError) and exc.connection_invalidated:
+                    raise
+                logger.warning("Could not store %s (%s..%s) for account %s: %s",
+                               report_type, start_date, end_date, account.id, type(exc).__name__)
+                failed.append(report_type)
+                continue
+            campaign_id_map.update(report_campaigns)
+            total += count
         return total, failed
 
     async def _process_campaign_report(
         self,
-        client,
-        profile_id: str,
         report_type: str,
-        report_id: str,
+        report_payload: Any,
         account: AmazonAccount,
         campaign_id_map: dict[str, UUID],
     ) -> int:
         """Download and process a campaign-level report. Returns count of metric rows."""
-        campaign_type_by_report = {
-            "sp_campaigns": "sponsoredProducts",
-            "sb_campaigns": "sponsoredBrands",
-            "sd_campaigns": "sponsoredDisplay",
-        }
-        campaign_type = campaign_type_by_report.get(report_type, "sponsoredProducts")
-
-        report_payload = client.download_report(profile_id=profile_id, report_id=report_id)
+        campaign_type = ADS_CAMPAIGN_TYPES[report_type.split("_", 1)[0]]
 
         metric_count = 0
         for row in self._extract_report_rows(report_payload):
@@ -2435,28 +2448,58 @@ class DataExtractionService:
 
         return metric_count
 
-    async def _process_sp_breakdown_report(
+    async def _process_breakdown_report(
         self,
-        client,
-        profile_id: str,
         report_type: str,
-        report_id: str,
+        report_payload: Any,
         account: AmazonAccount,
         campaign_id_map: dict[str, UUID],
+        start_date: date,
+        end_date: date,
     ) -> int:
         """Combine advertised products or targeted keywords across a campaign's ad groups."""
-        report_payload = client.download_report(profile_id=profile_id, report_id=report_id)
-        by_keyword = report_type == "sp_keyword_targeting"
+        from app.models.advertising import AdvertisingKeywordMetrics
+
+        product, breakdown = report_type.split("_", 1)
+        by_keyword = breakdown == "keyword_targeting"
+        keyword_field = "keywordText" if product == "sb" else "keyword"
+        asin_field = "promotedAsin" if product == "sd" else "advertisedAsin"
+        orders_field = "purchases7d" if product == "sp" else "purchases"
+        sales_field = "sales7d" if product == "sp" else "sales"
+        units_field = "unitsSoldClicks7d" if product == "sp" else "unitsSold"
         grouped: dict[tuple, dict[str, Any]] = {}
-        for row in self._extract_report_rows(report_payload):
+        rows = self._extract_report_rows(report_payload)
+        if product != "sp":
+            if not isinstance(report_payload, list):
+                raise AmazonAPIError(f"{report_type} did not return the expected list of daily rows",
+                                     error_code="INCOMPLETE_ADS_REPORT")
+            if not rows:
+                return 0
+            dimension_fields = (keyword_field, "matchType") if by_keyword else (asin_field,)
+            required = (*dimension_fields, "impressions", "clicks", "cost", sales_field, units_field)
+            for row in rows:
+                if not isinstance(row, dict) or any(not str(row.get(f, "")).strip() or row.get(f) is None for f in required):
+                    raise AmazonAPIError(f"{report_type} returned an incomplete row", error_code="INCOMPLETE_ADS_REPORT")
+                day = self._extract_report_date(row)
+                if not self._normalize_campaign_id(row) or day is None or not start_date <= day <= end_date:
+                    raise AmazonAPIError(f"{report_type} row has an invalid campaign or date",
+                                         error_code="INCOMPLETE_ADS_REPORT")
+            # Account and ad product scope every replacement. Overlapping app
+            # syncs serialize in PostgreSQL; SQLite already serializes writers.
+            if self.db.get_bind().dialect.name == "postgresql":
+                await self.db.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:scope, 0))"),
+                                      {"scope": f"ads-breakdown:{account.id}:{product}"})
+        for row in rows:
             if by_keyword:
-                keyword = (row.get("keyword") or "").strip()
+                keyword = (row.get(keyword_field) or "").strip()
                 match_type = (row.get("matchType") or "").upper()
                 if not keyword or match_type not in {"BROAD", "PHRASE", "EXACT"}:
                     continue
                 dimension = {"keyword": keyword, "match_type": match_type}
             else:
-                asin = row.get("advertisedAsin") or row.get("asin")
+                asin = row.get(asin_field)
+                if not asin and product == "sp":
+                    asin = row.get("asin")  # Older Sponsored Products exports.
                 if not asin:
                     continue
                 dimension = {"asin": asin}
@@ -2468,7 +2511,6 @@ class DataExtractionService:
             external_campaign_id = self._normalize_campaign_id(row)
             if not external_campaign_id:
                 continue
-
             internal_campaign_id = campaign_id_map.get(external_campaign_id)
             if internal_campaign_id is None:
                 internal_campaign_id = await self._upsert_advertising_campaign(
@@ -2476,7 +2518,7 @@ class DataExtractionService:
                     {
                         "campaignId": external_campaign_id,
                         "campaignName": row.get("campaignName") or row.get("name"),
-                        "campaignType": "sponsoredProducts",
+                        "campaignType": ADS_CAMPAIGN_TYPES[product],
                         "campaignStatus": row.get("campaignStatus") or row.get("state"),
                     },
                 )
@@ -2494,16 +2536,29 @@ class DataExtractionService:
             metrics["impressions"] += self._int_value(row.get("impressions"))
             metrics["clicks"] += self._int_value(row.get("clicks"))
             metrics["cost"] += self._decimal(row.get("cost"))
-            metrics["attributed_sales_7d"] += self._decimal(row.get("sales7d"))
-            metrics["attributed_units_ordered_7d"] += self._int_value(row.get("unitsSoldClicks7d"))
-            if row.get("purchases7d") in (None, ""):
+            # The legacy column names also store native SB/SD attribution, as in campaign totals.
+            metrics["attributed_sales_7d"] += self._decimal(row.get(sales_field))
+            metrics["attributed_units_ordered_7d"] += self._int_value(row.get(units_field))
+            if row.get(orders_field) in (None, ""):
                 metrics["attributed_orders"] = None
             elif metrics["attributed_orders"] is not None:
-                metrics["attributed_orders"] += self._int_value(row["purchases7d"])
+                metrics["attributed_orders"] += self._int_value(row[orders_field])
+
+        if grouped and product != "sp":
+            # A complete populated report replaces the entire account/format/date
+            # snapshot, including grains withdrawn by Amazon after reattribution.
+            # An empty report provides no affirmative evidence to clear old rows.
+            model = AdvertisingKeywordMetrics if by_keyword else AdvertisingMetricsByAsin
+            campaigns = select(AdvertisingCampaign.id).where(
+                AdvertisingCampaign.account_id == account.id,
+                func.lower(func.replace(AdvertisingCampaign.campaign_type, "_", "")).in_(
+                    [product, ADS_CAMPAIGN_TYPES[product].lower()]),
+            )
+            await self.db.execute(delete(model).where(
+                model.campaign_id.in_(campaigns), model.date.between(start_date, end_date),
+            ))
 
         if by_keyword:
-            from app.models.advertising import AdvertisingKeywordMetrics
-
             rows = list(grouped.values())
             for start in range(0, len(rows), 500):
                 stmt = pg_insert(AdvertisingKeywordMetrics).values(rows[start:start + 500])
@@ -2560,7 +2615,7 @@ class DataExtractionService:
         if start_date is None:
             start_date = end_date - timedelta(days=6)
 
-        report_types = ["sp_campaigns", "sb_campaigns", "sd_campaigns", "sp_advertised_product", "sp_keyword_targeting"]
+        report_types = [report for reports in ADS_REPORTS_BY_PRODUCT.values() for report in reports]
         try:
             campaigns = client.list_campaigns(profile_id)
             await self._sync_advertising_campaigns(account, campaigns)
@@ -2623,11 +2678,6 @@ class DataExtractionService:
                 return 0
             raise
 
-        report_types_by_product = {
-            "sp": ["sp_campaigns", "sp_advertised_product", "sp_keyword_targeting"],
-            "sb": ["sb_campaigns"],
-            "sd": ["sd_campaigns"],
-        }
         total = 0
         windows_failed = 0
         try:
@@ -2637,7 +2687,7 @@ class DataExtractionService:
             campaign_id_map = await self._campaign_ids_by_external_id(account)
 
             end_date = date.today() - timedelta(days=1)
-            for product, report_types in report_types_by_product.items():
+            for product, report_types in ADS_REPORTS_BY_PRODUCT.items():
                 # ponytail: -1 keeps the oldest window inside the retention limit
                 # even if Amazon counts it exclusive of today
                 start_date = date.today() - timedelta(days=ADS_LOOKBACK_DAYS[product] - 1)

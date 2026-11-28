@@ -13,6 +13,8 @@ from decimal import Decimal
 from typing import Optional, List, Dict, Any
 from urllib.parse import quote, unquote
 
+from app.core.amazon.aplus import summarize_aplus_documents
+
 try:
     from sp_api.base import (
         Marketplaces,
@@ -1589,14 +1591,17 @@ class SPAPIClient:
         while True:
             payload = api.search_content_publish_records(**params).payload or {}
             records = payload.get("publishRecordList")
-            if not isinstance(records, list):
+            if payload.get("warnings") or not isinstance(records, list):
                 raise ValueError("Amazon did not return A+ publish records.")
             if first_page_count is None:
                 first_page_count = len(records)
             for record in records:
                 if record.get("asin") != asin or record.get("marketplaceId") != marketplace_id:
                     raise ValueError("Unexpected ASIN or marketplace in A+ publish records.")
-                keys.add(record["contentReferenceKey"])
+                key = record.get("contentReferenceKey")
+                if not isinstance(key, str) or not key:
+                    raise ValueError("Amazon returned an A+ record without a document reference.")
+                keys.add(key)
             token = payload.get("nextPageToken")
             if not token:
                 break
@@ -1605,37 +1610,21 @@ class SPAPIClient:
             seen_tokens.add(token)
             params = {"pageToken": token}
 
-        best_modules = []
-        for key in sorted(keys):
-            payload = api.get_content_document(
-                key, marketplaceId=marketplace_id, includedDataSet="CONTENTS",
-            ).payload or {}
-            modules = (payload.get("contentRecord", {}).get("contentDocument") or {}).get("contentModuleList")
-            if not isinstance(modules, list):
-                raise ValueError("Amazon did not return the requested A+ modules.")
-            if len(modules) > len(best_modules):
-                best_modules = modules
+        def published_documents():
+            for key in sorted(keys):
+                payload = api.get_content_document(
+                    key, marketplaceId=marketplace_id, includedDataSet="CONTENTS,METADATA",
+                ).payload or {}
+                record = payload.get("contentRecord") or {}
+                metadata = record.get("contentMetadata") or {}
+                # An edit can return the newest draft while the previous revision
+                # is still published under this same key. It cannot be compared.
+                if (payload.get("warnings") or record.get("contentReferenceKey") != key
+                        or metadata.get("status") != "APPROVED" or metadata.get("marketplaceId") != marketplace_id):
+                    raise ValueError("Amazon did not confirm the published A+ revision.")
+                yield record.get("contentDocument") or {}
 
-        def has_field(node, name):
-            if isinstance(node, list):
-                return any(has_field(value, name) for value in node)
-            if isinstance(node, dict):
-                return any((key == name and bool(value)) or has_field(value, name)
-                           for key, value in node.items())
-            return False
-
-        return {
-            "has_aplus_content": bool(keys),
-            "aplus_module_count": len(best_modules),
-            "text_module_count": sum(has_field(module, "textList") or has_field(module, "value")
-                                     for module in best_modules),
-            "image_module_count": sum(has_field(module, "uploadDestinationId") for module in best_modules),
-            "comparison_module_count": sum("COMPARISON" in (module.get("contentModuleType") or "")
-                                           for module in best_modules),
-            "publish_record_count": first_page_count,
-            "aplus_source": "aplus_content_api",
-            "aplus_limitation": None if keys else "No A+ publish record visible to this account for this ASIN.",
-        }
+        return summarize_aplus_documents(published_documents(), first_page_count)
 
     def _extract_catalog_price_amount(self, payload: Any) -> Optional[Decimal]:
         """Extract a representative price from Catalog Items attributes."""

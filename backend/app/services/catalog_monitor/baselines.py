@@ -96,7 +96,9 @@ async def _accept_content_change(repo, anomaly: CatalogAnomaly, user_id) -> None
     elif name == "images":
         content = replace(content, images=_positional_images(list(live or []), content.images))
     elif name == "aplus":
-        content = replace(content, aplus_module_count=live)
+        snapshot = live if isinstance(live, dict) else None
+        count = snapshot["publish_record_count"] if snapshot is not None else live
+        content = replace(content, aplus_module_count=count, aplus_available=True, aplus_snapshot=snapshot)
     elif name.startswith("attribute:"):
         key = name.split(":", 1)[1]
         latest = (await repo.latest_versions(account_id, [asin])).get(asin)

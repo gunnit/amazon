@@ -4,7 +4,7 @@ from typing import List, Dict, Any, Optional
 from uuid import UUID
 from decimal import Decimal
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, func, cast, Date
+from sqlalchemy import and_, or_, select, func, cast, Date
 
 from app.models.amazon_account import AmazonAccount
 from app.models.sales_data import SalesData
@@ -359,14 +359,44 @@ class AnalyticsService:
         observed = report_days.where(
             account.in_(account_ids), report_date.between(previous_start, date_to)
         ).distinct().subquery()
-        row = (await self.db.execute(select(
+        summary = select(
             func.count().filter(observed.c.report_date >= date_from).label("current_days"),
             func.count().filter(observed.c.report_date < date_from).label("previous_days"),
-        ))).one()
+        )
+        if by_asin:
+            # Older imports may have SP product rows on a day whose active SD
+            # campaign still lacks its product report (or vice versa).
+            product_rows = AdvertisingMetricsByAsin
+            campaign_product_exists = select(product_rows.campaign_id).where(
+                product_rows.campaign_id == AdvertisingMetrics.campaign_id,
+                product_rows.date == AdvertisingMetrics.date,
+            ).exists()
+            missing = select(
+                AdvertisingCampaign.account_id, AdvertisingMetrics.date.label("day"),
+            ).join(AdvertisingMetrics, AdvertisingMetrics.campaign_id == AdvertisingCampaign.id).where(
+                AdvertisingCampaign.account_id.in_(account_ids),
+                AdvertisingMetrics.date.between(previous_start, date_to),
+                func.lower(func.replace(AdvertisingCampaign.campaign_type, "_", "")).in_(
+                    ["sp", "sd", "sponsoredproducts", "sponsoreddisplay"]
+                ),
+                or_(AdvertisingMetrics.impressions > 0, AdvertisingMetrics.clicks > 0,
+                    AdvertisingMetrics.cost > 0, AdvertisingMetrics.attributed_sales_7d > 0),
+                ~campaign_product_exists,
+            ).distinct().subquery()
+            summary = summary.select_from(observed.outerjoin(missing, and_(
+                missing.c.account_id == observed.c.account_id, missing.c.day == observed.c.report_date,
+            ))).add_columns(
+                func.count(missing.c.day).filter(observed.c.report_date >= date_from).label("current_gaps"),
+                func.count(missing.c.day).filter(observed.c.report_date < date_from).label("previous_gaps"),
+            )
+        row = (await self.db.execute(summary)).one()
 
         expected_days = len(set(account_ids)) * ((date_to - date_from).days + 1)
 
-        return self._coverage_status(row.current_days, expected_days), self._coverage_status(row.previous_days, expected_days)
+        return (
+            "partial" if by_asin and row.current_gaps else self._coverage_status(row.current_days, expected_days),
+            "partial" if by_asin and row.previous_gaps else self._coverage_status(row.previous_days, expected_days),
+        )
 
     @staticmethod
     def _coverage_status(observed_days: int, expected_days: int) -> str:
@@ -475,9 +505,9 @@ class AnalyticsService:
         attribution_notes: list[str] = []
         if asin:
             attribution_notes.append(
-                "Con il filtro ASIN le vendite pubblicitarie provengono dai report per prodotto sponsorizzato (solo Sponsored Products); Sponsored Brands e Display non sono incluse."
+                "Con il filtro ASIN le vendite pubblicitarie provengono dai report per prodotto di Sponsored Products e Sponsored Display disponibili nel periodo. Le campagne Sponsored Brands sono escluse."
                 if language == "it"
-                else "With an ASIN filter, ad sales come from Sponsored Products advertised-product reports (SP-only attribution); Sponsored Brands and Display are not included."
+                else "With an ASIN filter, ad sales come from the available Sponsored Products and Sponsored Display product reports for the period. Sponsored Brands campaigns are excluded."
             )
         attribution_notes.append(
             "Sponsored Products usa l’attribuzione a 7 giorni. Sponsored Brands e Display usano la finestra del proprio report. Le vendite attribuite possono superare il fatturato retail di un singolo giorno."
@@ -634,8 +664,7 @@ class AnalyticsService:
         """Per-bucket sales and ad sales for a single ASIN.
 
         Per-ASIN rows are daily for both account types, so a bucket is a plain
-        sum. Ad sales come from AdvertisingMetricsByAsin (Sponsored Products
-        advertised-product attribution)."""
+        sum. Ad sales come from the imported SP and SD advertised-product reports."""
         totals: Dict[date, Dict[str, float]] = {}
 
         def _slot(bucket_date: date) -> Dict[str, float]:

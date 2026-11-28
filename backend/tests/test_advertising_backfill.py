@@ -1,9 +1,13 @@
 """Advertising history backfill: window chunking and failure surfacing."""
 from datetime import date, timedelta
+from contextlib import asynccontextmanager, nullcontext
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.exc import IntegrityError
 
 from app.core.exceptions import AmazonAPIError
 from app.services.data_extraction import (
@@ -23,6 +27,9 @@ class FakeDb:
 
     async def flush(self):
         self.flushes += 1
+
+    def begin_nested(self):
+        return nullcontext()
 
 
 def _account(**overrides):
@@ -79,8 +86,8 @@ async def test_backfill_windows_respect_cap_and_lookback(monkeypatch):
 
     expected = {
         ("sp_campaigns", "sp_advertised_product", "sp_keyword_targeting"): "sp",
-        ("sb_campaigns",): "sb",
-        ("sd_campaigns",): "sd",
+        ("sb_campaigns", "sb_keyword_targeting"): "sb",
+        ("sd_campaigns", "sd_advertised_product"): "sd",
     }
     assert set(by_types) == set(expected)
     for report_types, product in expected.items():
@@ -145,11 +152,12 @@ async def test_sync_advertising_tolerates_partial_failures_and_defaults_window(m
     client = SimpleNamespace(
         list_campaigns=lambda _p: [],
         request_report=request_report,
+        download_report=lambda **_: [],
         close=lambda: None,
     )
     _prepare(service, monkeypatch, client=client)
 
-    async def fake_process_campaign(_client, _profile, _rt, _rid, _account, _map):
+    async def fake_process_campaign(_rt, _rows, _account, _map):
         return 3
 
     monkeypatch.setattr(service, "_process_campaign_report", fake_process_campaign)
@@ -159,3 +167,95 @@ async def test_sync_advertising_tolerates_partial_failures_and_defaults_window(m
     assert count == 3
     today = date.today()
     assert requested[0][1] == (today - timedelta(days=6), today)
+    assert {"sb_keyword_targeting", "sd_advertised_product"}.issubset({r[0] for r in requested})
+
+
+@pytest.mark.asyncio
+async def test_brands_keywords_and_display_products_import_and_restate_from_native_reports():
+    day = date(2026, 11, 9)
+    common = dict(date=day.isoformat(), impressions=100, clicks=10, cost="4.25", sales="20.50",
+                  purchases=2, unitsSold=3)
+    keyword = dict(common, campaignId="sb1", adGroupId="1", keywordText="desk", matchType="EXACT")
+    product = dict(common, campaignId="sd1", promotedAsin="PRODUCT01")
+    reports = {
+        "sb_keyword_targeting": [keyword, dict(keyword, adGroupId="2"),
+                                 dict(keyword, matchType="TARGETING_EXPRESSION", keywordText="asin=A")],
+        "sd_advertised_product": [product, dict(product, purchases=None)],
+    }
+    client = SimpleNamespace(
+        request_report=lambda **kwargs: kwargs["report_type"],
+        download_report=lambda **kwargs: reports[kwargs["report_id"]],
+    )
+    account = _account()
+    with create_engine("sqlite://").begin() as conn:
+        conn.exec_driver_sql("CREATE TABLE advertising_campaigns (id TEXT, account_id TEXT, campaign_type TEXT)")
+        # SQLite substitutes an integer rowid for PostgreSQL's partitioned product-row sequence.
+        conn.exec_driver_sql(
+            "CREATE TABLE advertising_metrics_by_asin (id INTEGER PRIMARY KEY, campaign_id TEXT, account_id TEXT, "
+            "date TEXT, asin TEXT, impressions INT, clicks INT, cost NUMERIC, attributed_sales_7d NUMERIC, "
+            "attributed_units_ordered_7d INT, attributed_orders INT, ctr NUMERIC, cpc NUMERIC, acos NUMERIC, "
+            "roas NUMERIC, created_at TEXT, UNIQUE (campaign_id, asin, date))"
+        )
+        conn.exec_driver_sql(
+            "CREATE TABLE advertising_keyword_metrics (campaign_id TEXT, date TEXT, keyword TEXT, match_type TEXT, "
+            "impressions INT, clicks INT, cost NUMERIC, attributed_sales_7d NUMERIC, "
+            "attributed_units_ordered_7d INT, attributed_orders INT, PRIMARY KEY (campaign_id,date,keyword,match_type))"
+        )
+        @asynccontextmanager
+        async def nested():
+            with conn.begin_nested():
+                yield
+
+        def make_campaign(owner, payload):
+            key = uuid4()
+            conn.exec_driver_sql("INSERT INTO advertising_campaigns VALUES (?, ?, ?)",
+                                 (key.hex, owner.id.hex, payload["campaignType"]))
+            return key
+
+        service = DataExtractionService(SimpleNamespace(
+            execute=AsyncMock(side_effect=conn.execute), begin_nested=nested, get_bind=lambda: conn,
+        ))
+        service._upsert_advertising_campaign = AsyncMock(side_effect=make_campaign)
+        campaigns = {}
+        args = (client, "profile", account, campaigns, day, day, list(reports))
+        assert await service._run_advertising_reports(*args) == (2, [])
+        assert [call.args[1]["campaignType"] for call in service._upsert_advertising_campaign.await_args_list] == [
+            "sponsoredBrands", "sponsoredDisplay",
+        ]
+        assert conn.exec_driver_sql(
+            "SELECT keyword,match_type,cost,attributed_sales_7d,attributed_units_ordered_7d,attributed_orders "
+            "FROM advertising_keyword_metrics"
+        ).all() == [("desk", "EXACT", 8.5, 41, 6, 4)]
+        assert conn.exec_driver_sql(
+            "SELECT asin,cost,attributed_sales_7d,attributed_units_ordered_7d,attributed_orders "
+            "FROM advertising_metrics_by_asin"
+        ).all() == [("PRODUCT01", 8.5, 41, 6, None)]
+        reports["sb_keyword_targeting"][0] = dict(keyword, purchases=0)
+        reports["sd_advertised_product"][1] = dict(product, purchases=0)
+        assert await service._run_advertising_reports(*args) == (2, [])
+        for table in ("advertising_metrics_by_asin", "advertising_keyword_metrics"):
+            assert conn.exec_driver_sql(f"SELECT clicks,attributed_orders FROM {table}").all() == [(20, 2)]
+        # Invalid native metrics must not overwrite a good period with measured zero.
+        reports["sd_advertised_product"][1] = dict(product, sales=None)
+        assert await service._run_advertising_reports(*args) == (1, ["sd_advertised_product"])
+        assert conn.exec_driver_sql("SELECT attributed_sales_7d FROM advertising_metrics_by_asin").scalar_one() == 41
+
+        reports["sd_advertised_product"] = [dict(product, date="2026-11-10")]
+        assert await service._run_advertising_reports(*args) == (1, ["sd_advertised_product"])
+        reports["sd_advertised_product"] = []
+        assert await service._run_advertising_reports(*args) == (1, [])
+        assert conn.exec_driver_sql("SELECT asin FROM advertising_metrics_by_asin").all() == [("PRODUCT01",)]
+
+        reports["sd_advertised_product"] = [dict(product, promotedAsin="PRODUCT02")]
+        reports["sb_keyword_targeting"] = [dict(keyword, keywordText="new desk")]
+        assert await service._run_advertising_reports(*args) == (2, [])
+        assert conn.exec_driver_sql("SELECT asin FROM advertising_metrics_by_asin").all() == [("PRODUCT02",)]
+        assert conn.exec_driver_sql("SELECT keyword FROM advertising_keyword_metrics").all() == [("new desk",)]
+
+        # A write error following the SD deletion rolls that report back, while
+        # the independent SB revision in the very same import still succeeds.
+        service._upsert_advertising_asin_metrics = AsyncMock(side_effect=IntegrityError("insert", {}, None))
+        reports["sb_keyword_targeting"] = [dict(keyword, keywordText="standing desk")]
+        assert await service._run_advertising_reports(*args[:-1], list(reversed(reports))) == (1, ["sd_advertised_product"])
+        assert conn.exec_driver_sql("SELECT asin FROM advertising_metrics_by_asin").all() == [("PRODUCT02",)]
+        assert conn.exec_driver_sql("SELECT keyword FROM advertising_keyword_metrics").all() == [("standing desk",)]

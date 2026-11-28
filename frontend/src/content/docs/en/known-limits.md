@@ -33,7 +33,7 @@ The **Check Amazon access** button in Catalog shows what is available for each a
 
 ## Catalogue changes and restores
 
-- **A+ content**: we compare only the number of modules, so edits inside a module are not detected. We detect and show it, but restoring is always by hand on Seller Central or Vendor Central.
+- **A+ content.** Content protection compares the documents Amazon makes visible for the ASIN and marketplace. Older approved baselines retain only a publish count. Approve a fresh scan to start detecting edits within modules. Restore A+ content by hand in Seller Central or Vendor Central.
 - **Amazon's official NIS templates**: not supported yet. New items are validated against the Amazon product type (required attributes and Amazon's own check).
 - **Images**: replaced from the bulk update by URL, but on Vendor accounts removals must be done by hand on Vendor Central.
 - **Images after an accepted change**: Amazon re-hosts uploaded images and publishes them under a different address from the one sent. So after an image change Amazon accepted (bulk update, new item or restore), the next scan may flag "Images" once in Content protection. Check the comparison: if the images are the right ones, an administrator accepts it as the new reference and the flag does not come back.

@@ -22,7 +22,7 @@ What it creates; a re-run resets the demo to the same state:
 
 Then it checks each account's Amazon access, scans both accounts, approves the live
 content as baseline, changes the fixtures the way a third party would (title of
-B0TEST0002, a bullet of B0TEST0003, image order of B0TEST0004, child B0TEST0012
+B0TEST0002, a bullet of B0TEST0003, image order of B0TEST0004, an A+ text edit on B0TEST0008, child B0TEST0012
 detached from its parent), scans again and prints the traffic lights and anomalies.
 
     cd backend
@@ -653,6 +653,15 @@ def write_fixtures(config: SeedConfig) -> None:
     _dump(root / "client.json", {
         "vendor_code": VENDOR_CODE,
         "aplus_modules": {p.asin: p.aplus_modules for p in PRODUCTS},
+        "aplus_documents": {"B0TEST0008": [{
+            "name": "TEST Contenitori in vetro", "locale": "it-IT", "contentType": "EBC",
+            "contentModuleList": [
+                {"contentModuleType": "STANDARD_TEXT", "standardText": {
+                    "body": {"textList": [{"value": "Il coperchio a quattro clip è ermetico."}]}}},
+                {"contentModuleType": "STANDARD_PRODUCT_DESCRIPTION", "standardProductDescription": {
+                    "body": {"textList": [{"value": "Set di contenitori per conservare i cibi."}]}}},
+            ],
+        }]},
     })
 
 
@@ -667,6 +676,10 @@ def _load(path: Path) -> dict:
 def mutate_fixtures(fixture_dir: Path) -> None:
     """What a third party or Amazon might do to live pages after the baseline."""
     catalog = fixture_dir / "catalog"
+    config = _load(fixture_dir / "client.json")
+    first_module = config["aplus_documents"]["B0TEST0008"][0]["contentModuleList"][0]
+    first_module["standardText"]["body"]["textList"][0]["value"] = "Coperchio per uso in frigorifero."
+    _dump(fixture_dir / "client.json", config)
 
     two = _load(catalog / "B0TEST0002.json")
     title = "Spatole legno cucina 3 pezzi OFFERTA spedizione veloce"

@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from app.config import settings
+from app.core.amazon.aplus import summarize_aplus_documents
 from app.core.exceptions import AmazonAPIError
 
 logger = logging.getLogger(__name__)
@@ -200,9 +201,14 @@ class FixtureClient:
         return schema
 
     def get_aplus_publish_record_count(self, asin: str) -> int:
-        return int((self._settings().get("aplus_modules") or {}).get(asin, 0))
+        config = self._settings()
+        documents = (config.get("aplus_documents") or {}).get(asin)
+        return len(documents) if documents is not None else int((config.get("aplus_modules") or {}).get(asin, 0))
 
     def get_aplus_content_for_asin(self, asin):
+        documents = (self._settings().get("aplus_documents") or {}).get(asin)
+        if documents is not None:
+            return summarize_aplus_documents(documents, len(documents))
         count = self.get_aplus_publish_record_count(asin)
         return {"aplus_module_count": count, "publish_record_count": count}
 

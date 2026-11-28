@@ -13,7 +13,7 @@ Entrambe le azioni sono riservate agli **amministratori**. Prima di approvare co
 
 ## Il confronto giornaliero
 
-Con la scansione notturna (05:00 UTC, se attivata dall'amministratore della piattaforma) oppure con **Avvia scansione** si confrontano titolo, bullet point (testo e ordine), descrizione, immagini (sostituite, mancanti, riordinate), contenuti A+ (assenti o in numero diverso di moduli) e attributi. Prezzi, offerte e giacenze non contano.
+Con la scansione notturna (05:00 UTC, se attivata dall'amministratore della piattaforma) oppure con **Avvia scansione** si confrontano titolo, bullet point (testo e ordine), descrizione, immagini (sostituite, mancanti, riordinate), contenuti A+ e attributi. Per i contenuti A+, approva una scansione che ha letto i documenti pubblicati. Le scansioni successive rilevano modifiche a testo, immagini e ordine dei moduli anche a parità di conteggio. Una lettura A+ incompleta conserva l'ultima osservazione e le segnalazioni aperte.
 
 Ogni differenza diventa una modifica da controllare, con il tipo di modifica: **Modificato**, **Rimosso**, **Aggiunto**, **Riordinato**. Gli stati sono:
 

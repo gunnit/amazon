@@ -13,6 +13,13 @@ const CHANGED_ITEM = 'rounded-md bg-amber-50 ring-1 ring-amber-400 dark:bg-amber
 type Side = 'before' | 'after'
 type T = TabProps['t']
 
+function isAplusSnapshot(value: unknown): value is { document_count: number; module_count: number; fingerprint: string } {
+  return typeof value === 'object' && value !== null
+    && 'document_count' in value && typeof value.document_count === 'number'
+    && 'module_count' in value && typeof value.module_count === 'number'
+    && 'fingerprint' in value && typeof value.fingerprint === 'string'
+}
+
 interface Props {
   field: string
   before: unknown
@@ -140,6 +147,18 @@ function renderSide(c: Comparison, side: Side, t: T): ReactNode {
       return <ImageStrip value={c[side]} other={c[other]} numbered={c.numbered} />
     case 'aplus': {
       const value = c[side]
+      if (isAplusSnapshot(value)) {
+        const previous = c.before
+        const sameCountChange = side === 'after' && isAplusSnapshot(previous)
+          && previous.document_count === value.document_count && previous.module_count === value.module_count
+          && previous.fingerprint !== value.fingerprint
+        return (
+          <div className="space-y-1 text-sm">
+            <p>{t('cm.diff.aplusDocuments', { documents: value.document_count, modules: value.module_count })}</p>
+            {sameCountChange && <p className={cn('rounded-sm px-1', ADDED_CLASS)}>{t('cm.diff.aplusContentEdited')}</p>}
+          </div>
+        )
+      }
       if (typeof value !== 'number') return <Empty t={t} />
       return (
         <span className={cn('text-sm', value !== c[other] && (side === 'before' ? REMOVED_CLASS : ADDED_CLASS))}>

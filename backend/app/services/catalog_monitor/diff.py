@@ -94,21 +94,17 @@ def diff_content(baseline: ListingContent, live: ListingContent) -> list[FieldCh
     changes += _list_change(
         "images", [i.url for i in baseline.images], [i.url for i in live.images]
     )
-    if (
-        baseline.aplus_available
-        and live.aplus_available
-        and baseline.aplus_module_count is not None
-        and live.aplus_module_count is not None
-        and baseline.aplus_module_count != live.aplus_module_count
-    ):
-        change = (
-            "missing"
-            if baseline.aplus_module_count > 0 and live.aplus_module_count == 0
-            else "modified"
-        )
-        changes.append(
-            FieldChange("aplus", change, baseline.aplus_module_count, live.aplus_module_count)
-        )
+    if baseline.aplus_available and live.aplus_available:
+        before, after = baseline.aplus_snapshot, live.aplus_snapshot
+        if before is not None and after is not None:
+            if before["fingerprint"] != after["fingerprint"]:
+                changes.append(FieldChange("aplus", "modified" if after["document_count"] else "missing", before, after))
+        elif (before is None and baseline.aplus_module_count is not None and live.aplus_module_count is not None
+              and baseline.aplus_module_count != live.aplus_module_count):
+            # Legacy baselines can answer only whether the first-page publish count changed.
+            count = live.aplus_module_count
+            changes.append(FieldChange("aplus", "modified" if count else "missing",
+                                       baseline.aplus_module_count, after if after is not None else count))
     skip = VOLATILE_ATTRIBUTES | _COVERED_ATTRIBUTES
     for name in sorted(baseline.attributes):
         if name in skip or name.startswith("main_product_image") or name.startswith(

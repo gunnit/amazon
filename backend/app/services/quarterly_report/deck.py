@@ -127,6 +127,7 @@ COPY: dict[str, dict[str, str]] = {
         "presentation_title": "Risultati trimestrali",
         "presentation_filtered": "Selezione di prodotti filtrata",
         "presentation_coverage_unavailable": "Copertura Retail e Ads non disponibile per questo periodo.",
+        "presentation_observed_ads": "Nei report Ads disponibili, spesa {spend} e vendite attribuite {sales}.",
         "presentation_currency": "Gli importi dei paesi con valuta diversa dall'euro sono sommati in valuta locale.",
         "presentation_anomalies_total": "Totale",
         "cover_countries": "Paesi: {countries}",
@@ -295,6 +296,7 @@ COPY: dict[str, dict[str, str]] = {
         "presentation_title": "Quarterly results",
         "presentation_filtered": "Filtered product selection",
         "presentation_coverage_unavailable": "Retail and Ads coverage is unavailable for this period.",
+        "presentation_observed_ads": "Available Ads reports show {spend} in spend and {sales} in attributed sales.",
         "presentation_currency": "Amounts for non-euro markets are summed in local currency.",
         "presentation_anomalies_total": "Total",
         "cover_countries": "Countries: {countries}",
@@ -521,6 +523,10 @@ def _kpis(deck, ctx: _Context) -> None:
     note = ctx.t("kpi_note")
     if ctx.data.coverage_note:
         note += "\n" + ctx.data.coverage_note
+    if ctx.data.scope.presentation_mode and ctx.data.partial_ads_amounts is not None:
+        spend, sales = ctx.data.partial_ads_amounts
+        note += "\n" + ctx.t("presentation_observed_ads", spend=ctx.fmt.currency(spend, 2),
+                             sales=ctx.fmt.currency(sales, 2))
     deck.text(slide, DeckTheme.MARGIN, note_y, DeckTheme.content_w(), 0.8, note,
               size=DeckTheme.TYPE["caption"] + 1, color=DeckTheme.MUTED)
 

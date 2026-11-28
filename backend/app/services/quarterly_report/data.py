@@ -103,6 +103,8 @@ class QuarterData:
     accounts: list[dict] = field(default_factory=list)
     coverage_note: Optional[str] = None
     current_coverage: Optional[ReportCoverage] = None
+    # Only reported spend and attributed sales, scoped to the selected products and period.
+    partial_ads_amounts: Optional[tuple[float, float]] = None
 
 
 @dataclass
@@ -162,6 +164,7 @@ def presentation_figures(data: QuarterData) -> QuarterData:
         },
         accounts=[{"country": country} for country in known_countries],
         coverage_note=coverage_note, top_asins=[], bottom_asins=[], search_terms=[], competitors=[], data_gaps=[],
+        partial_ads_amounts=data.partial_ads_amounts,
     )
 
 
@@ -368,7 +371,7 @@ async def fetch_report_coverage(db, account_ids: list[UUID], start: date, end: d
 
 async def fetch_asin_ads(db, account_ids: list[UUID], start: date, end: date,
                          asins: list[str]) -> Optional[tuple[float, float]]:
-    """(spend, attributed sales 7d) of Sponsored Products advertised-product rows."""
+    """Spend and attributed sales from SP and SD advertised-product reports."""
     if not asins:
         return None
     query = select(
@@ -772,6 +775,10 @@ async def collect_quarter_data(db, scope: QuarterScope) -> QuarterData:
         top_asins=[], bottom_asins=[], search_terms=[], competitors=[],
     )
     if scope.presentation_mode:
+        current = totals["current"]
+        if (current_coverage and current_coverage.ads == "partial" and not foreign
+                and current.ad_spend is not None and current.ad_sales is not None):
+            data.partial_ads_amounts = (current.ad_spend, current.ad_sales)
         return data
 
     prev_start, prev_end = periods["previous"][1]

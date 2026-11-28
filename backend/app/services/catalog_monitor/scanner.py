@@ -2,7 +2,7 @@
 
 For every active product of an account (Seller or Vendor) the scan reads
 Catalog Items; Listings Items when a seller id or vendor code and a SKU are
-known; the A+ publish-record count when the account has A+ access. Fields a
+known; published A+ documents when the account has A+ access. Fields a
 Listings or A+ call could not supply today are carried forward from the
 previous version, so a failed call never looks like a change. The scan then
 stores a version (a new row only when the content hash changes), today's R1
@@ -312,7 +312,7 @@ class CatalogScanService:
                     run.account.id, asin, evaluation, run.day, fetched.listing_health, fetched.listing_checked_at,
                 )
                 opened, resolved = await self._sync_content_anomalies(
-                    run, asin, content, lookups.baseline
+                    run, asin, content, lookups.baseline, fetched.aplus_quality is not None
                 )
             await self.db.commit()
         except Exception as exc:  # noqa: BLE001 - one product never stops the scan
@@ -370,8 +370,9 @@ class CatalogScanService:
         if run.aplus_ok:
             try:
                 aplus_quality = run.client.get_aplus_content_for_asin(asin)
-                content = with_aplus(content, aplus_quality["publish_record_count"], True)
+                content = with_aplus(content, aplus_quality["publish_record_count"], True, aplus_quality.get("aplus_snapshot"))
             except Exception as exc:  # noqa: BLE001 - keep the previous A+ fields
+                aplus_quality = None
                 logger.info("A+ publish records unavailable for %s: %s", asin, exc)
         return _Fetched(content, relationships_known, listing_fetched, aplus_quality, health, checked_at)
 
@@ -452,13 +453,18 @@ class CatalogScanService:
             await self.ptd.store(run.marketplace_id, lookups.product_type, *definition)
 
     async def _sync_content_anomalies(
-        self, run: _Run, asin: str, content: ListingContent, baseline: Optional[ListingContent]
+        self, run: _Run, asin: str, content: ListingContent, baseline: Optional[ListingContent],
+        aplus_fetched: bool,
     ) -> tuple[int, int]:
         changes = diff_content(baseline, content) if baseline is not None else []
         rows = run.open.setdefault(asin, {})
         opened = resolved = 0
         current: set[str] = set()
+        # Carry-forward is for version continuity. It cannot confirm or clear an A+ alert.
+        skip_aplus = not aplus_fetched or bool(baseline and baseline.aplus_snapshot and not content.aplus_snapshot)
         for change in changes:
+            if change.field == "aplus" and skip_aplus:
+                continue
             name = change.field[:_FIELD_MAX_LENGTH]
             current.add(name)
             anomaly, is_new = await self.repo.open_or_touch_anomaly(
@@ -467,6 +473,8 @@ class CatalogScanService:
             rows[(CONTENT_CHANGED, name)] = anomaly
             opened += int(is_new)
         for (kind, name), anomaly in list(rows.items()):
+            if name == "aplus" and skip_aplus:
+                continue
             if kind == CONTENT_CHANGED and name not in current:
                 await self.repo.resolve_anomaly(anomaly, run.now)
                 del rows[(kind, name)]
