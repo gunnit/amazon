@@ -74,7 +74,7 @@ export function DiffView({ anomaly, onClose, onRestore, restoring, onShowHistory
               afterLabel={t('cm.diff.live')}
               t={t}
             />
-            <DiffLegend t={t} field={anomaly.field} />
+            {!isAplus && <DiffLegend t={t} field={anomaly.field} />}
 
             {pending && (
               <p className="rounded-md bg-muted px-3 py-2 text-sm">{t('cm.diff.restorePending')}</p>

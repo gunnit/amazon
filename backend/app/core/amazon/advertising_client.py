@@ -5,6 +5,7 @@ import functools
 import gzip
 import json
 import logging
+import re
 import time
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -238,6 +239,25 @@ DEFAULT_REPORT_CONFIGS: dict[str, AdvertisingReportConfig] = {
         ],
         filters=[{"field": "keywordType", "values": ["BROAD", "PHRASE", "EXACT"]}],
     ),
+    "sb_keyword_targeting": AdvertisingReportConfig(
+        report_type_id="sbTargeting",
+        ad_product="SPONSORED_BRANDS",
+        group_by=["targeting"],
+        columns=[
+            "date", "campaignId", "adGroupId", "keywordText", "matchType",
+            "impressions", "clicks", "cost", "sales", "purchases", "unitsSold",
+        ],
+        filters=[{"field": "keywordType", "values": ["BROAD", "PHRASE", "EXACT"]}],
+    ),
+    "sd_advertised_product": AdvertisingReportConfig(
+        report_type_id="sdAdvertisedProduct",
+        ad_product="SPONSORED_DISPLAY",
+        group_by=["advertiser"],
+        columns=[
+            "date", "campaignId", "promotedAsin", "impressions", "clicks",
+            "cost", "sales", "purchases", "unitsSold",
+        ],
+    ),
     # Real shopper queries that triggered Sponsored Products ads, plus the
     # keyword/match-type they fired on. Feeds competitor-keyword intelligence
     # without the Brand Registry gate that Brand Analytics requires.
@@ -409,6 +429,9 @@ class AdvertisingAPIClient:
                 error_code="ADS_UNAUTHORIZED",
             )
 
+        if response.status_code == 425 and method == "POST" and path == "/reporting/reports":
+            # Reporting v3 returns the existing report ID for a duplicate window/config.
+            return response
         if response.status_code >= 400:
             raise AmazonAPIError(
                 f"Advertising API request failed ({response.status_code}) on {method} {url}: {response.text}",
@@ -605,6 +628,13 @@ class AdvertisingAPIClient:
             headers={"Content-Type": "application/vnd.createasyncreportrequest.v3+json"},
         )
         payload = response.json()
+        if response.status_code == 425:
+            duplicate = re.search(r"duplicate of\s*:?\s*([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\b",
+                                  str(payload.get("detail", "")), re.IGNORECASE)
+            if duplicate:
+                return duplicate.group(1)
+            raise AmazonAPIError("Amazon Ads returned a duplicate response without a report ID",
+                                 error_code="INVALID_REPORT_ID")
         report_id = payload.get("reportId")
         if not report_id:
             raise AmazonAPIError(

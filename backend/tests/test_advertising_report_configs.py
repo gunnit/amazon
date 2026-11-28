@@ -17,6 +17,7 @@ from app.core.amazon.advertising_client import (
     DEFAULT_REPORT_CONFIGS,
     AdvertisingAPIClient,
 )
+from app.core.exceptions import AmazonAPIError
 
 # Known-valid Reporting v3 columns per reportTypeId (subset, from the official
 # spec/Postman collection). Configs must request a subset of these.
@@ -41,6 +42,13 @@ VALID_COLUMNS = {
         "campaignBudgetAmount", "campaignBudgetType", "clicks", "cost", "impressions",
         "sales", "purchases", "unitsSold",
         "newToBrandPurchases", "newToBrandSales", "newToBrandUnitsSold",
+    },
+    "sbTargeting": {
+        "date", "campaignId", "adGroupId", "keywordText", "matchType",
+        "impressions", "clicks", "cost", "sales", "purchases", "unitsSold",
+    },
+    "sdAdvertisedProduct": {
+        "date", "campaignId", "promotedAsin", "impressions", "clicks", "cost", "sales", "purchases", "unitsSold",
     },
     "sdCampaigns": {
         "date", "campaignId", "campaignName", "campaignStatus", "campaignBudgetCurrencyCode",
@@ -73,6 +81,8 @@ VALID_GROUP_BY = {
     "spCampaigns": {"campaign", "adGroup"},
     "spAdvertisedProduct": {"advertiser"},
     "sbCampaigns": {"campaign"},
+    "sbTargeting": {"targeting"},
+    "sdAdvertisedProduct": {"advertiser"},
     "sdCampaigns": {"campaign"},
     "spSearchTerm": {"searchTerm"},
     "spTargeting": {"targeting"},
@@ -145,11 +155,13 @@ def _mock_client(handler) -> AdvertisingAPIClient:
     return client
 
 
-@pytest.mark.parametrize("report, report_id, group", [
-    ("sp_campaigns", "spCampaigns", "campaign"),
-    ("sp_keyword_targeting", "spTargeting", "targeting"),
+@pytest.mark.parametrize("report, report_id, group, product", [
+    ("sp_campaigns", "spCampaigns", "campaign", "SPONSORED_PRODUCTS"),
+    ("sp_keyword_targeting", "spTargeting", "targeting", "SPONSORED_PRODUCTS"),
+    ("sb_keyword_targeting", "sbTargeting", "targeting", "SPONSORED_BRANDS"),
+    ("sd_advertised_product", "sdAdvertisedProduct", "advertiser", "SPONSORED_DISPLAY"),
 ])
-def test_request_report_sends_v3_media_type_and_valid_body(report, report_id, group):
+def test_request_report_sends_v3_media_type_and_valid_body(report, report_id, group, product):
     captured: dict = {}
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -179,12 +191,12 @@ def test_request_report_sends_v3_media_type_and_valid_body(report, report_id, gr
     assert captured["scope"] == "123456"
 
     config = captured["body"]["configuration"]
-    assert config["adProduct"] == "SPONSORED_PRODUCTS"
+    assert config["adProduct"] == product
     assert config["reportTypeId"] == report_id
     assert config["format"] == "GZIP_JSON"
     assert config["timeUnit"] == "DAILY"
     assert config["groupBy"] == [group]
-    if report == "sp_keyword_targeting":
+    if report in {"sp_keyword_targeting", "sb_keyword_targeting"}:
         assert config["filters"] == [{"field": "keywordType", "values": ["BROAD", "PHRASE", "EXACT"]}]
     else:
         assert "filters" not in config
@@ -192,6 +204,27 @@ def test_request_report_sends_v3_media_type_and_valid_body(report, report_id, gr
     assert captured["body"]["endDate"] == "2026-05-07"
     # No invalid columns leak into the wire request.
     assert not any(re.fullmatch(r"orders\d+d", c) for c in config["columns"])
+
+
+@pytest.mark.parametrize("detail,accepted", [
+    ("The Request is a duplicate of : aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", True),
+    ("Duplicate report, no recoverable report ID", False),
+])
+def test_duplicate_report_reuses_only_the_report_id_named_by_amazon(detail, accepted):
+    def handler(request):
+        if request.url.path.endswith("/auth/o2/token"):
+            return httpx.Response(200, json={"access_token": "Atza|x", "expires_in": 3600})
+        return httpx.Response(425, json={"code": "425", "detail": detail})
+    client = _mock_client(handler)
+    args = ("profile", "sb_keyword_targeting", (date(2026, 11, 9), date(2026, 11, 15)))
+    try:
+        if accepted:
+            assert client.request_report(*args) == "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        else:
+            with pytest.raises(AmazonAPIError, match="without a report ID"):
+                client.request_report(*args)
+    finally:
+        client.close()
 
 
 def test_download_report_decodes_gzip_json_from_presigned_url(monkeypatch):

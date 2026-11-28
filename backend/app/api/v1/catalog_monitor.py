@@ -648,7 +648,7 @@ def anomaly_change(kind: str, baseline: Any, live: Any) -> Optional[str]:
     """
     if kind != "content_changed":
         return None
-    if _is_empty(live):
+    if _is_empty(live) or (isinstance(live, dict) and "fingerprint" in live and live.get("document_count") == 0):
         return "missing"
     if (
         isinstance(baseline, list)

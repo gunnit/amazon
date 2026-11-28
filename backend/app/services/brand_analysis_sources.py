@@ -660,7 +660,7 @@ class AmazonAccountDataSource:
         if await self._is_owned_asin(asin):
             try:
                 aplus = client.get_aplus_content_for_asin(asin)
-                catalog.update({key: value for key, value in aplus.items() if key != "raw_payload"})
+                catalog.update({key: value for key, value in aplus.items() if key not in {"raw_payload", "aplus_snapshot"}})
             except Exception as exc:
                 logger.info("A+ content lookup unavailable for %s: %s", asin, exc)
                 catalog.setdefault("has_aplus_content", None)

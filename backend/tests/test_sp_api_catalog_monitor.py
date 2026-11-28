@@ -336,17 +336,77 @@ def test_aplus_quality_reads_modules_from_the_asins_published_document(monkeypat
     modules = [
         {"contentModuleType": "STANDARD_TEXT", "standardText": {"headline": {"value": "Details"}}},
         {"contentModuleType": "STANDARD_COMPANY_LOGO", "standardCompanyLogo": {"companyLogo": {"uploadDestinationId": "IMG"}}},
-        {"contentModuleType": "STANDARD_COMPARISON_TABLE", "standardComparisonTable": {}},
+        {"contentModuleType": "STANDARD_COMPARISON_TABLE", "standardComparisonTable": {"productColumns": [{"asin": "B0TEST0001"}]}},
     ]
     fake = _install(client, "_aplus_content_api", _Recorder({
         "search_content_publish_records": lambda **kwargs: next(pages),
-        "get_content_document": {"contentRecord": {"contentDocument": {"contentModuleList": modules}}},
+        "get_content_document": {"contentRecord": {"contentReferenceKey": "DOC1",
+            "contentMetadata": {"status": "APPROVED", "marketplaceId": marketplace}, "contentDocument": {
+            "locale": "it-IT", "contentType": "EBC", "contentModuleList": modules}}},
     }), monkeypatch)
     result = client.get_aplus_content_for_asin("B0TEST0001")
     assert (result["publish_record_count"], result["aplus_module_count"]) == (1, 3)
     assert (result["text_module_count"], result["image_module_count"], result["comparison_module_count"]) == (1, 1, 1)
     assert fake.calls[1][2] == {"pageToken": "PAGE2"}
-    assert fake.calls[2:] == [("get_content_document", ("DOC1",), {"marketplaceId": marketplace, "includedDataSet": "CONTENTS"})]
+    assert fake.calls[2:] == [("get_content_document", ("DOC1",), {"marketplaceId": marketplace, "includedDataSet": "CONTENTS,METADATA"})]
+
+
+def test_aplus_snapshot_tracks_every_document_and_ordered_module_without_editorial_metadata(monkeypatch):
+    client = _make_client()
+    asin = "B0TEST0001"
+    marketplace = client.marketplace.marketplace_id
+    keys = ["IT1", "DE1"]
+    text = {"contentModuleType": "STANDARD_TEXT", "standardText": {
+        "body": {"textList": [{"value": "Original text", "decoratorSet": [
+            {"type": "BOLD", "offset": 0, "length": 3}, {"type": "ITALIC", "offset": 5, "length": 2}]}]}}}
+    image = {"contentModuleType": "STANDARD_COMPANY_LOGO", "standardCompanyLogo": {
+        "companyLogo": {"uploadDestinationId": "IMAGE-1", "altText": "Company logo", "imageCropSpecification": {
+            "size": {"width": {"value": 600, "units": "pixels"}, "height": {"value": 180, "units": "pixels"}}}}}}
+    documents = {
+        "IT1": {"name": "Version 1", "locale": "it-IT", "contentType": "EBC", "contentModuleList": [image, text]},
+        "DE1": {"locale": "de-DE", "contentType": "EBC", "contentModuleList": [json.loads(json.dumps(text))]},
+    }
+    def publish_records(**kwargs):
+        return {"publishRecordList": [{"asin": asin, "marketplaceId": marketplace, "contentReferenceKey": k}
+                                      for k in keys]}
+
+    current_status = "APPROVED"
+    def contents(key, **kwargs):
+        return {"contentRecord": {"contentReferenceKey": key, "contentMetadata": {
+            "marketplaceId": marketplace, "status": current_status}, "contentDocument": documents[key]}}
+
+    _install(client, "_aplus_content_api", _Recorder({
+        "search_content_publish_records": publish_records, "get_content_document": contents,
+    }), monkeypatch)
+    def read():
+        return client.get_aplus_content_for_asin(asin)["aplus_snapshot"]
+
+    original = read()
+    assert (original["document_count"], original["module_count"]) == (2, 3)
+    keys.reverse()
+    documents["IT1"]["name"] = "Republished"
+    text["standardText"]["body"]["textList"][0]["decoratorSet"].reverse()
+    assert read() == original
+    image["standardCompanyLogo"]["companyLogo"]["uploadDestinationId"] = "IMAGE-2"
+    assert read()["fingerprint"] != original["fingerprint"]
+    image["standardCompanyLogo"]["companyLogo"]["uploadDestinationId"] = "IMAGE-1"
+    documents["IT1"]["contentModuleList"].reverse()
+    assert read()["fingerprint"] != original["fingerprint"]
+    documents["IT1"]["contentModuleList"].reverse()
+    assert read() == original
+    documents["DE1"]["contentModuleList"][0]["standardText"]["body"]["textList"][0]["value"] = "Updated"
+    assert read()["fingerprint"] != original["fingerprint"]
+    for current_status in ("DRAFT", "SUBMITTED", "REJECTED", None):
+        with pytest.raises(ValueError, match="published A\\+ revision"):
+            read()
+    current_status = "APPROVED"
+    documents["DE1"]["contentModuleList"] = []
+    with pytest.raises(ValueError, match=r"A\+ modules"):
+        read()
+    for partial in ({"standardCompanyLogo": {}}, {"standardText": {"body": {"textList": []}}}):
+        documents["DE1"]["contentModuleList"] = [{"contentModuleType": "STANDARD_COMPANY_LOGO", **partial}]
+        with pytest.raises(ValueError, match="incomplete A\\+ module"):
+            read()
 
 
 def test_aplus_empty_asin_does_not_include_other_account_documents(monkeypatch):

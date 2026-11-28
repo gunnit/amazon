@@ -8,11 +8,23 @@ const campaignId = '1201'
 const name = 'Private brand campaign'
 const asin = 'B0PRIVATE01'
 const keyword = 'private brand keyword'
+const brandKeyword = 'travel stroller'
+const displayAsin = 'B0DEMO0004'
 const metrics = {
   spend: '25', sales: '100', clicks: 50, impressions: 2000, ctr: '2.5', cpc: '0.5',
   roas: '4', acos: '25', orders: null, units: 8, conversion_rate: null,
 }
 const campaign = { ...metrics, account_id: account, campaign_id: campaignId, campaign_name: name, campaign_type: 'sponsoredProducts', state: 'enabled' }
+const brandKeywordRow = {
+  keyword: brandKeyword, match_type: 'PHRASE', observed_days: 3,
+  impressions: 1800, clicks: 40, spend: '20', sales: '110', units: 3, orders: 2,
+  ctr: '2.2222', cpc: '0.5', roas: '5.5', acos: '18.1818', conversion_rate: '5',
+}
+const displayProductRow = {
+  asin: displayAsin, observed_days: 2,
+  impressions: 2500, clicks: 20, spend: '40', sales: '160', units: 3, orders: 2,
+  ctr: '0.8', cpc: '2', roas: '4', acos: '25', conversion_rate: '10',
+}
 const browserErrors = new WeakMap<Page, string[]>()
 
 test.beforeEach(async ({ page }) => {
@@ -65,10 +77,18 @@ test.beforeEach(async ({ page }) => {
           ...campaign, account_id: id, campaign_type: isSP ? 'sponsoredProducts' : 'sponsoredBrands',
           campaign_name: isSP ? name : 'Other campaign', marketplace_country: 'IT', currency: 'EUR',
           start_date: start, end_date: end, totals: metrics, daily: [{ ...metrics, date: start }],
+          supported_breakdowns: isSP ? ['products', 'keywords'] : ['keywords'],
           products: isSP ? [{ ...metrics, asin }] : [],
-          keywords: isSP ? [{ ...metrics, keyword, match_type: 'EXACT' }] : [],
+          keywords: isSP ? [{ ...metrics, keyword, match_type: 'EXACT' }] : [brandKeywordRow],
         } })
       }
+      case '/api/v1/analytics/advertising/campaigns/2401':
+        return route.fulfill({ json: {
+          ...campaign, campaign_id: '2401', campaign_name: 'Display retargeting', campaign_type: 'sponsoredDisplay',
+          marketplace_country: 'IT', currency: 'EUR', start_date: start, end_date: end,
+          totals: displayProductRow, daily: [{ ...displayProductRow, date: start }],
+          supported_breakdowns: ['products'], products: [displayProductRow], keywords: [],
+        } })
       default:
         return route.fulfill({ json: [] })
     }
@@ -114,14 +134,46 @@ test('Performance keeps separate accounts with the same campaign ID and opens th
   await page.getByRole('button', { name: 'Successiva' }).click()
   await page.getByRole('link', { name: 'Other campaign' }).click()
   await expect(page).toHaveURL(new RegExp(`/campaigns/${otherAccount}/${campaignId}`))
-  await expect(page.getByRole('tab', { name: 'Per giorno' })).toHaveAttribute('aria-selected', 'true')
+  await expect(page.getByRole('tab', { name: 'Parole chiave' })).toHaveAttribute('aria-selected', 'true')
+  const keywordRow = page.getByRole('row', { name: /travel stroller/ })
+  await expect(keywordRow).toContainText('PHRASE')
+  await expect(keywordRow).toContainText('Giorni con dati · 3/9')
+  await expect(keywordRow).toContainText('5,50×')
+  await expect(page.getByText(/report sul targeting di Sponsored Brands/)).toBeVisible()
   await page.getByRole('tab', { name: 'Prodotti pubblicizzati' }).click()
-  await expect(page.getByText('Il dettaglio per prodotto è disponibile per le campagne Sponsored Products.')).toBeVisible()
+  await expect(page.getByText('Il dettaglio dei prodotti pubblicizzati non è disponibile per questo formato di campagna.')).toBeVisible()
   await page.getByRole('switch', { name: 'Maschera identificativi campagna' }).click()
   await page.locator('main').getByRole('link', { name: /ads|pubblicit/i }).click()
   await expect(page).toHaveURL(/performance\?tab=ads-vs-organic#campaigns$/)
   await expect(page.getByRole('link', { name: /^Campagna [A-Z\d]+$/ })).toHaveCount(25)
   await expect(page.getByText('Other campaign')).toHaveCount(0)
+})
+
+test('Display opens its advertised products, masks ASINs and explains attributed orders', async ({ page }) => {
+  await page.goto(`/advertising/campaigns/${account}/2401?start_date=${start}&end_date=${end}&presentation=1`)
+  await expect(page.getByRole('tab', { name: 'Prodotti pubblicizzati' })).toHaveAttribute('aria-selected', 'true')
+  const row = page.getByRole('row', { name: /Prodotto 1/ })
+  await expect(row).toContainText('Giorni con dati · 2/9')
+  await expect(row).toContainText('4,00×')
+  await expect(page.getByText(/acquisti dopo la visualizzazione/)).toBeVisible()
+  expect(await page.locator('main').innerHTML()).not.toContain(displayAsin)
+  await page.getByRole('switch').click()
+  await expect(page.getByRole('rowheader', { name: new RegExp(displayAsin) })).toBeVisible()
+  await page.getByRole('tab', { name: 'Parole chiave' }).click()
+  await expect(page.getByText('Il dettaglio per parola chiave non è disponibile per questo formato di campagna.')).toBeVisible()
+})
+
+test('Brands protects keyword text and distinguishes missing report rows from unsupported products', async ({ page }) => {
+  const url = `/advertising/campaigns/${otherAccount}/${campaignId}?start_date=${start}&end_date=${end}&presentation=1`
+  await page.goto(url)
+  await expect(page.getByRole('row', { name: /Parola chiave 1/ })).toContainText('PHRASE')
+  expect(await page.locator('main').innerHTML()).not.toContain(brandKeyword)
+  await page.route(`**/api/v1/analytics/advertising/campaigns/${campaignId}?**`, route =>
+    route.fulfill({ json: { ...campaign, account_id: otherAccount, campaign_type: 'sponsoredBrands',
+      marketplace_country: 'IT', currency: 'EUR', start_date: start, end_date: end, totals: null,
+      daily: [], supported_breakdowns: ['keywords'], products: [], keywords: [] } }))
+  await page.reload()
+  await expect(page.getByText(/Nessuna parola chiave importata per queste date/)).toBeVisible()
 })
 
 test('Advertising opens campaigns outside the two rankings', async ({ page }) => {

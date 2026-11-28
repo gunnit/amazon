@@ -701,9 +701,10 @@ export interface CampaignDetail {
   start_date: string
   end_date: string
   totals: CampaignMetrics | null
+  supported_breakdowns?: ('products' | 'keywords')[]
   daily: (CampaignMetrics & { date: string })[]
-  products: (CampaignMetrics & { asin: string })[]
-  keywords: (CampaignMetrics & { keyword: string; match_type: string | null })[]
+  products: (CampaignMetrics & { asin: string; observed_days?: number })[]
+  keywords: (CampaignMetrics & { keyword: string; match_type: string | null; observed_days?: number })[]
 }
 
 export interface AdvertisingRecommendation {

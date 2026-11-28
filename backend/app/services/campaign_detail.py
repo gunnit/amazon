@@ -14,6 +14,13 @@ from app.schemas.analytics import CampaignDay, CampaignDetail, CampaignKeyword, 
 from app.services.catalog_service import _marketplace_currency
 
 
+_BREAKDOWNS = {
+    "sponsoredproducts": ("products", "keywords"), "sp": ("products", "keywords"),
+    "sponsoredbrands": ("keywords",), "sb": ("keywords",),
+    "sponsoreddisplay": ("products",), "sd": ("products",),
+}
+
+
 def _ratio(numerator, denominator, multiplier=1):
     if numerator is None or not denominator:
         return None
@@ -79,31 +86,35 @@ async def load_campaign_detail(
             orders=sum(day.orders for day in daily) if all(day.orders is not None for day in daily) else None,
         )
 
-    product_query = _aggregate_query(
-        AdvertisingMetricsByAsin, *scope, AdvertisingMetricsByAsin.asin,
-    ).where(AdvertisingMetricsByAsin.account_id == account_id).order_by(
-        func.sum(AdvertisingMetricsByAsin.cost).desc(), AdvertisingMetricsByAsin.asin,
-    )
+    format_key = "".join(c for c in (campaign.campaign_type or "").lower() if c.isalnum())
+    breakdowns = _BREAKDOWNS.get(format_key, ())
     products = []
-    for row in (await db.execute(product_query)).mappings():
-        values = dict(row)
-        asin = values.pop("asin")
-        products.append(CampaignProduct(asin=asin, **_metrics(**values).model_dump()))
+    if "products" in breakdowns:
+        product = AdvertisingMetricsByAsin
+        query = _aggregate_query(product, *scope, product.asin).add_columns(
+            func.count(func.distinct(product.date)).label("observed_days"),
+        ).where(product.account_id == account_id).order_by(func.sum(product.cost).desc(), product.asin)
+        for row in (await db.execute(query)).mappings():
+            values = dict(row)
+            asin, days = values.pop("asin"), values.pop("observed_days")
+            products.append(CampaignProduct(asin=asin, observed_days=days, **_metrics(**values).model_dump()))
 
-    keyword_model = AdvertisingKeywordMetrics
-    keyword_query = _aggregate_query(
-        keyword_model, *scope, keyword_model.keyword, keyword_model.match_type,
-    ).order_by(func.sum(keyword_model.cost).desc(), keyword_model.keyword, keyword_model.match_type)
     keywords = []
-    for row in (await db.execute(keyword_query)).mappings():
-        values = dict(row)
-        keyword = values.pop("keyword")
-        match_type = values.pop("match_type")
-        keywords.append(CampaignKeyword(keyword=keyword, match_type=match_type, **_metrics(**values).model_dump()))
+    if "keywords" in breakdowns:
+        target = AdvertisingKeywordMetrics
+        query = _aggregate_query(target, *scope, target.keyword, target.match_type).add_columns(
+            func.count(func.distinct(target.date)).label("observed_days"),
+        ).order_by(func.sum(target.cost).desc(), target.keyword, target.match_type)
+        for row in (await db.execute(query)).mappings():
+            values = dict(row)
+            keyword, match_type = values.pop("keyword"), values.pop("match_type")
+            days = values.pop("observed_days")
+            keywords.append(CampaignKeyword(keyword=keyword, match_type=match_type, observed_days=days,
+                                            **_metrics(**values).model_dump()))
 
     return CampaignDetail(
         account_id=account_id, campaign_id=campaign_id, campaign_name=campaign.campaign_name,
         campaign_type=campaign.campaign_type, state=campaign.state, marketplace_country=country,
         currency=_marketplace_currency(country), start_date=start_date, end_date=end_date,
-        totals=totals, daily=daily, products=products, keywords=keywords,
+        supported_breakdowns=list(breakdowns), totals=totals, daily=daily, products=products, keywords=keywords,
     )

@@ -97,9 +97,15 @@ def test_main_images_cover_green_yellow_and_red(fixtures):
     assert not analysis("B0TEST0006").white_background
 
 
-def test_mutations_are_the_four_expected_changes(fixtures):
+def test_seeded_catalogue_and_aplus_edits(fixtures):
     before = {asin: _content(fixtures, asin) for asin in seed.PRODUCT_BY_ASIN}
+    client = seed.FixtureClient(str(fixtures), seed.MP)
+    approved = client.get_aplus_content_for_asin("B0TEST0008")["aplus_snapshot"]
     seed.mutate_fixtures(fixtures)
+    live = client.get_aplus_content_for_asin("B0TEST0008")["aplus_snapshot"]
+    assert approved["document_count"] == live["document_count"] == 1
+    assert approved["module_count"] == live["module_count"] == 2
+    assert approved["fingerprint"] != live["fingerprint"]
     changes = {
         asin: [(c.field, c.change) for c in diff_content(before[asin], _content(fixtures, asin))]
         for asin in seed.PRODUCT_BY_ASIN

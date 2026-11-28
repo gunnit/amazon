@@ -34,6 +34,7 @@ EXPECTED_SELLER_ANOMALIES = [
     ("B0TEST0002", "content_changed", "title"),
     ("B0TEST0003", "content_changed", "bullets"),
     ("B0TEST0004", "content_changed", "images"),
+    ("B0TEST0008", "content_changed", "aplus"),
     ("B0TEST0012", "child_detached", "parent:B0TEST0010"),
 ]
 
@@ -205,6 +206,10 @@ async def test_quality_anomalies_history_and_variations(stack):
     assert "OFFERTA" in title["live_value"]
     images = next(a for a in anomalies if a["field"] == "images")
     assert images["change"] == "reordered"
+    aplus = next(a for a in anomalies if a["field"] == "aplus")
+    assert aplus["change"] == "modified"
+    assert aplus["baseline_value"]["module_count"] == aplus["live_value"]["module_count"] == 2
+    assert aplus["baseline_value"]["fingerprint"] != aplus["live_value"]["fingerprint"]
     assert len(await stack.anomalies(stack.vendor_id)) == 3
 
     history = await stack.get("/catalog-monitor/history/B0TEST0002", account_id=stack.seller_id)
@@ -234,7 +239,7 @@ async def test_content_restores_go_through_approval_and_resolve_on_rescan(stack)
     summary = await stack.rescan(stack.seller_id)
     assert summary.anomalies_resolved == 2 and summary.failed == 0
     remaining = sorted(_key(a) for a in await stack.anomalies(stack.seller_id))
-    assert remaining == [EXPECTED_SELLER_ANOMALIES[1], EXPECTED_SELLER_ANOMALIES[3]]
+    assert remaining == [a for a in EXPECTED_SELLER_ANOMALIES if a[2] not in {"title", "images"}]
     resolved = await stack.anomalies(stack.seller_id, status="resolved")
     assert sorted((a["field"], a["change_request_id"]) for a in resolved) == sorted([
         ("images", requests["B0TEST0004"]["id"]), ("title", requests["B0TEST0002"]["id"]),

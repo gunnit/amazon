@@ -358,11 +358,13 @@ class CampaignDay(CampaignMetrics):
 
 class CampaignProduct(CampaignMetrics):
     asin: str
+    observed_days: int
 
 
 class CampaignKeyword(CampaignMetrics):
     keyword: str
     match_type: str
+    observed_days: int
 
 
 class CampaignDetail(BaseModel):
@@ -376,6 +378,7 @@ class CampaignDetail(BaseModel):
     start_date: date
     end_date: date
     totals: CampaignMetrics | None
+    supported_breakdowns: list[Literal["products", "keywords"]]
     daily: list[CampaignDay]
     products: list[CampaignProduct]
     keywords: list[CampaignKeyword]

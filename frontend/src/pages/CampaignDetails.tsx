@@ -153,6 +153,15 @@ export default function CampaignDetails() {
   const rawType = data?.campaign_type || ''
   const type = adTypes[rawType.toLowerCase().replace(/[_\s-]/g, '')] || rawType
   const sp = type === 'Sponsored Products'
+  const sb = type === 'Sponsored Brands'
+  const sd = type === 'Sponsored Display'
+  const supported = data?.supported_breakdowns ?? (sp ? ['products', 'keywords'] : [])
+  const periodDays = data ? 1 + (Date.parse(data.end_date) - Date.parse(data.start_date)) / 86_400_000 : 0
+  const reportDays = (days?: number) => days != null && (
+    <span className="block whitespace-nowrap text-xs font-normal text-muted-foreground">
+      {t('campaign.rowCoverage', { n: days, total: periodDays })}
+    </span>
+  )
   const missing = isAxiosError(error) && error.response?.status === 404
   const state = data?.state || ''
   return (
@@ -192,14 +201,14 @@ export default function CampaignDetails() {
           {data.totals
             ? <MetricSummary totals={data.totals} currency={data.currency} />
             : <Alert><AlertDescription>{t('campaign.noDaily')}</AlertDescription></Alert>}
-          <Tabs key={`${accountId}/${campaignId}/${start}/${end}`} defaultValue={sp ? 'products' : 'daily'} className="space-y-3">
+          <Tabs key={`${accountId}/${campaignId}/${start}/${end}`} defaultValue={supported[0] ?? 'daily'} className="space-y-3">
             <TabsList className="h-auto max-w-full flex-wrap">
               <TabsTrigger value="products">{t('campaign.products')}</TabsTrigger>
               <TabsTrigger value="keywords">{t('campaign.keywords')}</TabsTrigger>
               <TabsTrigger value="daily">{t('campaign.daily')}</TabsTrigger>
             </TabsList>
             <p className="text-xs text-muted-foreground">
-              {t(sp ? 'campaign.attributionSP' : 'campaign.attributionNative')}{' '}
+              {t(sp ? 'campaign.attributionSP' : sd ? 'campaign.attributionSD' : 'campaign.attributionNative')}{' '}
               {t(data.daily.length === 1 ? 'campaign.reportedDay' : 'campaign.reportedDays', { n: data.daily.length })}
             </p>
             <TabsContent value="products">
@@ -207,13 +216,13 @@ export default function CampaignDetails() {
                 <DetailTable
                   rows={data.products} currency={data.currency} title={masked ? t('reports.product') : 'ASIN'}
                   rowId={r => r.asin}
-                  rowLabel={(r, index) => masked ? t('campaign.productAlias', { n: index + 1 }) : r.asin}
-                  empty={t(sp ? 'campaign.noProducts' : 'campaign.productsUnsupported')}
+                  rowLabel={(r, index) => <>{masked ? t('campaign.productAlias', { n: index + 1 }) : r.asin}{reportDays(r.observed_days)}</>}
+                  empty={t(supported.includes('products') ? 'campaign.noProducts' : 'campaign.productsUnsupported')}
                 />
               </Card>
             </TabsContent>
             <TabsContent value="keywords">
-              {data.keywords.length > 0 && <p className="mb-3 text-xs text-muted-foreground">{t('campaign.keywordSource')}</p>}
+              {data.keywords.length > 0 && <p className="mb-3 text-xs text-muted-foreground">{t('campaign.keywordSource', { format: type })}</p>}
               <Card>
                 <DetailTable
                   rows={data.keywords} currency={data.currency} title={t('marketTracker.keyword')}
@@ -222,9 +231,12 @@ export default function CampaignDetails() {
                     <>
                       {masked ? t('campaign.keywordAlias', { n: index + 1 }) : r.keyword}
                       {r.match_type && <span className="block text-xs font-normal text-muted-foreground">{r.match_type}</span>}
+                      {reportDays(r.observed_days)}
                     </>
                   )}
-                  empty={t(sp ? 'campaign.noKeywords' : 'campaign.keywordsUnsupported')}
+                  empty={t(supported.includes('keywords')
+                    ? sb ? 'campaign.noBrandKeywords' : 'campaign.noKeywords'
+                    : 'campaign.keywordsUnsupported')}
                 />
               </Card>
             </TabsContent>

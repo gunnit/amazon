@@ -78,7 +78,7 @@ class AdvertisingMetrics(Base):
 
 
 class AdvertisingMetricsByAsin(Base):
-    """ASIN-level advertising metrics from Sponsored Products advertised product reports."""
+    """Advertised ASIN metrics from Sponsored Products and Sponsored Display."""
     __tablename__ = "advertising_metrics_by_asin"
     __table_args__ = (
         UniqueConstraint("campaign_id", "asin", "date", name="uq_ad_asin_metrics_campaign_asin_date"),
@@ -115,7 +115,7 @@ class AdvertisingMetricsByAsin(Base):
 
 
 class AdvertisingKeywordMetrics(Base):
-    """Daily Sponsored Products metrics for keyword/match pairs in targeting reports."""
+    """Daily Sponsored Products and Sponsored Brands metrics for targeted keywords."""
     __tablename__ = "advertising_keyword_metrics"
 
     campaign_id: Mapped[uuid.UUID] = mapped_column(

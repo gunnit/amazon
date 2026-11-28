@@ -181,6 +181,9 @@ class FakeRepo(CatalogMonitorRepository):
         self.baseline_calls = getattr(self, "baseline_calls", []) + [asins]
         return {a: r for a, r in self.baseline_rows.items() if asins is None or a in asins}
 
+    async def upsert_baseline(self, account_id, asin, content, source, user_id):
+        self.baseline_rows[asin] = SimpleNamespace(content=content_to_dict(content), source=source)
+
     async def family_baselines(self, account_id):
         return list(self.families)
 
@@ -510,6 +513,51 @@ async def test_failed_listing_or_aplus_call_creates_no_new_version():
     rules = repo.rules("B0TEST0001")
     assert rules["backend_keywords"]["state"] != "grey"
     assert rules["aplus"]["state"] == "grey"
+
+
+@pytest.mark.asyncio
+async def test_approved_aplus_edit_with_unchanged_count_survives_failed_scan_then_accepts(monkeypatch):
+    from app.services.catalog_monitor.baselines import accept_anomaly, approve_live_as_baseline
+
+    asin = "B0TEST0001"
+    account = _account()
+    repo = FakeRepo([_product(asin)], capability=_capability())
+    client = FakeClient({asin: _child()}, aplus={asin: 1})
+    service = _service(repo, client)
+    user = uuid4()
+    await service.scan_account(account)
+    await approve_live_as_baseline(repo, account.id, [asin], user)
+
+    snapshot = {"fingerprint": "a" * 64, "document_count": 1, "module_count": 2, "publish_record_count": 1}
+    def read(key):
+        client._check("aplus", key)
+        return {"aplus_module_count": 2, "publish_record_count": snapshot["publish_record_count"],
+                "aplus_snapshot": snapshot.copy()}
+    monkeypatch.setattr(client, "get_aplus_content_for_asin", read)
+    # A complete read upgrades history but cannot invent details of an old, count-only approval.
+    assert (await service.scan_account(account)).anomalies_opened == 0
+    assert repo.baseline_rows[asin].content.get("aplus_snapshot") is None
+    await approve_live_as_baseline(repo, account.id, [asin], user)
+    snapshot["publish_record_count"] = 2  # Amazon paginated the same documents differently.
+    assert (await service.scan_account(account)).new_versions == 0
+    snapshot["fingerprint"] = "b" * 64
+    changed = await service.scan_account(account)
+    assert (changed.anomalies_opened, changed.new_versions) == (1, 1)
+    anomaly, = repo.open_rows()
+    assert anomaly.field == "aplus"
+    assert anomaly.baseline_value["module_count"] == anomaly.live_value["module_count"] == 2
+    assert anomaly.baseline_value["fingerprint"] != anomaly.live_value["fingerprint"]
+
+    client.fail.add(("aplus", asin))
+    old_seen = anomaly.last_seen_at
+    failed_read = await service.scan_account(account)
+    assert (failed_read.new_versions, failed_read.anomalies_resolved) == (0, 0)
+    assert repo.open_rows() == [anomaly] and anomaly.last_seen_at == old_seen
+    assert repo.rules(asin)["aplus"]["state"] == "grey"
+    client.fail.clear()
+    await accept_anomaly(repo, anomaly, user, datetime.now())
+    assert repo.baseline_rows[asin].content["aplus_snapshot"] == snapshot
+    assert (await service.scan_account(account)).anomalies_opened == 0
 
 
 @pytest.mark.asyncio

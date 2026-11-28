@@ -251,23 +251,24 @@ async def test_source_coverage_requires_each_marketplace_and_selects_the_matchin
     with create_engine("sqlite://").begin() as connection:
         for ddl in [
             "CREATE TABLE sales_data (account_id TEXT, date TEXT, asin TEXT)",
-            "CREATE TABLE advertising_metrics (campaign_id TEXT, date TEXT)",
-            "CREATE TABLE advertising_campaigns (id TEXT, account_id TEXT)",
-            "CREATE TABLE advertising_metrics_by_asin (account_id TEXT, date TEXT)",
+            "CREATE TABLE advertising_metrics (campaign_id TEXT, date TEXT, impressions INT, "
+            "clicks INT, cost REAL, attributed_sales_7d REAL)",
+            "CREATE TABLE advertising_campaigns (id TEXT, account_id TEXT, campaign_type TEXT)",
+            "CREATE TABLE advertising_metrics_by_asin (account_id TEXT, date TEXT, campaign_id TEXT)",
         ]:
             connection.exec_driver_sql(ddl)
         db = SimpleNamespace(execute=AsyncMock(side_effect=connection.execute))
         for account in (first, second, outside):
-            connection.exec_driver_sql("INSERT INTO advertising_campaigns VALUES (?, ?)", (account.hex, account.hex))
+            connection.exec_driver_sql("INSERT INTO advertising_campaigns (id, account_id) VALUES (?, ?)", (account.hex, account.hex))
             for day in (start, end):
                 connection.exec_driver_sql("INSERT INTO sales_data VALUES (?, ?, ?)",
                                            (account.hex, day.isoformat(), qdata.DAILY_TOTAL_ASIN))
                 if account != second or day != end:
-                    connection.exec_driver_sql("INSERT INTO advertising_metrics VALUES (?, ?)", (account.hex, day.isoformat()))
+                    connection.exec_driver_sql("INSERT INTO advertising_metrics (campaign_id, date) VALUES (?, ?)", (account.hex, day.isoformat()))
         # Duplicate delivery rows from the first account do not fill the missing day for the second.
-        connection.exec_driver_sql("INSERT INTO advertising_metrics VALUES (?, ?)", (first.hex, end.isoformat()))
+        connection.exec_driver_sql("INSERT INTO advertising_metrics (campaign_id, date) VALUES (?, ?)", (first.hex, end.isoformat()))
         assert await qdata.fetch_report_coverage(db, [first, second, first], start, end, by_asin=False) == qdata.ReportCoverage(4, 4, "partial")
-        connection.exec_driver_sql("INSERT INTO advertising_metrics VALUES (?, ?)", (second.hex, end.isoformat()))
+        connection.exec_driver_sql("INSERT INTO advertising_metrics (campaign_id, date) VALUES (?, ?)", (second.hex, end.isoformat()))
         assert await qdata.fetch_report_coverage(db, [first, second], start, end, by_asin=False) == qdata.ReportCoverage(4, 4, "full")
         # Account totals and campaign rows do not establish per-product coverage.
         connection.exec_driver_sql("INSERT INTO sales_data VALUES (?, ?, ?)", (first.hex, start.isoformat(), "ASIN-1"))
@@ -800,6 +801,7 @@ async def test_presentation_archive_contains_only_localized_aggregate_figures(mo
 async def test_presentation_applies_product_filters_to_source_aggregates(monkeypatch):
     selected_asins = ["B0HIDDEN01"]
     calls = _install(monkeypatch, scope_asins=selected_asins, daily={Q3_2026: [_day(Q3_2026, 890, 12)]},
+                     asin_ads={Q3_2026: (21.50, 62.88)},
                      coverage={Q3_2026: qdata.ReportCoverage(92, 1, "partial")})
     scope = QuarterScope(ORG, [ACC], 2026, 3, brand="Brand", category="Category", asins=selected_asins,
                          presentation_mode=True)
@@ -809,6 +811,9 @@ async def test_presentation_applies_product_filters_to_source_aggregates(monkeyp
     assert _kpis(data)["revenue"].value == 890
     assert _kpis(data)["tacos"].value is None
     assert data.current_coverage == qdata.ReportCoverage(92, 1, "partial")
+    assert _kpis(data)["ad_spend"].value is None
+    slide = Presentation(io.BytesIO(build_quarterly_deck(data, []))).slides[1]
+    assert "Nei report Ads disponibili, spesa € 21,50 e vendite attribuite € 62,88." in _slide_text(slide)
     assert "terms" not in calls and "competitors" not in calls
 
 
