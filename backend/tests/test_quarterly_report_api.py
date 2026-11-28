@@ -93,7 +93,8 @@ def test_quarterly_endpoint_unknown_account_is_404():
     assert response.status_code == 404
 
 
-def test_quarterly_endpoint_returns_pptx_attachment(monkeypatch):
+@pytest.mark.parametrize("presentation, suffix", [(False, ""), (True, "-presentation")])
+def test_quarterly_endpoint_returns_pptx_attachment(monkeypatch, presentation, suffix):
     seen = {}
 
     async def fake_generate(db, scope):
@@ -102,16 +103,17 @@ def test_quarterly_endpoint_returns_pptx_attachment(monkeypatch):
 
     monkeypatch.setattr(reports, "generate_quarterly_deck", fake_generate)
     client = _client(reports.router, "/reports", _FakeDb([ACC_1]))
-    response = client.post(
-        "/reports/quarterly",
-        json=_body(brand="TESTBRAND", category="Toys", asins=["B0TEST0001"], language="en"),
-    )
+    body = _body(brand="TESTBRAND", category="Toys", asins=["B0TEST0001"], language="en")
+    if presentation:
+        body["presentation_mode"] = True
+    response = client.post("/reports/quarterly", json=body)
     assert response.status_code == 200
     assert response.headers["content-type"].startswith(PPTX)
-    assert response.headers["content-disposition"] == 'attachment; filename="report-trimestrale-2026-Q3.pptx"'
+    assert response.headers["content-disposition"] == f'attachment; filename="report-trimestrale-2026-Q3{suffix}.pptx"'
     assert response.content == b"PPTX-BYTES"
     scope = seen["scope"]
     assert (scope.organization_id, scope.account_ids) == (ORG.id, [ACC_1])
+    assert scope.presentation_mode is presentation
     assert (scope.year, scope.quarter, scope.language) == (2026, 3, "en")
     assert (scope.brand, scope.category, scope.asins) == ("TESTBRAND", "Toys", ["B0TEST0001"])
 

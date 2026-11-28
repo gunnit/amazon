@@ -3,6 +3,7 @@ import io
 import json
 import os
 import uuid
+import zipfile
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from types import SimpleNamespace
@@ -10,9 +11,11 @@ from types import SimpleNamespace
 import pytest
 import pytest_asyncio
 from pptx import Presentation
+from pptx.enum.shapes import MSO_SHAPE_TYPE
 
 from app.services.quarterly_report import data as qdata
 from app.services.quarterly_report import insights as qinsights
+from app.services.quarterly_report import service as qservice
 from app.services.quarterly_report.data import (
     Metric,
     QuarterData,
@@ -741,6 +744,72 @@ def _slide_text(slide) -> str:
             for row in shape.table.rows:
                 parts.extend(cell.text for cell in row.cells)
     return "\n".join(parts)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("language", ["it", "en"])
+async def test_presentation_archive_contains_only_localized_aggregate_figures(monkeypatch, language):
+    data = _full_data(language)
+    data.scope.presentation_mode = True
+    data.scope.brand = "PrivateMarkerBrand"
+    data.scope.category = "PrivateMarkerCategory"
+    data.scope.asins = ["B0HIDDEN01"]
+    data.accounts = [{"country": "IT", "name": "PrivateMarkerAccount", "id": ACC},
+                     {"country": "PrivateMarkerCountry"}]
+    data.kpis.append(_metric("PrivateMarkerKPI", 100))
+    data.search_terms[0]["term"] = "PrivateMarkerQuery"
+    data.top_asins[0]["title"] = "PrivateMarkerProduct"
+    data.competitors[0]["title"] = "PrivateMarkerCompetitor"
+    data.catalogue["open_anomalies"] = {"PrivateMarkerAnomaly": 71, "content_changed": 2}
+    data.current_coverage = qdata.ReportCoverage(92, 23, "partial")
+    data.coverage_note = "PrivateMarkerCoverage"
+    data.data_gaps = ["PrivateMarkerNote"]
+
+    async def load(db, scope):
+        return data
+
+    def reject_insights(*args):
+        pytest.fail("Presentation export must not call rule or AI insight generation")
+
+    monkeypatch.setattr(qservice, "collect_quarter_data", load)
+    monkeypatch.setattr(qservice, "build_insights", reject_insights)
+    contents = await qservice.generate_quarterly_deck(None, data.scope)
+    with zipfile.ZipFile(io.BytesIO(contents)) as archive:
+        for path in archive.namelist():
+            part = path.encode().lower() + archive.read(path).lower()
+            for identifier in ("PrivateMarker", "B0TEST", "B0HIDDEN01", "OTHERBRAND", str(ACC)):
+                assert identifier.lower().encode() not in part, path
+
+    slides = Presentation(io.BytesIO(contents)).slides
+    assert len(slides) == 4
+    cover, kpis, trend, catalogue = [_slide_text(slide) for slide in slides]
+    assert ("RISULTATI TRIMESTRALI" if language == "it" else "QUARTERLY RESULTS") in cover
+    assert ("Selezione di prodotti filtrata" if language == "it" else "Filtered product selection") in cover
+    assert "IT" in cover and "Q3 2026" in cover
+    assert ("€ 12.000" if language == "it" else "€12,000") in kpis
+    assert ("23 giorni su 92" if language == "it" else "23 of 92") in kpis
+    assert ("parziale" if language == "it" else "partial") in kpis
+    assert ("Andamento mensile" if language == "it" else "Monthly trend") in trend
+    assert "73" in catalogue
+    for chart_slide in (slides[2], slides[3]):
+        assert any(shape.shape_type == MSO_SHAPE_TYPE.PICTURE for shape in chart_slide.shapes)
+    assert data.scope.brand == "PrivateMarkerBrand" and data.top_asins[0]["title"] == "PrivateMarkerProduct"
+
+
+@pytest.mark.asyncio
+async def test_presentation_applies_product_filters_to_source_aggregates(monkeypatch):
+    selected_asins = ["B0HIDDEN01"]
+    calls = _install(monkeypatch, scope_asins=selected_asins, daily={Q3_2026: [_day(Q3_2026, 890, 12)]},
+                     coverage={Q3_2026: qdata.ReportCoverage(92, 1, "partial")})
+    scope = QuarterScope(ORG, [ACC], 2026, 3, brand="Brand", category="Category", asins=selected_asins,
+                         presentation_mode=True)
+    data = await collect_quarter_data(None, scope)
+    assert calls["scope_asins"] == [("Brand", "Category", selected_asins)]
+    assert calls["daily"] == calls["asin_ads"] == [selected_asins] * 3
+    assert _kpis(data)["revenue"].value == 890
+    assert _kpis(data)["tacos"].value is None
+    assert data.current_coverage == qdata.ReportCoverage(92, 1, "partial")
+    assert "terms" not in calls and "competitors" not in calls
 
 
 def test_deck_is_valid_pptx_with_expected_slide_count():

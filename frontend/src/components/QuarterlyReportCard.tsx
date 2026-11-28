@@ -7,12 +7,14 @@ import type { AmazonAccount } from '@/types'
 import { downloadBlob } from '@/lib/utils'
 import { apiErrorDetail } from '@/lib/apiError'
 import { useTranslation } from '@/i18n'
+import { useFilterStore } from '@/store/filterStore'
 import { useToast } from '@/components/ui/use-toast'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import { Switch } from '@/components/ui/switch'
 import {
   Select,
   SelectContent,
@@ -55,6 +57,7 @@ export function QuarterlyReportCard() {
   const [category, setCategory] = useState('')
   const [asinsText, setAsinsText] = useState('')
   const [reportLanguage, setReportLanguage] = useState<'it' | 'en'>(language === 'en' ? 'en' : 'it')
+  const [presentationMode, setPresentationMode] = useState(() => useFilterStore.getState().campaignPrivacy)
 
   const { data: accounts = [] } = useQuery<AmazonAccount[]>({
     queryKey: ['accounts'],
@@ -71,8 +74,8 @@ export function QuarterlyReportCard() {
   const years = Array.from({ length: thisYear - 2020 + 1 }, (_, index) => thisYear - index)
 
   const generateMutation = useMutation({
-    mutationFn: async () => {
-      const blob = await reportsApi.generateQuarterlyReport({
+    mutationFn: () =>
+      reportsApi.generateQuarterlyReport({
         account_ids: accountIds,
         year,
         quarter,
@@ -80,9 +83,8 @@ export function QuarterlyReportCard() {
         category: category.trim() || undefined,
         asins: asins.length > 0 ? asins : undefined,
         language: reportLanguage,
-      })
-      return { blob, filename: `report-trimestrale-${year}-Q${quarter}.pptx` }
-    },
+        presentation_mode: presentationMode,
+      }),
     onSuccess: ({ blob, filename }) => {
       downloadBlob(blob, filename)
       toast({ title: t('quarterlyReport.ready') })
@@ -212,6 +214,21 @@ export function QuarterlyReportCard() {
           <p className={`text-xs ${tooManyAsins ? 'text-destructive' : 'text-muted-foreground'}`}>
             {t('quarterlyReport.asinsHint', { n: asins.length, max: MAX_ASINS })}
           </p>
+        </div>
+
+        <div className="flex items-center justify-between gap-4">
+          <div className="grid gap-1">
+            <Label htmlFor="quarterly-report-presentation">{t('quarterlyReport.presentationMode')}</Label>
+            <p id="quarterly-report-presentation-hint" className="text-xs text-muted-foreground">
+              {t('quarterlyReport.presentationHint')}
+            </p>
+          </div>
+          <Switch
+            id="quarterly-report-presentation"
+            aria-describedby="quarterly-report-presentation-hint"
+            checked={presentationMode}
+            onCheckedChange={setPresentationMode}
+          />
         </div>
 
         <div>

@@ -16,7 +16,7 @@ Each query is a small ``fetch_*`` function so tests can replace it.
 from __future__ import annotations
 
 import calendar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date
 from typing import Any, Literal, Optional
 from uuid import UUID
@@ -24,6 +24,7 @@ from uuid import UUID
 from sqlalchemy import Text, and_, bindparam, func, literal_column, select
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 
+from app.core.amazon.sp_api_client import MARKETPLACE_MAP
 from app.models.advertising import AdvertisingCampaign, AdvertisingMetrics, AdvertisingMetricsByAsin
 from app.models.amazon_account import AmazonAccount
 from app.models.brand_search_term import BrandSearchTerm
@@ -70,6 +71,7 @@ class QuarterScope:
     category: Optional[str] = None
     asins: Optional[list[str]] = None
     language: Literal["it", "en"] = "it"
+    presentation_mode: bool = False
 
     @property
     def filtered(self) -> bool:
@@ -100,6 +102,7 @@ class QuarterData:
     # {"id", "name", "type": "seller"|"vendor", "country"} per account in scope.
     accounts: list[dict] = field(default_factory=list)
     coverage_note: Optional[str] = None
+    current_coverage: Optional[ReportCoverage] = None
 
 
 @dataclass
@@ -124,6 +127,42 @@ class ReportCoverage:
     @property
     def retail_complete(self) -> bool:
         return self.required_days > 0 and self.retail_days == self.required_days
+
+
+def presentation_figures(data: QuarterData) -> QuarterData:
+    """Project only figures and fixed labels after the original account and product filters ran."""
+    scope = replace(data.scope, account_ids=[], brand=None, category=None, asins=None)
+    countries = {account.get("country") for account in data.accounts}
+    known_countries = sorted(countries.intersection(MARKETPLACE_MAP.keys() | EURO_MARKETPLACES))
+    coverage = data.current_coverage
+    if coverage and coverage.required_days > 0 and coverage.ads in {"full", "partial", "none"}:
+        coverage_note = t(scope.language, "gap_report_coverage", quarter=quarter_label(scope.year, scope.quarter),
+                          observed=int(coverage.retail_days), required=int(coverage.required_days),
+                          ads=t(scope.language, f"coverage_{coverage.ads}"))
+    else:
+        coverage_note = t(scope.language, "presentation_coverage_unavailable")
+    if countries - EURO_MARKETPLACES:
+        coverage_note += "\n" + t(scope.language, "presentation_currency")
+
+    catalogue = data.catalogue or {}
+    states = catalogue.get("states") or {}
+    anomalies = sum(int(n) for n in (catalogue.get("open_anomalies") or {}).values())
+    allowed_metrics = {(key, unit) for key, unit, _ in KPI_SPECS}
+    return QuarterData(
+        scope=scope,
+        kpis=[metric for metric in data.kpis
+              if (metric.key, metric.unit) in allowed_metrics and metric.provenance in {"actual", "estimated"}],
+        monthly=[{key: row.get(key) for key in ("month", "revenue", "revenue_last_year")}
+                 for row in data.monthly],
+        catalogue={
+            "states": {state: int(states.get(state, 0)) for state in QUALITY_STATES},
+            "total": int(catalogue.get("total") or 0),
+            "as_of": catalogue.get("as_of"),
+            "open_anomalies": {"total": anomalies} if anomalies else {},
+        },
+        accounts=[{"country": country} for country in known_countries],
+        coverage_note=coverage_note, top_asins=[], bottom_asins=[], search_terms=[], competitors=[], data_gaps=[],
+    )
 
 
 # --- periods and arithmetic ----------------------------------------------------------
@@ -669,11 +708,14 @@ async def collect_quarter_data(db, scope: QuarterScope) -> QuarterData:
 
     totals: dict[str, PeriodTotals] = {}
     daily: dict[str, list] = {}
+    current_coverage = None
     current_coverage_note = None
     for name, (label, (p_start, p_end)) in periods.items():
         # The KPI slide describes the current quarter as quarter-to-date.
         p_end = min(p_end, date.today())
         coverage = await fetch_report_coverage(db, account_ids, p_start, p_end, by_asin=scope.filtered)
+        if name == "current":
+            current_coverage = coverage
         if coverage.required_days and (not coverage.retail_complete or coverage.ads != "full"):
             note = t(lang, "gap_report_coverage", quarter=label,
                      observed=coverage.retail_days, required=coverage.required_days,
@@ -710,12 +752,6 @@ async def collect_quarter_data(db, scope: QuarterScope) -> QuarterData:
     if foreign:
         gaps.append(t(lang, "gap_currency", countries=", ".join(foreign)))
 
-    prev_start, prev_end = periods["previous"][1]
-    top, bottom = _rank_asins(
-        await fetch_asin_sales(db, account_ids, start, end, scope_asins),
-        await fetch_asin_sales(db, account_ids, prev_start, prev_end, scope_asins),
-    )
-
     snapshots = await fetch_quality_states(db, account_ids, scope_asins)
     states = {state: 0 for state in QUALITY_STATES}
     for row in snapshots:
@@ -728,6 +764,21 @@ async def collect_quarter_data(db, scope: QuarterScope) -> QuarterData:
     }
     if not snapshots:
         gaps.append(t(lang, "gap_catalogue_empty"))
+
+    data = QuarterData(
+        scope=scope, kpis=build_kpis(totals["current"], totals["previous"], totals["last_year"]),
+        monthly=_monthly(start, daily["current"], daily["last_year"]), catalogue=catalogue,
+        accounts=accounts, data_gaps=gaps, current_coverage=current_coverage, coverage_note=current_coverage_note,
+        top_asins=[], bottom_asins=[], search_terms=[], competitors=[],
+    )
+    if scope.presentation_mode:
+        return data
+
+    prev_start, prev_end = periods["previous"][1]
+    data.top_asins, data.bottom_asins = _rank_asins(
+        await fetch_asin_sales(db, account_ids, start, end, scope_asins),
+        await fetch_asin_sales(db, account_ids, prev_start, prev_end, scope_asins),
+    )
 
     search_terms: list[dict] = []
     sellers = [a["id"] for a in accounts if a["type"] == "seller"]
@@ -755,16 +806,6 @@ async def collect_quarter_data(db, scope: QuarterScope) -> QuarterData:
     if not competitors:
         gaps.append(t(lang, "gap_competitors_empty"))
 
-    return QuarterData(
-        scope=scope,
-        kpis=build_kpis(totals["current"], totals["previous"], totals["last_year"]),
-        monthly=_monthly(start, daily["current"], daily["last_year"]),
-        top_asins=top,
-        bottom_asins=bottom,
-        catalogue=catalogue,
-        search_terms=search_terms,
-        competitors=competitors,
-        data_gaps=gaps,
-        accounts=accounts,
-        coverage_note=current_coverage_note,
-    )
+    data.search_terms = search_terms
+    data.competitors = competitors
+    return data

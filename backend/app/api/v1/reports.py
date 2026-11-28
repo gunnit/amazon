@@ -491,12 +491,13 @@ async def generate_quarterly_report(
         category=payload.category,
         asins=payload.asins,
         language=payload.language,
+        presentation_mode=payload.presentation_mode,
     )
     try:
         deck = await generate_quarterly_deck(db, scope)
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc))
-    filename = quarterly_filename(payload.year, payload.quarter)
+    filename = quarterly_filename(payload.year, payload.quarter, presentation_mode=payload.presentation_mode)
     return Response(
         content=deck,
         media_type=PPTX_CONTENT_TYPE,

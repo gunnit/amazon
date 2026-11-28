@@ -124,6 +124,11 @@ COPY: dict[str, dict[str, str]] = {
         "anomaly_theme_changed": "Tema di variazione cambiato",
         # Slides
         "cover_title": "Business review trimestrale",
+        "presentation_title": "Risultati trimestrali",
+        "presentation_filtered": "Selezione di prodotti filtrata",
+        "presentation_coverage_unavailable": "Copertura Retail e Ads non disponibile per questo periodo.",
+        "presentation_currency": "Gli importi dei paesi con valuta diversa dall'euro sono sommati in valuta locale.",
+        "presentation_anomalies_total": "Totale",
         "cover_countries": "Paesi: {countries}",
         "cover_brand": "Brand: {brand}",
         "cover_category": "Categoria: {category}",
@@ -287,6 +292,11 @@ COPY: dict[str, dict[str, str]] = {
         "anomaly_unexpected_child": "Unexpected child",
         "anomaly_theme_changed": "Variation theme changed",
         "cover_title": "Quarterly business review",
+        "presentation_title": "Quarterly results",
+        "presentation_filtered": "Filtered product selection",
+        "presentation_coverage_unavailable": "Retail and Ads coverage is unavailable for this period.",
+        "presentation_currency": "Amounts for non-euro markets are summed in local currency.",
+        "presentation_anomalies_total": "Total",
         "cover_countries": "Countries: {countries}",
         "cover_brand": "Brand: {brand}",
         "cover_category": "Category: {category}",
@@ -418,6 +428,7 @@ class _Context:
     previous: str
     last_year: str
     in_progress: bool
+    presentation_filtered: bool
 
     @property
     def language(self) -> str:
@@ -442,7 +453,8 @@ def _chunks(rows: list, size: int = _TABLE_ROWS) -> list[list]:
 def _no_data(deck, slide, ctx: _Context, x=DeckTheme.MARGIN, y=_TOP, w=None, h=1.6,
              title: Optional[str] = None) -> None:
     deck.callout(slide, x, y, w or DeckTheme.content_w(), h, title or ctx.t("no_data"),
-                 ctx.t("no_data_body"), accent=DeckTheme.NEUTRAL_BAR)
+                 "" if ctx.data.scope.presentation_mode else ctx.t("no_data_body"),
+                 accent=DeckTheme.NEUTRAL_BAR)
 
 
 def _content_slide(deck, title: str, subtitle: str = ""):
@@ -458,7 +470,7 @@ def _cover(deck, ctx: _Context) -> None:
     slide = deck.blank_slide()
     width = DeckTheme.SLIDE_W - 2.0
     deck.rect(slide, 0, 0, DeckTheme.SLIDE_W, DeckTheme.SLIDE_H, DeckTheme.BRAND_PRIMARY)
-    title = ctx.t("cover_title").upper()
+    title = ctx.t("presentation_title" if scope.presentation_mode else "cover_title").upper()
     deck.text(slide, 1.0, 1.5, width, 1.3, title,
               size=fit_size(title, width, DeckTheme.TYPE["cover_title"], minimum=32),
               bold=True, color=DeckTheme.WHITE, align="center", anchor="middle")
@@ -466,6 +478,8 @@ def _cover(deck, ctx: _Context) -> None:
               color=DeckTheme.WHITE, align="center", anchor="middle")
     countries = sorted({a.get("country") for a in ctx.data.accounts if a.get("country")})
     lines = [ctx.t("cover_countries", countries=", ".join(countries))] if countries else []
+    if ctx.presentation_filtered:
+        lines.append(ctx.t("presentation_filtered"))
     if scope.brand:
         lines.append(ctx.t("cover_brand", brand=scope.brand))
     if scope.category:
@@ -624,8 +638,11 @@ def _catalogue(deck, ctx: _Context) -> None:
     deck.text(slide, x, _TOP - 0.1, 6.0, 0.35, ctx.t("anomalies_heading"),
               size=DeckTheme.TYPE["body"] + 2, bold=True, color=DeckTheme.INK)
     if anomalies:
-        rows = [[_anomaly_label(ctx, kind), ctx.fmt.integer(count)]
-                for kind, count in sorted(anomalies.items(), key=lambda item: -item[1])]
+        if ctx.data.scope.presentation_mode:
+            rows = [[ctx.t("presentation_anomalies_total"), ctx.fmt.integer(anomalies["total"])]]
+        else:
+            rows = [[_anomaly_label(ctx, kind), ctx.fmt.integer(count)]
+                    for kind, count in sorted(anomalies.items(), key=lambda item: -item[1])]
         deck.table(slide, x, _TOP + 0.35, [ctx.t("col_kind"), ctx.t("col_count")], rows, [4.6, 1.6])
     else:
         deck.callout(slide, x, _TOP + 0.35, 6.2, 1.2, ctx.t("no_anomalies"), "",
@@ -728,8 +745,14 @@ _SLIDES = (_cover, _kpis, _trend, _asins, _catalogue, _search_terms, _competitor
 
 def build_quarterly_deck(data: "QuarterData", insights: list["Insight"]) -> bytes:
     """The quarterly review as PPTX bytes."""
-    from app.services.quarterly_report.data import previous_quarter, quarter_bounds, quarter_label
+    from app.services.quarterly_report.data import presentation_figures, previous_quarter, quarter_bounds, quarter_label
 
+    slides = _SLIDES
+    presentation_filtered = data.scope.presentation_mode and data.scope.filtered
+    if data.scope.presentation_mode:
+        data = presentation_figures(data)
+        insights = []
+        slides = (_cover, _kpis, _trend, _catalogue)
     scope = data.scope
     prev_year, prev_q = previous_quarter(scope.year, scope.quarter)
     ctx = _Context(
@@ -740,8 +763,9 @@ def build_quarterly_deck(data: "QuarterData", insights: list["Insight"]) -> byte
         previous=quarter_label(prev_year, prev_q),
         last_year=quarter_label(scope.year - 1, scope.quarter),
         in_progress=quarter_bounds(scope.year, scope.quarter)[1] >= date.today(),
+        presentation_filtered=presentation_filtered,
     )
     deck = DeckBuilder(brand=" · ".join(part for part in (scope.brand, ctx.current) if part))
-    for render in _SLIDES:
+    for render in slides:
         render(deck, ctx)
     return deck.to_bytes()

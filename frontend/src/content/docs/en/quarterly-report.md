@@ -22,6 +22,8 @@ A section with no data still gets its slide, with the message "No data available
 
 From **Performance**, in the **Quarterly report** card: choose year, quarter, language (Italian or English) and at least one account; each account is a country. The optional filters are **Brand**, **Category** and a list of **ASINs** (up to 500, one per line or comma-separated). **Generate quarterly report** downloads the file. The Dashboard now has brand and category filters too.
 
+To present the figures under an account alias, turn on **Presentation mode**. The file ending in `-presentation.pptx` contains four slides covering the period and countries, KPIs and data coverage, monthly trends, and catalogue totals. Your filters apply to the figures. The export omits client names and product identifiers.
+
 ## Scheduling it
 
 In the scheduled reports pick the **Quarterly** frequency: the report goes out on the first day of each quarter at the time you set and covers the quarter just ended, for the chosen accounts or all of them. The quarterly report cannot be combined with other reports. Sending by e-mail follows the same rules as the other scheduled reports (see Email reports).

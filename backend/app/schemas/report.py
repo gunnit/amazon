@@ -348,3 +348,4 @@ class QuarterlyReportRequest(BaseModel):
     category: Optional[str] = Field(default=None, max_length=255)
     asins: Optional[List[str]] = Field(default=None, max_length=500)
     language: Literal["it", "en"] = "it"
+    presentation_mode: bool = False
