@@ -3,13 +3,13 @@ from __future__ import annotations
 from datetime import datetime, date, timedelta, timezone
 from typing import Optional, List, Dict, Any
 from uuid import UUID
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 import asyncio
 import logging
 import time
 
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import delete, func, or_, select, text
+from sqlalchemy import delete, func, or_, select, text, tuple_, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 
@@ -131,11 +131,77 @@ def _month_windows(start_date: date, end_date: date) -> List[tuple]:
     return windows
 
 
+def _vendor_ordered_metrics(entry: dict, sourcing_only: bool):
+    if sourcing_only:
+        # Amazon only publishes ordered amounts/units in the MANUFACTURING
+        # view. Shipping currency still comes from the account's report.
+        return None, None, entry["shippedRevenue"]["currencyCode"]
+    revenue = entry.get("orderedRevenue", {})
+    amount = Decimal(str(revenue.get("amount", 0))) if isinstance(revenue, dict) else Decimal("0")
+    currency = revenue.get("currencyCode", "EUR") if isinstance(revenue, dict) else "EUR"
+    return entry.get("orderedUnits", 0) or 0, amount, currency
+
+
+def _sourcing_day_rows(aggregates, asin_rows, start, end, currency):
+    """Keep days whose complete, single-currency ASIN detail matches Amazon's total."""
+    by_date = {}
+    items = {}
+    invalid = set()
+    for rows, by_asin in ((aggregates, False), (asin_rows, True)):
+        for row in rows:
+            if not isinstance(row, dict):
+                return [], []
+            day = DataExtractionService._parse_report_date(row.get("startDate"))
+            if not day:
+                return [], []
+            if not start <= day <= end:
+                continue
+            try:
+                revenue = Decimal(str(row["shippedRevenue"]["amount"]))
+                cogs = Decimal(str(row["shippedCogs"]["amount"]))
+                units = row["shippedUnits"]
+                if (DataExtractionService._parse_report_date(row["endDate"]) != day
+                        or row["shippedRevenue"]["currencyCode"] != currency
+                        or row["shippedCogs"]["currencyCode"] != currency
+                        or not revenue.is_finite() or not cogs.is_finite() or type(units) is not int):
+                    raise ValueError
+                metrics = (revenue, cogs, units)
+                if by_asin:
+                    asin = row["asin"]
+                    day_items = items.setdefault(day, {})
+                    if not asin or asin in day_items:
+                        raise ValueError
+                    day_items[asin] = (row, metrics)
+                else:
+                    if day in by_date:
+                        raise ValueError
+                    by_date[day] = (row, metrics)
+            except (KeyError, ValueError, TypeError, InvalidOperation):
+                invalid.add(day)
+
+    accepted_aggregates = []
+    accepted_items = []
+    for day, (aggregate, (revenue, cogs, units)) in by_date.items():
+        if day in invalid:
+            continue
+        day_items = items.get(day, {})
+        metrics = [values for _row, values in day_items.values()]
+        if (sum(value[0] for value in metrics) != revenue
+                or sum(value[1] for value in metrics) != cogs
+                or sum(value[2] for value in metrics) != units):
+            continue
+        accepted_aggregates.append(aggregate)
+        accepted_items.extend(row for row, _values in day_items.values())
+    return accepted_aggregates, accepted_items
+
+
 class DataExtractionService:
     """Service for extracting data from Amazon."""
 
     def __init__(self, db: AsyncSession):
         self.db = db
+        # Each backfill reuses its extraction service across 15-day windows.
+        self._sourcing_only_sales_accounts: set[UUID] = set()
         # Populated by sync_vendor_sales_data when the PO fallback path is used.
         # sync_account reads it to add a non-fatal warning to the account.
         self.vendor_sales_used_po_fallback: bool = False
@@ -631,23 +697,18 @@ class DataExtractionService:
     async def _upsert_sales_record(self, values: dict) -> None:
         """Insert or update a sales record using ON CONFLICT DO UPDATE."""
         stmt = pg_insert(SalesData).values(**values)
+        columns = ("currency", "shipped_revenue", "shipped_units", "shipped_cogs")
+        # SOURCING provides no order or traffic metrics. Preserve previous
+        # values on conflict; a new row's unknown ordered fields are NULL.
+        if values.get("ordered_product_sales", 0) is not None:
+            columns += (
+                "sku", "units_ordered", "units_ordered_b2b", "ordered_product_sales",
+                "ordered_product_sales_b2b", "total_order_items", "browser_sessions",
+                "mobile_sessions", "page_views",
+            )
         stmt = stmt.on_conflict_do_update(
             constraint="uq_sales_data_account_date_asin",
-            set_={
-                "sku": stmt.excluded.sku,
-                "units_ordered": stmt.excluded.units_ordered,
-                "units_ordered_b2b": stmt.excluded.units_ordered_b2b,
-                "ordered_product_sales": stmt.excluded.ordered_product_sales,
-                "ordered_product_sales_b2b": stmt.excluded.ordered_product_sales_b2b,
-                "total_order_items": stmt.excluded.total_order_items,
-                "browser_sessions": stmt.excluded.browser_sessions,
-                "mobile_sessions": stmt.excluded.mobile_sessions,
-                "page_views": stmt.excluded.page_views,
-                "currency": stmt.excluded.currency,
-                "shipped_revenue": stmt.excluded.shipped_revenue,
-                "shipped_units": stmt.excluded.shipped_units,
-                "shipped_cogs": stmt.excluded.shipped_cogs,
-            },
+            set_={name: stmt.excluded[name] for name in columns},
         )
         await self.db.execute(stmt)
 
@@ -741,6 +802,18 @@ class DataExtractionService:
 
     # ---- Vendor Sales Data ----
 
+    def _primary_vendor_sales_report(self, client, account, start, end):
+        if account.id not in self._sourcing_only_sales_accounts:
+            try:
+                return client.get_vendor_sales_report(start, end)
+            except AmazonAPIError as exc:
+                detail = "distributorView parameter contains an invalid value. Valid values are SOURCING"
+                if getattr(exc, "error_code", None) != "REPORT_FATAL" or not str(exc).rstrip(". ").endswith(detail):
+                    raise
+                self._sourcing_only_sales_accounts.add(account.id)
+                logger.info("Amazon permits only SOURCING sales reports for %s", account.account_name)
+        return client.get_vendor_sales_report(start, end, distributor_view="SOURCING")
+
     async def sync_vendor_sales_data(
         self,
         account: AmazonAccount,
@@ -782,9 +855,9 @@ class DataExtractionService:
 
         def _accumulate_daily(
             entry_date: date,
-            units: int,
-            sales: Decimal,
-            order_items: int,
+            units: Optional[int],
+            sales: Optional[Decimal],
+            order_items: Optional[int],
             currency: str,
             shipped_revenue: Optional[Decimal] = None,
             shipped_units: Optional[int] = None,
@@ -792,9 +865,10 @@ class DataExtractionService:
         ):
             if entry_date in daily_totals:
                 dt = daily_totals[entry_date]
-                dt["units_ordered"] += units
-                dt["ordered_product_sales"] += sales
-                dt["total_order_items"] += order_items
+                if units is not None:
+                    dt["units_ordered"] += units
+                    dt["ordered_product_sales"] += sales
+                    dt["total_order_items"] += order_items
                 if shipped_revenue is not None:
                     dt["shipped_revenue"] = shipped_revenue
                 if shipped_units is not None:
@@ -826,7 +900,7 @@ class DataExtractionService:
 
         for window_start, window_end in windows:
             try:
-                report = client.get_vendor_sales_report(window_start, window_end)
+                report = self._primary_vendor_sales_report(client, account, window_start, window_end)
             except AmazonAPIError as exc:
                 # A single window failing must not abort the others, and must
                 # not delete that window's rows; only an all-windows failure
@@ -840,6 +914,21 @@ class DataExtractionService:
 
             sales_by_asin = report.get("salesByAsin", []) or []
             sales_aggregate = report.get("salesAggregate", []) or []
+            sourcing_only = account.id in self._sourcing_only_sales_accounts
+            if sourcing_only:
+                from app.services.catalog_service import _marketplace_currency
+
+                # Use only dates Amazon actually reported. A sparse or empty
+                # SOURCING response must not erase other dates or invent coverage.
+                original_days = len(sales_aggregate)
+                sales_aggregate, sales_by_asin = _sourcing_day_rows(
+                    sales_aggregate, sales_by_asin, window_start, window_end,
+                    _marketplace_currency(account.marketplace_country),
+                )
+                reported_dates = {self._parse_report_date(entry["startDate"]) for entry in sales_aggregate}
+                if sales_aggregate and len(sales_aggregate) < original_days:
+                    self.vendor_sales_months_skipped += 1
+                    logger.warning("Incomplete SOURCING days for %s %s..%s", account.account_name, window_start, window_end)
             if not sales_by_asin and not sales_aggregate:
                 # No data for the window: do not delete; previously populated
                 # dates must survive an empty re-fetch.
@@ -857,17 +946,20 @@ class DataExtractionService:
             # so shipped values are keyed by (asin, date) / date.
             shipped_by_asin_date: Dict[tuple, dict] = {}
             shipped_agg_by_date: Dict[date, dict] = {}
-            try:
-                sreport = client.get_vendor_sales_report(
-                    window_start, window_end, distributor_view="SOURCING"
-                )
-            except AmazonAPIError as exc:
-                logger.warning(
-                    "Vendor SOURCING sales report unavailable for %s %s..%s, "
-                    "shipped metrics left null: %s",
-                    account.account_name, window_start, window_end, exc,
-                )
-                sreport = {}
+            if sourcing_only:
+                sreport = {"salesAggregate": sales_aggregate, "salesByAsin": sales_by_asin}
+            else:
+                try:
+                    sreport = client.get_vendor_sales_report(
+                        window_start, window_end, distributor_view="SOURCING"
+                    )
+                except AmazonAPIError as exc:
+                    logger.warning(
+                        "Vendor SOURCING sales report unavailable for %s %s..%s, "
+                        "shipped metrics left null: %s",
+                        account.account_name, window_start, window_end, exc,
+                    )
+                    sreport = {}
 
             # When SOURCING answered, an ASIN-day it did not list shipped zero;
             # writing NULL instead would make it fall back to ordered revenue and
@@ -899,24 +991,33 @@ class DataExtractionService:
                     "cogs": Decimal(str(s_cogs.get("amount", 0))) if isinstance(s_cogs, dict) else Decimal("0"),
                 }
 
-            # We have fresh data for this window — replace its rows atomically.
-            await self.db.execute(
-                delete(SalesData).where(
+            if sourcing_only:
+                # Retain previous ordered figures. ASINs no longer included in
+                # the fresh report shipped zero on its covered days.
+                await self.db.execute(
+                    update(SalesData).where(
+                        SalesData.account_id == account.id, SalesData.date.in_(reported_dates),
+                    ).values(shipped_revenue=0, shipped_units=0, shipped_cogs=0)
+                )
+                returned_keys = [
+                    (e["asin"], self._parse_report_date(e["startDate"])) for e in sales_by_asin
+                    if e.get("asin") and e.get("customerReturns") is not None
+                ]
+                if returned_keys:
+                    await self.db.execute(delete(ReturnData).where(
+                        ReturnData.account_id == account.id,
+                        tuple_(ReturnData.asin, ReturnData.return_date).in_(returned_keys),
+                    ))
+            else:
+                # Both sales and returns are replaced from the primary report.
+                await self.db.execute(delete(SalesData).where(
                     SalesData.account_id == account.id,
-                    SalesData.date >= window_start,
-                    SalesData.date <= window_end,
-                )
-            )
-            # Returns are derived from the same report rows; clear the same
-            # window so an ASIN whose returns dropped to zero in a re-sync does
-            # not leave a stale row behind.
-            await self.db.execute(
-                delete(ReturnData).where(
+                    SalesData.date >= window_start, SalesData.date <= window_end,
+                ))
+                await self.db.execute(delete(ReturnData).where(
                     ReturnData.account_id == account.id,
-                    ReturnData.return_date >= window_start,
-                    ReturnData.return_date <= window_end,
-                )
-            )
+                    ReturnData.return_date >= window_start, ReturnData.return_date <= window_end,
+                ))
 
             ordered_keys: set = set()
             for entry in sales_by_asin:
@@ -925,10 +1026,7 @@ class DataExtractionService:
                 if not asin or not entry_date:
                     continue
 
-                ordered_revenue = entry.get("orderedRevenue", {})
-                amount = Decimal(str(ordered_revenue.get("amount", 0))) if isinstance(ordered_revenue, dict) else Decimal("0")
-                currency = ordered_revenue.get("currencyCode", "EUR") if isinstance(ordered_revenue, dict) else "EUR"
-                units = entry.get("orderedUnits", 0) or 0
+                units, amount, currency = _vendor_ordered_metrics(entry, sourcing_only)
 
                 shipped = shipped_by_asin_date.get((asin, entry_date))
                 if shipped is None and sourcing_ok:
@@ -940,9 +1038,9 @@ class DataExtractionService:
                     "asin": asin,
                     "sku": None,
                     "units_ordered": units,
-                    "units_ordered_b2b": 0,
+                    "units_ordered_b2b": None if sourcing_only else 0,
                     "ordered_product_sales": amount,
-                    "ordered_product_sales_b2b": Decimal("0"),
+                    "ordered_product_sales_b2b": None if sourcing_only else Decimal("0"),
                     "total_order_items": units,
                     "currency": currency,
                     "shipped_revenue": shipped["revenue"] if shipped else None,
@@ -1002,10 +1100,7 @@ class DataExtractionService:
                 agg_date = self._parse_report_date(agg.get("startDate"))
                 if not agg_date:
                     continue
-                ordered_revenue = agg.get("orderedRevenue", {})
-                amount = Decimal(str(ordered_revenue.get("amount", 0))) if isinstance(ordered_revenue, dict) else Decimal("0")
-                currency = ordered_revenue.get("currencyCode", "EUR") if isinstance(ordered_revenue, dict) else "EUR"
-                units = agg.get("orderedUnits", 0) or 0
+                units, amount, currency = _vendor_ordered_metrics(agg, sourcing_only)
                 shipped_day = shipped_agg_by_date.get(agg_date)
                 _accumulate_daily(
                     agg_date, units, amount, units, currency,
@@ -1026,18 +1121,18 @@ class DataExtractionService:
                     self._parse_report_date(a.get("startDate")) for a in sales_aggregate
                 ) if d
             ]
-            if agg_dates:
+            if agg_dates and not sourcing_only:
                 cursor_day = min(agg_dates)
                 while cursor_day <= window_end:
                     if cursor_day not in daily_totals:
                         _accumulate_daily(cursor_day, 0, Decimal("0"), 0, "EUR")
                     cursor_day += timedelta(days=1)
 
-        if not report_rows_seen and not allow_po_fallback:
+        if not report_rows_seen and (not allow_po_fallback or account.id in self._sourcing_only_sales_accounts):
             await self.db.flush()
             logger.info(
                 "Vendor sales window %s..%s yielded no report data for %s; "
-                "PO fallback disabled for backfill, window left untouched",
+                "PO fallback disabled, window left untouched",
                 start_date, end_date, account.account_name,
             )
             return count
@@ -1146,9 +1241,9 @@ class DataExtractionService:
                 "asin": DAILY_TOTAL_ASIN,
                 "sku": None,
                 "units_ordered": totals["units_ordered"],
-                "units_ordered_b2b": 0,
+                "units_ordered_b2b": None if totals["units_ordered"] is None else 0,
                 "ordered_product_sales": totals["ordered_product_sales"],
-                "ordered_product_sales_b2b": Decimal("0"),
+                "ordered_product_sales_b2b": None if totals["ordered_product_sales"] is None else Decimal("0"),
                 "total_order_items": totals["total_order_items"],
                 "currency": totals["currency"],
                 "shipped_revenue": totals.get("shipped_revenue"),

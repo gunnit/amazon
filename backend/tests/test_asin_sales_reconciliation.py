@@ -7,12 +7,15 @@ Two independent defects broke that invariant:
   as that day's ordered revenue on top of the shipped total.
 """
 from datetime import date
+from decimal import Decimal
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import pytest
 
-from app.services.data_extraction import DAILY_TOTAL_ASIN, DataExtractionService
+from app.core.exceptions import AmazonAPIError
+from app.services.data_extraction import DAILY_TOTAL_ASIN, DataExtractionService, _sourcing_day_rows
 from app.services.sales_metrics import display_revenue_expr, display_units_expr
 
 
@@ -176,3 +179,106 @@ async def test_vendor_asin_day_missing_from_sourcing_is_shipped_zero(monkeypatch
 def test_display_expressions_treat_zero_shipped_as_real():
     assert "nullif" not in str(display_revenue_expr()).lower()
     assert "nullif" not in str(display_units_expr()).lower()
+
+
+@pytest.mark.asyncio
+async def test_sourcing_only_vendor_uses_reported_shipped_days_and_keeps_orders_unknown(monkeypatch):
+    service = DataExtractionService(FakeDb())
+    account = SimpleNamespace(id=uuid4(), account_name="Vendor", marketplace_country="GB")
+    unsupported = AmazonAPIError(
+        "Report 42 ended with status FATAL. Reason: Error in report request: "
+        "distributorView parameter contains an invalid value. Valid values are SOURCING",
+        error_code="REPORT_FATAL",
+    )
+    day = {
+        "startDate": "2026-03-02", "endDate": "2026-03-02",
+        "shippedRevenue": {"amount": "51.42", "currencyCode": "GBP"},
+        "shippedUnits": 4, "shippedCogs": {"amount": "28.40", "currencyCode": "GBP"},
+    }
+    report = {"salesAggregate": [day], "salesByAsin": [dict(day, asin="B0SOURCED", customerReturns=2)]}
+    client = Mock()
+    client.get_vendor_sales_report.side_effect = [unsupported, report, {}]
+    monkeypatch.setattr(service, "_create_sp_api_client", lambda *_: client)
+    upsert = AsyncMock()
+    returns = AsyncMock()
+    monkeypatch.setattr(service, "_upsert_sales_record", upsert)
+    monkeypatch.setattr(service, "_upsert_return_record", returns)
+
+    count = await service.sync_vendor_sales_data(
+        account, start_date=date(2026, 3, 1), end_date=date(2026, 3, 17),
+        allow_po_fallback=False,
+    )
+
+    assert count == 2
+    assert upsert.await_count == 2
+    rows = [call.args[0] for call in upsert.await_args_list]
+    assert {r["asin"] for r in rows} == {DAILY_TOTAL_ASIN, "B0SOURCED"}
+    for row in rows:
+        assert row["date"] == date(2026, 3, 2)
+        assert row["shipped_revenue"] == Decimal("51.42")
+        assert row["shipped_units"] == 4
+        assert row["currency"] == "GBP"
+        assert row["ordered_product_sales"] is row["units_ordered"] is row["total_order_items"] is None
+        assert row["units_ordered_b2b"] is row["ordered_product_sales_b2b"] is None
+    assert returns.await_args.args[0]["quantity"] == 2
+    assert not service.vendor_sales_used_po_fallback
+    assert service.vendor_sales_months_skipped == 1
+    calls = client.get_vendor_sales_report.call_args_list
+    assert [c.kwargs.get("distributor_view", "MANUFACTURING") for c in calls] == [
+        "MANUFACTURING", "SOURCING", "SOURCING",
+    ]
+    # The second (empty) window leaves its previous rows untouched. The
+    # first one replaces only March 2, the only day present in its aggregate.
+    assert len(service.db.executed) == 2
+    reset_shipped, clear_returns = service.db.executed
+    assert reset_shipped.is_update
+    assert [date(2026, 3, 2)] in reset_shipped.compile().params.values()
+    assert [("B0SOURCED", date(2026, 3, 2))] in clear_returns.compile().params.values()
+    await DataExtractionService._upsert_sales_record(service, rows[0])
+    updates = str(service.db.executed[-1]).split("DO UPDATE SET ")[1]
+    assert "shipped_revenue = excluded.shipped_revenue" in updates
+    assert "units_ordered =" not in updates and "ordered_product_sales =" not in updates
+    client.get_vendor_purchase_orders.assert_not_called()
+
+
+    # Other accounts on the same extraction service still probe their own view.
+    client.get_vendor_sales_report.side_effect = [AmazonAPIError("not ready", error_code="REPORT_FATAL")]
+    other = SimpleNamespace(id=uuid4(), account_name="Other vendor")
+    await service.sync_vendor_sales_data(
+        other, start_date=date(2026, 3, 1), end_date=date(2026, 3, 1), allow_po_fallback=False,
+    )
+    assert client.get_vendor_sales_report.call_count == 4
+    assert client.get_vendor_sales_report.call_args.kwargs == {}
+
+    # A temporary outage for a known sourcing-only account must not populate
+    # Retail coverage with estimated purchase orders.
+    client.get_vendor_sales_report.side_effect = [AmazonAPIError("report not ready")]
+    assert await service.sync_vendor_sales_data(
+        account, start_date=date(2026, 3, 1), end_date=date(2026, 3, 1),
+    ) == 0
+    assert not service.vendor_sales_used_po_fallback
+    client.get_vendor_purchase_orders.assert_not_called()
+
+
+@pytest.mark.parametrize("case", ["missing_asins", "wrong_currency", "missing_metric", "duplicate_asin", "different_total", "week_grain"])
+def test_incomplete_sourcing_day_cannot_reset_existing_shipments(case):
+    aggregate = {
+        "startDate": "2026-03-02", "endDate": "2026-03-02", "shippedUnits": 1,
+        "shippedRevenue": {"amount": 5, "currencyCode": "GBP"},
+        "shippedCogs": {"amount": 3, "currencyCode": "GBP"},
+    }
+    row = dict(aggregate, asin="ONE")
+    detail = [row]
+    if case == "missing_asins":
+        detail = []
+    elif case == "wrong_currency":
+        row["shippedRevenue"] = {"amount": 5, "currencyCode": "EUR"}
+    elif case == "missing_metric":
+        del row["shippedCogs"]
+    elif case == "duplicate_asin":
+        detail = [row, row]
+    elif case == "different_total":
+        row["shippedUnits"] = 2
+    elif case == "week_grain":
+        aggregate["endDate"] = "2026-03-08"
+    assert _sourcing_day_rows([aggregate], detail, date(2026, 3, 1), date(2026, 3, 3), "GBP") == ([], [])
