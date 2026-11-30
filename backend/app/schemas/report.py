@@ -39,6 +39,7 @@ class SalesDataAggregated(BaseModel):
     total_sales: Decimal
     total_orders: int
     currency: str
+    shipped_account_days: int = 0
 
 
 class InventoryDataResponse(BaseModel):

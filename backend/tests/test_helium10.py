@@ -185,6 +185,17 @@ def test_client_retries_once_after_401_with_a_new_token(monkeypatch):
     assert client.available
 
 
+def test_expired_session_is_reinitialized_once(monkeypatch):
+    fake = _FakeHttp(mcp_statuses=[404, 200, 200, 200])
+    monkeypatch.setattr(helium10.httpx, "post", fake.post)
+    client = _refreshing_client()
+    client._session_id = "expired"
+    assert client.call_tool("list_user_markets", {}) == {}
+    assert client._session_id == "s1"
+    assert len(fake.mcp_auth) == 4
+    assert len(fake.token_calls) == 1
+
+
 def test_failed_renewal_trips_the_breaker(monkeypatch):
     fake = _FakeHttp(token_status=400)
     monkeypatch.setattr(helium10.httpx, "post", fake.post)

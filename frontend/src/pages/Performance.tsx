@@ -580,6 +580,11 @@ function PanoramicaTab({
     { totalUnits: 0, totalSales: 0, totalOrders: 0 }
   ) || { totalUnits: 0, totalSales: 0, totalOrders: 0 }
 
+  const requestedDays = 1 + Math.round((Date.parse(dateRange.end) - Date.parse(dateRange.start)) / 86400000)
+  const expectedShippedDays = vendorAccountIds.length * requestedDays
+  const shippedDays = combinedSales?.reduce((sum, row) => sum + (row.shipped_account_days ?? 0), 0)
+  const partialShipments = hasVendor && !hasSeller && shippedDays != null && shippedDays < expectedShippedDays
+
   const salesCurrency =
     combinedSales?.[0]?.currency || sellerSales?.[0]?.currency || vendorSales?.[0]?.currency || 'EUR'
 
@@ -743,7 +748,8 @@ function PanoramicaTab({
         <Card>
           <CardContent className="pt-6">
             <div className="text-2xl font-bold">{formatCurrency(totals.totalSales, salesCurrency)}</div>
-            <p className="text-sm text-muted-foreground">{t('reports.totalRevenue')}</p>
+            <p className="text-sm text-muted-foreground">{t(partialShipments ? 'reports.partialRevenue' : 'reports.totalRevenue')}</p>
+            {partialShipments && <p className="text-xs text-muted-foreground">{t('reports.shippedCoverage', { observed: shippedDays, expected: expectedShippedDays })}</p>}
           </CardContent>
         </Card>
         <Card>
@@ -752,12 +758,12 @@ function PanoramicaTab({
             <p className="text-sm text-muted-foreground">{t('reports.unitsSold')}</p>
           </CardContent>
         </Card>
-        <Card>
+        {!hasVendor && <Card>
           <CardContent className="pt-6">
             <div className="text-2xl font-bold">{formatNumber(totals.totalOrders)}</div>
             <p className="text-sm text-muted-foreground">{t('reports.totalOrders')}</p>
           </CardContent>
-        </Card>
+        </Card>}
       </div>
 
       <Card>
@@ -892,7 +898,7 @@ function PanoramicaTab({
                           <ArrowUpDown className="h-3.5 w-3.5 text-muted-foreground" />
                         </button>
                       </th>
-                      <th className="py-3 px-4 font-medium">
+                      {!hasVendor && <th className="py-3 px-4 font-medium">
                         <button
                           type="button"
                           onClick={() => handleSalesSort('total_orders')}
@@ -901,7 +907,7 @@ function PanoramicaTab({
                           {t('common.orders')}
                           <ArrowUpDown className="h-3.5 w-3.5 text-muted-foreground" />
                         </button>
-                      </th>
+                      </th>}
                     </tr>
                   </thead>
                   <tbody>
@@ -919,7 +925,7 @@ function PanoramicaTab({
                         )}
                         <td className="py-3 px-4 text-right">{formatNumber(Number(row.total_units))}</td>
                         <td className="py-3 px-4 text-right">{formatCurrency(Number(row.total_sales), row.currency || salesCurrency)}</td>
-                        <td className="py-3 px-4 text-right">{formatNumber(Number(row.total_orders))}</td>
+                        {!hasVendor && <td className="py-3 px-4 text-right">{formatNumber(Number(row.total_orders))}</td>}
                       </tr>
                     ))}
                   </tbody>
@@ -1809,7 +1815,8 @@ function AdsVsOrganicTab({
   const ads = adsVsOrganicData?.ads_coverage
   const hasRetailReports = retail === 'full' || retail === 'partial'
   const hasAdsReports = ads === 'full' || ads === 'partial'
-  const hasAdsSplit = retail === 'full' && ads === 'full'
+  const fullCoverage = retail === 'full' && ads === 'full'
+  const hasAdsSplit = fullCoverage && adsVsOrganicData?.summary.organic_sales.value != null
   const hasAdsShare = hasAdsSplit && (adsVsOrganicData?.summary.total_sales.value ?? 0) > 0
   const periodLabel = t('analytics.vsPreviousPeriod')
   const adsComparisonLabel = ads === 'full' && adsVsOrganicData?.previous_ads_coverage === 'full' ? periodLabel : undefined
@@ -1881,7 +1888,7 @@ function AdsVsOrganicTab({
       {adsVsOrganicData && !hasAdsSplit && (
         <Alert>
           <AlertDescription>
-            <p>{t('analytics.splitRequiresReports')}</p>
+            <p>{t(fullCoverage ? 'analytics.splitIncomparable' : 'analytics.splitRequiresReports')}</p>
             {retail !== 'full' && (
               <p>
                 {t(`analytics.retailCoverage.${retail || 'unknown'}`)}{' '}
@@ -2075,6 +2082,7 @@ function AdsVsOrganicTab({
                     <tr className="border-b">
                       <th className="text-left py-3 px-4 font-medium">{t('reports.campaign')}</th>
                       <th className="text-right py-3 px-4 font-medium">{t('reports.spend')}</th>
+                      <th className="text-right py-3 px-4 font-medium">{t('analytics.advertisingSales')}</th>
                       <th className="text-right py-3 px-4 font-medium">{t('reports.impressions')}</th>
                       <th className="text-right py-3 px-4 font-medium">{t('reports.clicks')}</th>
                       <th className="text-right py-3 px-4 font-medium">{t('reports.ctr')}</th>
@@ -2091,6 +2099,7 @@ function AdsVsOrganicTab({
                           <CampaignLink accountId={campaign.account_id} campaignId={campaign.campaign_id} name={campaign.campaign_name} dateRange={dateRange} />
                         </td>
                         <td className="py-3 px-4 text-right">{formatCurrency(Number(campaign.spend), advertisingCurrency)}</td>
+                        <td className="py-3 px-4 text-right">{campaign.sales == null ? '-' : formatCurrency(Number(campaign.sales), advertisingCurrency)}</td>
                         <td className="py-3 px-4 text-right">{formatNumber(campaign.impressions)}</td>
                         <td className="py-3 px-4 text-right">{formatNumber(campaign.clicks)}</td>
                         <td className="py-3 px-4 text-right">

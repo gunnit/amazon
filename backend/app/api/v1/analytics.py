@@ -1354,6 +1354,8 @@ async def get_per_product_performance(
     When ``asin`` is supplied the aggregate is scoped to that single product,
     which powers the per-product analytics page.
     """
+    from app.models.amazon_account import AccountType
+
     await _validate_account_ids(db, organization.id, account_ids)
     asin = _normalize_optional_asin(asin)
     accounts_query = select(AmazonAccount.id).where(
@@ -1371,8 +1373,12 @@ async def get_per_product_performance(
             SalesData.asin.label("asin"),
             func.sum(display_units_expr()).label("total_units"),
             func.sum(display_revenue_expr()).label("total_revenue"),
-            func.sum(SalesData.total_order_items).label("total_orders"),
+            case(
+                (func.bool_and(AmazonAccount.account_type == AccountType.SELLER), func.sum(SalesData.total_order_items)),
+                else_=None,
+            ).label("total_orders"),
         )
+        .join(AmazonAccount, AmazonAccount.id == SalesData.account_id)
         .where(
             SalesData.account_id.in_(accounts_query),
             SalesData.asin != DAILY_TOTAL_ASIN,
@@ -1549,7 +1555,7 @@ async def get_per_product_performance(
         "roas": roas_col,
         "ad_spend": ad_spend_col,
     }[sort_col]
-    base = base.order_by(sort_expr.desc() if sort_desc else sort_expr.asc())
+    base = base.order_by((sort_expr.desc() if sort_desc else sort_expr.asc()).nulls_last(), sales_subq.c.asin)
     base = base.limit(limit).offset(offset)
 
     rows = (await db.execute(base)).all()
@@ -1579,7 +1585,7 @@ async def get_per_product_performance(
             sku=row.sku,
             total_units=int(row.total_units or 0),
             total_revenue=Decimal(row.total_revenue or 0),
-            total_orders=int(row.total_orders or 0),
+            total_orders=int(row.total_orders) if row.total_orders is not None else None,
             avg_price=None,
             current_bsr=row.current_bsr,
             bsr_change=None,

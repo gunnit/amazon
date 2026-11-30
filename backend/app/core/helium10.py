@@ -132,6 +132,8 @@ class Helium10Client:
             timeout=self.timeout,
         )
         if response.status_code >= 400:
+            if response.status_code not in (400, 401, 403):
+                response.raise_for_status()
             self._disabled_until = time.time() + AUTH_FAILURE_BACKOFF_SECONDS
             raise Helium10Error(
                 f"Helium 10 token renewal failed ({response.status_code}); reconnect with "
@@ -258,7 +260,16 @@ class Helium10Client:
             raise Helium10Error("Helium 10 temporarily disabled after auth failure")
         with self._lock:
             self._ensure_session()
-            result = self._rpc("tools/call", {"name": name, "arguments": arguments})
+            params = {"name": name, "arguments": arguments}
+            try:
+                result = self._rpc("tools/call", params)
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code != 404 or self._session_id is None:
+                    raise
+                # A server-side session can expire while our OAuth grant is valid.
+                self._session_id = None
+                self._ensure_session()
+                result = self._rpc("tools/call", params)
         if result.get("isError"):
             raise Helium10Error(f"tool {name} returned error: {result}")
         if result.get("structuredContent") is not None:

@@ -222,7 +222,7 @@ async def test_sourcing_only_vendor_uses_reported_shipped_days_and_keeps_orders_
         assert row["units_ordered_b2b"] is row["ordered_product_sales_b2b"] is None
     assert returns.await_args.args[0]["quantity"] == 2
     assert not service.vendor_sales_used_po_fallback
-    assert service.vendor_sales_months_skipped == 1
+    assert service.vendor_sales_months_skipped == 2  # sparse first window and empty second window
     calls = client.get_vendor_sales_report.call_args_list
     assert [c.kwargs.get("distributor_view", "MANUFACTURING") for c in calls] == [
         "MANUFACTURING", "SOURCING", "SOURCING",
