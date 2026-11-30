@@ -11,7 +11,7 @@ from sqlalchemy import Date, and_, case, cast, func, select, text
 
 from app.api.deps import CurrentOrganization, CurrentSuperuser, CurrentUser, DbSession
 from app.config import settings
-from app.models.amazon_account import AccountType, AmazonAccount
+from app.models.amazon_account import AmazonAccount
 from app.models.order import Order, OrderItem
 from app.models.returns_data import ReturnData
 from app.models.sales_data import SalesData
@@ -1354,6 +1354,8 @@ async def get_per_product_performance(
     When ``asin`` is supplied the aggregate is scoped to that single product,
     which powers the per-product analytics page.
     """
+    from app.models.amazon_account import AccountType
+
     await _validate_account_ids(db, organization.id, account_ids)
     asin = _normalize_optional_asin(asin)
     accounts_query = select(AmazonAccount.id).where(
