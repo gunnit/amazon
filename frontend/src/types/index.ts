@@ -433,7 +433,7 @@ export interface PerProductPerformanceItem {
   sku: string | null
   total_units: number
   total_revenue: string | number
-  total_orders: number
+  total_orders: number | null
   avg_price: string | number | null
   current_bsr: number | null
   bsr_change: number | null
@@ -620,6 +620,7 @@ export interface SalesData {
 }
 
 export interface SalesAggregated {
+  shipped_account_days?: number
   date: string
   total_units: number
   total_sales: number

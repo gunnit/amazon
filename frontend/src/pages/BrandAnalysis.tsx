@@ -1165,7 +1165,10 @@ export default function BrandAnalysis() {
                     {t('brandAnalysis.helium10.loading')}
                   </p>
                 ) : helium10MarketsQuery.isError || helium10MarketsQuery.data?.error ? (
-                  <p className="mt-4 text-sm text-destructive">{t('brandAnalysis.helium10.unavailable')}</p>
+                  <div className="mt-4 space-y-2">
+                    <p className="text-sm text-destructive">{t(helium10MarketsQuery.data?.error === 'helium10_auth' ? 'brandAnalysis.helium10.reconnect' : 'brandAnalysis.helium10.unavailable')}</p>
+                    <Button variant="outline" disabled={helium10MarketsQuery.isFetching} onClick={() => helium10MarketsQuery.refetch()}>{t('brandIntelligence.action.retry')}</Button>
+                  </div>
                 ) : helium10MarketsQuery.data && !helium10MarketsQuery.data.connected ? (
                   <p className="mt-4 text-sm text-muted-foreground">{t('brandAnalysis.helium10.notConnected')}</p>
                 ) : helium10Markets.length === 0 ? (

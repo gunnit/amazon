@@ -68,7 +68,8 @@ async def list_helium10_markets(current_user: CurrentUser, organization: Current
             rows = await asyncio.to_thread(client.list_markets)
         except Exception as exc:  # network, auth or tool error: show it, don't 500
             logger.warning("Helium 10 market list failed: %s", exc)
-            return {"connected": True, "markets": [], "error": "helium10_unavailable"}
+            error = "helium10_unavailable" if client.available else "helium10_auth"
+            return {"connected": True, "markets": [], "error": error}
         cached = [
             {
                 "id": int(row["id"]),

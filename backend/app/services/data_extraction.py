@@ -920,13 +920,13 @@ class DataExtractionService:
 
                 # Use only dates Amazon actually reported. A sparse or empty
                 # SOURCING response must not erase other dates or invent coverage.
-                original_days = len(sales_aggregate)
+                expected_days = (window_end - window_start).days + 1
                 sales_aggregate, sales_by_asin = _sourcing_day_rows(
                     sales_aggregate, sales_by_asin, window_start, window_end,
                     _marketplace_currency(account.marketplace_country),
                 )
                 reported_dates = {self._parse_report_date(entry["startDate"]) for entry in sales_aggregate}
-                if sales_aggregate and len(sales_aggregate) < original_days:
+                if reported_dates and len(reported_dates) < expected_days:
                     self.vendor_sales_months_skipped += 1
                     logger.warning("Incomplete SOURCING days for %s %s..%s", account.account_name, window_start, window_end)
             if not sales_by_asin and not sales_aggregate:

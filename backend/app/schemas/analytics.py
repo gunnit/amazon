@@ -211,7 +211,7 @@ class ProductPerformance(BaseModel):
     sku: Optional[str]
     total_units: int
     total_revenue: Decimal
-    total_orders: int
+    total_orders: Optional[int]
     avg_price: Optional[Decimal]
     current_bsr: Optional[int]
     bsr_change: Optional[int]

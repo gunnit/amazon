@@ -615,7 +615,7 @@ async def test_asin_filter_sums_vendor_rows_and_uses_by_asin_ads():
 
 
 @pytest.mark.asyncio
-async def test_get_ads_vs_organic_clamps_organic_sales_when_ads_exceed_total():
+async def test_get_ads_vs_organic_withholds_split_when_ads_exceed_total():
     account_id = uuid4()
     session = FakeAsyncSession(
         [
@@ -640,6 +640,7 @@ async def test_get_ads_vs_organic_clamps_organic_sales_when_ads_exceed_total():
 
     point = result["time_series"][0]
     assert point["ad_sales"] == 80.0
-    assert point["organic_sales"] == 0.0
-    assert point["ad_share_pct"] == 160.0
-    assert result["summary"]["organic_sales"]["value"] == 0.0
+    assert point["organic_sales"] is None
+    assert point["ad_share_pct"] is None
+    assert point["organic_share_pct"] is None
+    assert result["summary"]["organic_sales"]["value"] is None

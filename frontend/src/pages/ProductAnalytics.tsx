@@ -240,7 +240,7 @@ export default function ProductAnalytics() {
               <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
                 <KpiCell label={t('common.revenue')} value={formatCurrency(Number(kpiRow.total_revenue))} />
                 <KpiCell label={t('common.units')} value={formatNumber(kpiRow.total_units)} />
-                <KpiCell label={t('common.orders')} value={formatNumber(kpiRow.total_orders)} />
+                {kpiRow.total_orders != null && <KpiCell label={t('common.orders')} value={formatNumber(kpiRow.total_orders)} />}
                 <KpiCell
                   label={t('analytics.productPage.avgPrice')}
                   value={avgPrice != null ? formatCurrency(avgPrice) : '—'}
@@ -402,9 +402,9 @@ export default function ProductAnalytics() {
                   <div className="flex h-full items-center justify-center">
                     <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" />
                   </div>
-                ) : adsData && !fullSplit ? (
+                ) : adsData && (!fullSplit || adsData.summary.organic_sales.value == null) ? (
                   <div className="flex h-full items-center justify-center text-sm text-muted-foreground">
-                    {t('analytics.splitRequiresReports')}
+                    {t(fullSplit ? 'analytics.splitIncomparable' : 'analytics.splitRequiresReports')}
                   </div>
                 ) : revenueChartData.length > 0 ? (
                   <ResponsiveContainer width="100%" height="100%">

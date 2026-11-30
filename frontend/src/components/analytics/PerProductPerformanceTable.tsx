@@ -72,6 +72,12 @@ export function PerProductPerformanceTable({ dateRange, accountIds, enabled }: P
   const total = query.data?.total ?? 0
   const catalogTotal = query.data?.catalog_total ?? 0
   const items = query.data?.items ?? []
+  const showOrders = items.some((item) => item.total_orders != null)
+  const showBsr = items.some((item) => item.current_bsr != null)
+  const showRating = items.some((item) => item.rating != null)
+  const showBuyBox = items.some((item) => item.buy_box_owned != null)
+  const showMargin = items.some((item) => item.net_margin_pct != null || item.estimated_fees != null)
+  const columnCount = 8 + [showOrders, showBsr, showRating, showBuyBox, showMargin].filter(Boolean).length
   const page = Math.floor(offset / limit) + 1
   const lastPage = total === 0 ? 1 : Math.ceil(total / limit)
 
@@ -174,13 +180,13 @@ export function PerProductPerformanceTable({ dateRange, accountIds, enabled }: P
                   {t('analytics.perProduct.col.revenue')}
                   {sortIcon('revenue')}
                 </TableHead>
-                <TableHead
+                {showOrders && <TableHead
                   className="text-right cursor-pointer select-none"
                   onClick={() => toggleSort('orders')}
                 >
                   {t('analytics.perProduct.col.orders')}
                   {sortIcon('orders')}
-                </TableHead>
+                </TableHead>}
                 <TableHead
                   className="text-right cursor-pointer select-none"
                   onClick={() => toggleSort('ad_spend')}
@@ -202,29 +208,29 @@ export function PerProductPerformanceTable({ dateRange, accountIds, enabled }: P
                   ROAS
                   {sortIcon('roas')}
                 </TableHead>
-                <TableHead className="text-right">BSR</TableHead>
-                <TableHead className="text-right">
+                {showBsr && <TableHead className="text-right">BSR</TableHead>}
+                {showRating && <TableHead className="text-right">
                   {t('analytics.perProduct.col.rating')}
-                </TableHead>
-                <TableHead className="text-center">
+                </TableHead>}
+                {showBuyBox && <TableHead className="text-center">
                   {t('analytics.perProduct.col.buyBox')}
-                </TableHead>
-                <TableHead className="text-right">
+                </TableHead>}
+                {showMargin && <TableHead className="text-right">
                   {t('analytics.perProduct.col.margin')}
-                </TableHead>
+                </TableHead>}
               </TableRow>
             </TableHeader>
             <TableBody>
               {query.isLoading && (
                 <TableRow>
-                  <TableCell colSpan={13} className="text-center py-8">
+                  <TableCell colSpan={columnCount} className="text-center py-8">
                     <Loader2 className="mx-auto h-5 w-5 animate-spin" />
                   </TableCell>
                 </TableRow>
               )}
               {!query.isLoading && items.length === 0 && (
                 <TableRow>
-                  <TableCell colSpan={13} className="text-center py-8 text-muted-foreground">
+                  <TableCell colSpan={columnCount} className="text-center py-8 text-muted-foreground">
                     {search
                       ? t('analytics.perProduct.emptySearch')
                       : t('analytics.perProduct.empty')}
@@ -254,9 +260,9 @@ export function PerProductPerformanceTable({ dateRange, accountIds, enabled }: P
                   <TableCell className="text-right tabular-nums">
                     {formatCurrency(Number(item.total_revenue))}
                   </TableCell>
-                  <TableCell className="text-right tabular-nums">
-                    {item.total_orders.toLocaleString()}
-                  </TableCell>
+                  {showOrders && <TableCell className="text-right tabular-nums">
+                    {item.total_orders?.toLocaleString() ?? '-'}
+                  </TableCell>}
                   <TableCell className="text-right tabular-nums">
                     {item.ad_spend ? formatCurrency(item.ad_spend) : '—'}
                   </TableCell>
@@ -278,15 +284,15 @@ export function PerProductPerformanceTable({ dateRange, accountIds, enabled }: P
                       '—'
                     )}
                   </TableCell>
-                  <TableCell className="text-right tabular-nums">
+                  {showBsr && <TableCell className="text-right tabular-nums">
                     {item.current_bsr != null ? item.current_bsr.toLocaleString() : '—'}
-                  </TableCell>
-                  <TableCell className="text-right tabular-nums whitespace-nowrap">
+                  </TableCell>}
+                  {showRating && <TableCell className="text-right tabular-nums whitespace-nowrap">
                     {item.rating != null
                       ? `${item.rating.toFixed(1)} ★${item.review_count != null ? ` (${item.review_count.toLocaleString()})` : ''}`
                       : '—'}
-                  </TableCell>
-                  <TableCell className="text-center">
+                  </TableCell>}
+                  {showBuyBox && <TableCell className="text-center">
                     {item.buy_box_owned === true && (
                       <span className="inline-block rounded px-1.5 py-0.5 text-xs bg-emerald-500/15 text-emerald-600">✓</span>
                     )}
@@ -299,8 +305,8 @@ export function PerProductPerformanceTable({ dateRange, accountIds, enabled }: P
                       </span>
                     )}
                     {item.buy_box_owned == null && '—'}
-                  </TableCell>
-                  <TableCell className="text-right tabular-nums whitespace-nowrap">
+                  </TableCell>}
+                  {showMargin && <TableCell className="text-right tabular-nums whitespace-nowrap">
                     {item.net_margin_pct != null ? (
                       <span title={t('analytics.perProduct.marginActual')}>
                         {item.net_margin_pct.toFixed(1)}%
@@ -314,7 +320,7 @@ export function PerProductPerformanceTable({ dateRange, accountIds, enabled }: P
                     ) : (
                       '—'
                     )}
-                  </TableCell>
+                  </TableCell>}
                 </TableRow>
               ))}
             </TableBody>

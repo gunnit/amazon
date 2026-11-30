@@ -833,8 +833,9 @@ class AnalyticsService:
 
         def with_split(amounts: dict) -> dict:
             sales, paid = amounts["total_sales"], amounts["ad_sales"]
-            organic = self._round_money(max(sales - paid, 0.0)) if can_split else None
-            has_denominator = can_split and sales > 0
+            comparable = can_split and sales is not None and paid is not None and 0 <= paid <= sales
+            organic = self._round_money(sales - paid) if comparable else None
+            has_denominator = comparable and sales > 0
             return {
                 **amounts, "organic_sales": organic,
                 "ad_share_pct": self._round_percent(self._share(paid, sales)) if has_denominator else None,
