@@ -77,6 +77,7 @@ test.beforeEach(async ({ page }) => {
           ...campaign, account_id: id, campaign_type: isSP ? 'sponsoredProducts' : 'sponsoredBrands',
           campaign_name: isSP ? name : 'Other campaign', marketplace_country: 'IT', currency: 'EUR',
           start_date: start, end_date: end, totals: metrics, daily: [{ ...metrics, date: start }],
+          attribution_window_days: isSP ? 14 : null,
           supported_breakdowns: isSP ? ['products', 'keywords'] : ['keywords'],
           products: isSP ? [{ ...metrics, asin }] : [],
           keywords: isSP ? [{ ...metrics, keyword, match_type: 'EXACT' }] : [brandKeywordRow],
@@ -109,6 +110,7 @@ test('masked campaign drill-down preserves dates, metrics and keyword match type
   const aliasText = await alias.innerText()
   await alias.click()
   await expect(page.getByRole('heading', { name: aliasText })).toBeVisible()
+  await expect(page.getByText(/entro 14 giorni dal clic/)).toBeVisible()
   await expect(page.getByText('Prodotto 1')).toBeVisible()
   await expect(page.getByText(asin)).toHaveCount(0)
   await expect(page.locator('dt').filter({ hasText: 'Ordini attribuiti' }).locator('..')).toContainText('n/d')

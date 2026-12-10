@@ -111,8 +111,8 @@ from app.models.amazon_account import AccountType  # noqa: E402
 
 
 LISTINGS_TSV = (
-    "item-name\tseller-sku\tasin1\tprice\tquantity\tstatus\n"
-    "Widget Pro\tSKU-A\tB000000001\t19.99\t5\tActive\n"
+    "item-name\tseller-sku\tasin1\tprice\tquantity\tstatus\tfulfillment-channel\n"
+    "Widget Pro\tSKU-A\tB000000001\t19.99\t5\tActive\tDEFAULT\n"
     "Old Gadget\tSKU-B\tB000000002\t4.50\t0\tInactive\n"
     "Half Listing\tSKU-C\tB000000003\t\t\tIncomplete\n"
 )
@@ -167,6 +167,7 @@ def test_fetch_merchant_listings_parses_tsv(monkeypatch):
         "title": "Widget Pro",
         "price": "19.99",
         "quantity": "5",
+        "fulfillment_channel": "DEFAULT",
         "status": "Active",
     }
     assert by_asin["B000000002"]["status"] == "Inactive"
@@ -352,3 +353,23 @@ async def test_sync_products_vendor_skips_listings_enumeration():
 
     assert count == 0
     sp_client.fetch_merchant_listings.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_sold_product_uses_merchant_sku_and_price():
+    asin = "B0TEST0007"
+    product = SimpleNamespace(asin=asin, sku=None, current_price=Decimal("1234"),
+                              title=None, brand=None, category=None, current_bsr=None)
+    session = FakeAsyncSession([[(asin,)], [], [product], []])
+    client = MagicMock(is_vendor=False)
+    client.fetch_merchant_listings.return_value = [
+        {"asin": asin, "sku": "TEST-SKU", "price": "12,75", "status": "Inactive"}
+    ]
+    client.get_catalog_item_details.return_value = {}
+    client.get_competitive_pricing.return_value = Decimal("15.25")
+
+    await _service(session, client).sync_products(_account())
+
+    assert (product.sku, product.current_price) == ("TEST-SKU", Decimal("12.75"))
+    assert product.is_active is False
+    client.get_competitive_pricing.assert_not_called()

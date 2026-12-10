@@ -26,6 +26,7 @@ import { FilterBar, DateRangeFilter, AccountFilter } from '@/components/filters'
 import { useFilterStore, getFilterDateRange } from '@/store/filterStore'
 import { useTranslation } from '@/i18n'
 import ProductTrendBadge from '@/components/analytics/ProductTrendBadge'
+import { SellerReportCoverage } from '@/components/analytics/SellerReportCoverage'
 import ProductTrendSparkline from '@/components/analytics/ProductTrendSparkline'
 import TrendInsightsCard from '@/components/analytics/TrendInsightsCard'
 
@@ -235,6 +236,11 @@ export default function ProductAnalytics() {
             <CardHeader>
               <CardTitle>{t('analytics.performanceSummary')}</CardTitle>
               <CardDescription>{t('common.selectedPeriod')}</CardDescription>
+              <SellerReportCoverage data={kpiData} />
+              {Boolean(kpiData?.reported_seller_days || kpiData?.exact_seller_accounts) && Boolean(kpiRow.estimated_units) &&
+                <p className="text-xs text-muted-foreground">{t('analytics.perProduct.productEstimate', {
+                  units: kpiRow.estimated_units ?? 0, amount: formatCurrency(Number(kpiRow.estimated_revenue)),
+                })}</p>}
             </CardHeader>
             <CardContent className="space-y-6">
               <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">

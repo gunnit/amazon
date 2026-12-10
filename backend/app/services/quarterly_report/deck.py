@@ -190,7 +190,7 @@ COPY: dict[str, dict[str, str]] = {
         "sources_heading": "Fonti",
         "source_sales": "Ricavi e unità: report vendite Amazon (Vendor Central: spediti, se assenti "
                         "ordinati; Seller Central: ordinati). Dato effettivo.",
-        "source_ads": "Pubblicità: Amazon Ads, vendite attribuite a 7 giorni. Dato effettivo.",
+        "source_ads": "Pubblicità: Amazon Ads, finestra di attribuzione Amazon per campagna e tipo di account. Dato effettivo.",
         "source_returns": "Resi: report resi Amazon. Dato effettivo.",
         "source_terms": "Termini di ricerca: Brand Analytics, ultima settimana disponibile. "
                         "Dato effettivo.",
@@ -359,7 +359,7 @@ COPY: dict[str, dict[str, str]] = {
         "sources_heading": "Sources",
         "source_sales": "Revenue and units: Amazon sales reports (Vendor Central: shipped, ordered "
                         "when shipped is missing; Seller Central: ordered). Actual.",
-        "source_ads": "Advertising: Amazon Ads, 7-day attributed sales. Actual.",
+        "source_ads": "Advertising: Amazon Ads, campaign and account attribution windows. Actual.",
         "source_returns": "Returns: Amazon returns reports. Actual.",
         "source_terms": "Search terms: Brand Analytics, latest available week. Actual.",
         "source_competitors": "Competitors: Amazon Catalog and Pricing APIs. Actual.",

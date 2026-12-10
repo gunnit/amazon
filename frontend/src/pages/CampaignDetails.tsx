@@ -208,7 +208,7 @@ export default function CampaignDetails() {
               <TabsTrigger value="daily">{t('campaign.daily')}</TabsTrigger>
             </TabsList>
             <p className="text-xs text-muted-foreground">
-              {t(sp ? 'campaign.attributionSP' : sd ? 'campaign.attributionSD' : 'campaign.attributionNative')}{' '}
+              {t(sp && data.attribution_window_days ? 'campaign.attributionSP' : sd ? 'campaign.attributionSD' : 'campaign.attributionNative', { days: data.attribution_window_days ?? '' })}{' '}
               {t(data.daily.length === 1 ? 'campaign.reportedDay' : 'campaign.reportedDays', { n: data.daily.length })}
             </p>
             <TabsContent value="products">

@@ -123,11 +123,11 @@ advertising_module = types.ModuleType("app.models.advertising")
 advertising_module.AdvertisingCampaign = TableStub("advertising_campaigns", ["id", "account_id"])
 advertising_module.AdvertisingMetrics = TableStub(
     "advertising_metrics",
-    ["campaign_id", "cost", "attributed_sales_7d", "impressions", "clicks", "date"],
+    ["campaign_id", "cost", "attributed_sales_7d", "attributed_sales_14d", "impressions", "clicks", "date"],
 )
 advertising_module.AdvertisingMetricsByAsin = TableStub(
     "advertising_metrics_by_asin",
-    ["account_id", "asin", "cost", "attributed_sales_7d", "date"],
+    ["account_id", "asin", "cost", "attributed_sales_7d", "attributed_sales_14d", "date"],
 )
 sys.modules["app.models.advertising"] = advertising_module
 

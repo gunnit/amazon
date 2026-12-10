@@ -1,5 +1,5 @@
 """Analytics and dashboard schemas."""
-from datetime import date
+from datetime import date, datetime
 from typing import Optional, List, Dict, Any, Literal
 from decimal import Decimal
 from uuid import UUID
@@ -210,6 +210,8 @@ class ProductPerformance(BaseModel):
     title: Optional[str]
     sku: Optional[str]
     total_units: int
+    estimated_units: int = 0
+    estimated_revenue: Decimal = Decimal(0)
     total_revenue: Decimal
     total_orders: Optional[int]
     avg_price: Optional[Decimal]
@@ -217,7 +219,7 @@ class ProductPerformance(BaseModel):
     bsr_change: Optional[int]
     revenue_share: float
     ad_spend: float = 0.0
-    ad_sales: float = 0.0
+    ad_sales: float | None = 0.0
     acos: Optional[float] = None
     roas: Optional[float] = None
     # Catalog + market enrichment (snapshot warehouses; None when not ingested).
@@ -248,6 +250,11 @@ class PaginatedProductPerformance(BaseModel):
     offset: int
     limit: int
     catalog_total: int = 0
+    reported_seller_days: int = 0
+    expected_seller_days: int = 0
+    last_seller_report_date: Optional[date] = None
+    exact_seller_accounts: int = 0
+    seller_snapshot_at: Optional[datetime] = None
 
 
 class CompetitorAnalysis(BaseModel):
@@ -342,8 +349,8 @@ class CampaignMetrics(BaseModel):
     impressions: int
     clicks: int
     spend: Decimal
-    sales: Decimal
-    units: int
+    sales: Decimal | None
+    units: int | None
     orders: int | None
     ctr: Decimal | None
     cpc: Decimal | None
@@ -377,6 +384,7 @@ class CampaignDetail(BaseModel):
     currency: str
     start_date: date
     end_date: date
+    attribution_window_days: int | None = None
     totals: CampaignMetrics | None
     supported_breakdowns: list[Literal["products", "keywords"]]
     daily: list[CampaignDay]
@@ -434,7 +442,7 @@ class ProductTrendItem(BaseModel):
     inventory_days_of_cover: Optional[float] = None
     review_velocity_change_percent: Optional[float] = None
     ad_spend: float = 0.0
-    ad_sales: float = 0.0
+    ad_sales: float | None = 0.0
     acos: Optional[float] = None
     roas: Optional[float] = None
     supporting_signals: List[str] = Field(default_factory=list)

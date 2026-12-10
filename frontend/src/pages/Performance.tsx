@@ -1275,7 +1275,7 @@ function PanoramicaTab({
                               {product.ad_spend > 0 ? (
                                 <div>
                                   <span className="text-sm">{formatCurrency(product.ad_spend)}</span>
-                                  {product.ad_sales <= 0 ? (
+                                  {product.ad_sales != null && product.ad_sales <= 0 ? (
                                     <p className="text-xs text-destructive mt-0.5">
                                       ACoS {t('reports.acosNoSales')}
                                     </p>

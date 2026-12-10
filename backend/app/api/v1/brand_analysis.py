@@ -9,17 +9,21 @@ connected (optional; see app/core/helium10.py).
 from __future__ import annotations
 
 import io
+import asyncio
 import logging
 import threading
 import time
 from datetime import datetime
 from typing import Any
 from uuid import UUID
+from weakref import WeakKeyDictionary
 
+import httpx
 from fastapi import APIRouter, File, HTTPException, UploadFile, status
 from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, Field
 
-from app.api.deps import CurrentOrganization, CurrentUser, DbSession
+from app.api.deps import AdminOrganization, CurrentOrganization, CurrentUser, DbSession
 from app.schemas.brand_analysis import (
     BrandAnalysisCreate,
     BrandAnalysisJobResponse,
@@ -45,24 +49,50 @@ router = APIRouter()
 # Market Tracker 360 market types (DSA MarketTypeEnum).
 _MT360_TYPES = {1: "keywords", 2: "brands", 3: "asins", 4: "automatic", 5: "subcategories"}
 _MARKETS_CACHE_SECONDS = 600  # each listing costs one call of the 1,000/month quota
-_markets_cache: dict[str, Any] = {"at": 0.0, "markets": None}
+_markets_cache = WeakKeyDictionary()
 _markets_lock = threading.Lock()
+
+
+class Helium10Approval(BaseModel):
+    state: str = Field(min_length=1, max_length=4096)
+    code: str = Field(min_length=1, max_length=4096)
+
+
+@router.post("/helium10/connect")
+def begin_helium10_connection(current_user: CurrentUser, organization: AdminOrganization):
+    from app.core import helium10_oauth
+
+    try:
+        return {"url": helium10_oauth.begin(current_user.id, organization.id)}
+    except (httpx.HTTPError, KeyError, ValueError) as exc:
+        raise HTTPException(502, "Helium 10 registration is unavailable. Try again.") from exc
+
+
+@router.post("/helium10/connect/complete")
+def complete_helium10_connection(payload: Helium10Approval, current_user: CurrentUser, organization: AdminOrganization):
+    from app.core import helium10_oauth
+
+    try:
+        helium10_oauth.complete(current_user.id, organization.id, payload.state, payload.code)
+    except helium10_oauth.InvalidApproval as exc:
+        raise HTTPException(400, "Invalid or expired Helium 10 approval. Start a new connection.") from exc
+    except (httpx.HTTPError, KeyError, ValueError) as exc:
+        raise HTTPException(502, "Helium 10 could not complete the approval. Start a new connection.") from exc
+    return {"connected": True}
 
 
 @router.get("/helium10/markets")
 async def list_helium10_markets(current_user: CurrentUser, organization: CurrentOrganization):
     """Market Tracker 360 markets of the connected Helium 10 account."""
-    import asyncio
-
     from app.core import helium10
 
-    client = helium10.get_client()
+    client = await asyncio.to_thread(helium10.get_brand_client, organization.id)
     if client is None:
         return {"connected": False, "markets": [], "error": None}
     now = time.time()
     with _markets_lock:
-        cached = _markets_cache["markets"]
-        fresh = cached is not None and now - _markets_cache["at"] < _MARKETS_CACHE_SECONDS
+        when, cached = _markets_cache.get(client, (0.0, None))
+        fresh = cached is not None and now - when < _MARKETS_CACHE_SECONDS
     if not fresh:
         try:
             rows = await asyncio.to_thread(client.list_markets)
@@ -82,7 +112,7 @@ async def list_helium10_markets(current_user: CurrentUser, organization: Current
             if row.get("id") is not None
         ]
         with _markets_lock:
-            _markets_cache.update(at=now, markets=cached)
+            _markets_cache[client] = (now, cached)
     return {"connected": True, "markets": cached, "error": None}
 
 
@@ -282,7 +312,7 @@ async def start_brand_analysis_processing(
     if canonical == "helium10_mt360":
         from app.core import helium10
 
-        if not helium10.is_configured():
+        if await asyncio.to_thread(helium10.get_brand_client, organization.id) is None:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 detail="Helium 10 is not connected",

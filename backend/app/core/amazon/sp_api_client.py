@@ -1641,8 +1641,7 @@ class SPAPIClient:
                     return
                 if normalized.count(",") == 1 and normalized.count(".") == 0:
                     normalized = normalized.replace(",", ".")
-                normalized = re.sub(r"[^0-9.\-]", "", normalized)
-                if normalized in {"", "-", ".", "-.", ".-"}:
+                if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", normalized):
                     return
 
             try:
@@ -1650,7 +1649,7 @@ class SPAPIClient:
             except Exception:
                 return
 
-            if amount <= 0:
+            if not amount.is_finite() or amount <= 0:
                 return
             candidates.append(amount)
 
@@ -1671,9 +1670,6 @@ class SPAPIClient:
                     normalized_key = str(key).lower().replace("-", "_")
                     walk(value, price_context=price_context or ("price" in normalized_key))
                 return
-
-            if price_context:
-                add_candidate(node)
 
         if isinstance(payload, dict):
             attributes = payload.get("attributes")
@@ -2339,6 +2335,7 @@ class SPAPIClient:
                     ),
                     "price": self._pick_report_value(row, "price"),
                     "quantity": self._pick_report_value(row, "quantity"),
+                    "fulfillment_channel": self._pick_report_value(row, "fulfillment-channel"),
                     "status": self._normalize_text_label(
                         self._pick_report_value(row, "status", "item-condition")
                     ),

@@ -17,6 +17,7 @@ from app.models.forecast_export_job import ForecastExportJob
 from app.models.sales_data import SalesData
 from app.schemas.exports import ForecastExportCreate, ForecastExportJobResponse
 from app.services.data_extraction import DAILY_TOTAL_ASIN
+from app.services.ads_attribution import console_sales
 from app.services.export_service import ExportService
 from app.services.forecast_export_service import (
     ForecastExportService,
@@ -692,7 +693,7 @@ async def export_to_excel(
             AdvertisingCampaign.account_id.in_(accounts_query)
         )
         ads_query = (
-            select(AdvertisingMetrics, AdvertisingCampaign.campaign_name)
+            select(AdvertisingMetrics, AdvertisingCampaign.campaign_name, console_sales(AdvertisingMetrics).label("native_sales"))
             .join(AdvertisingCampaign)
             .where(
                 AdvertisingMetrics.campaign_id.in_(campaigns_query),
@@ -702,16 +703,16 @@ async def export_to_excel(
             .order_by(AdvertisingMetrics.date.desc())
         )
         result = await db.execute(ads_query)
-        for metric, campaign_name in result.all():
+        for metric, campaign_name, native_sales in result.all():
             ads_rows.append({
                 "date": metric.date.isoformat(),
                 "campaign": campaign_name or "",
                 "impressions": metric.impressions,
                 "clicks": metric.clicks,
                 "cost": float(metric.cost),
-                "sales": float(metric.attributed_sales_7d),
-                "roas": float(metric.roas or 0),
-                "acos": float(metric.acos or 0),
+                "sales": float(native_sales or 0),
+                "roas": float(native_sales / metric.cost) if native_sales and metric.cost else 0.0,
+                "acos": float(metric.cost * 100 / native_sales) if metric.cost and native_sales else 0.0,
             })
 
     renderer = ExcelTemplateRenderer(TEMPLATES["corporate"])
@@ -1034,7 +1035,7 @@ async def export_to_powerpoint(
     ads_rollup = [
         r
         for r in ads_rollup
-        if float(r.get("spend") or 0) > 0 or float(r.get("attributed_sales_7d") or 0) > 0
+        if float(r.get("spend") or 0) > 0 or float(r.get("attributed_sales") or 0) > 0
     ]
     builder.section_slide(
         title=L("Advertising", "Advertising"),
@@ -1050,7 +1051,7 @@ async def export_to_powerpoint(
             (
                 (r["campaign_name"] or r["campaign_id"])[:40],
                 money(r["spend"]),
-                money(r["attributed_sales_7d"]),
+                money(r["attributed_sales"]),
                 format_ratio_eu(r["acos"], 1) + "%",
                 format_ratio_eu(r["roas"], 2),
             )

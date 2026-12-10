@@ -16,14 +16,7 @@ from app.services.campaign_detail import load_campaign_detail
 from app.services.data_extraction import DataExtractionService
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(("campaign_type", "supported"), [
-    ("sponsoredProducts", ["products", "keywords"]),
-    ("SPONSORED_BRANDS", ["keywords"]),
-    ("sponsoredDisplay", ["products"]),
-    ("DSP", []),
-])
-async def test_drilldown_respects_account_format_period_and_missing_order_counts(campaign_type, supported):
+def campaign_engine():
     engine = create_engine("sqlite://")
     metadata = MetaData()
     Table("organizations", metadata, Column("id", Uuid, primary_key=True))
@@ -37,12 +30,24 @@ async def test_drilldown_respects_account_format_period_and_missing_order_counts
             # SQLite does not implement sequence-backed composite primary keys.
             table.c.id.autoincrement = False
     metadata.create_all(engine)
+    return engine
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("campaign_type", "supported"), [
+    ("sponsoredProducts", ["products", "keywords"]),
+    ("SPONSORED_BRANDS", ["keywords"]),
+    ("sponsoredDisplay", ["products"]),
+    ("DSP", []),
+])
+async def test_drilldown_respects_account_format_period_and_missing_order_counts(campaign_type, supported):
+    engine = campaign_engine()
     org, other_org = uuid4(), uuid4()
     day_one, day_two = date(2026, 11, 1), date(2026, 11, 2)
     with Session(engine) as session:
         db = SimpleNamespace(execute=AsyncMock(side_effect=session.execute))
         accounts = [
-            AmazonAccount(organization_id=org_id, account_name="Demo", account_type=AccountType.VENDOR,
+            AmazonAccount(organization_id=org_id, account_name="Demo", account_type=AccountType.SELLER,
                           marketplace_id=country, marketplace_country=country)
             for org_id, country in [(org, "IT"), (other_org, "DE")]
         ]
@@ -115,3 +120,125 @@ async def test_sp_breakdowns_combine_ad_groups_and_keep_orders_distinct_from_uni
     assert await service._process_breakdown_report("sp_keyword_targeting", rows, *scope) == 1
     params = service.db.execute.await_args.args[0].compile().params
     assert params["clicks_m0"] == 6 and params["attributed_orders_m0"] == 4
+
+
+@pytest.mark.asyncio
+async def test_vendor_sponsored_products_uses_14_day_conversions_without_substituting_legacy_7_day_values():
+    engine = campaign_engine()
+    day = date(2026, 11, 1)
+    org = uuid4()
+    with Session(engine) as session:
+        db = SimpleNamespace(execute=AsyncMock(side_effect=session.execute))
+        account = AmazonAccount(organization_id=org, account_name="Vendor IT", account_type=AccountType.VENDOR,
+                                marketplace_id="IT", marketplace_country="IT")
+        session.add(account)
+        session.flush()
+        campaign = AdvertisingCampaign(account_id=account.id, campaign_id="123", campaign_type="SPONSORED_PRODUCTS")
+        session.add(campaign)
+        session.flush()
+        session.add(AdvertisingMetrics(id=1, campaign_id=campaign.id, date=day, clicks=41,
+                                       cost="18.25", attributed_sales_7d="74.50", attributed_orders=3,
+                                       attributed_sales_14d="91.25", attributed_units_ordered_14d=8))
+        session.add(AdvertisingMetricsByAsin(id=1, account_id=account.id, campaign_id=campaign.id, date=day,
+                                            asin="A", cost=20, attributed_sales_7d=90, attributed_orders=2))
+        session.flush()
+        detail = await load_campaign_detail(db, org, account.id, "123", day, day)
+        assert str(detail.totals.sales) == "91.25"
+        assert detail.attribution_window_days == 14
+        assert detail.totals.units == 8 and detail.totals.orders is None
+        assert detail.products[0].spend == 20
+        assert detail.products[0].sales is None and detail.products[0].units is None
+        assert detail.products[0].roas is None and detail.products[0].orders is None
+        session.get(AdvertisingMetrics, (1, day)).attributed_orders_14d = 6
+        session.flush()
+        detail = await load_campaign_detail(db, org, account.id, "123", day, day)
+        assert detail.totals.orders == 6
+
+@pytest.mark.asyncio
+async def test_import_vendor_conversions_preserves_both_attribution_windows():
+    day = date(2026, 11, 1)
+    row = dict(date="2026-11-01", campaignId="123", advertisedAsin="A", keyword="drill", matchType="EXACT",
+               sales7d="74.50", sales14d="91.25", unitsSoldClicks7d=4, unitsSoldClicks14d=8,
+               purchases7d=3, purchases14d=6)
+    service = DataExtractionService(SimpleNamespace(execute=AsyncMock()))
+    service._upsert_advertising_metrics = AsyncMock()
+    service._upsert_advertising_asin_metrics = AsyncMock()
+    scope = (SimpleNamespace(id=uuid4(), account_type=AccountType.VENDOR), {"123": uuid4()})
+    await service._process_campaign_report("sp_campaigns", [row], *scope)
+    assert service._upsert_advertising_metrics.await_args.args[0]["attributed_orders_14d"] == 6
+    await service._process_breakdown_report("sp_advertised_product", [row], *scope, day, day)
+    stored = service._upsert_advertising_asin_metrics.await_args.args[0]
+    assert (stored["attributed_orders"], stored["attributed_orders_14d"]) == (3, 6)
+    assert stored["attributed_units_ordered_14d"] == 8
+    assert str(stored["attributed_sales_14d"]) == "91.25"
+    await service._process_breakdown_report("sp_keyword_targeting", [row], *scope, day, day)
+    stored = service.db.execute.await_args.args[0].compile().params
+    assert stored["attributed_orders_14d_m0"] == 6
+
+
+@pytest.mark.asyncio
+async def test_campaign_list_uses_each_advertisers_console_window_for_period_totals():
+    from app.api.v1.analytics import get_advertising_insights
+
+    from app.services.analytics_service import AnalyticsService
+    from app.services.export_service import ExportService
+    from app.services.quarterly_report.data import fetch_campaign_ads
+
+    day, org = date(2026, 11, 1), uuid4()
+    accounts = []
+    with Session(campaign_engine()) as session:
+        db = SimpleNamespace(execute=AsyncMock(side_effect=session.execute))
+        for index, (account_type, campaign_type, expected) in enumerate((
+            (AccountType.VENDOR, "sponsoredProducts", 14),
+            (AccountType.SELLER, "SP", 7),
+            (AccountType.VENDOR, "sponsoredBrands", 7),
+        ), start=1):
+            account = AmazonAccount(organization_id=org, account_name="Account", account_type=account_type,
+                                    marketplace_id=str(index), marketplace_country="IT")
+            session.add(account)
+            session.flush()
+            accounts.append(account.id)
+            campaign = AdvertisingCampaign(account_id=account.id, campaign_id=str(index), campaign_type=campaign_type,
+                                           campaign_name=f"Campaign {index}", state="enabled")
+            session.add(campaign)
+            session.flush()
+            session.add(AdvertisingMetrics(id=index, campaign_id=campaign.id, date=day, clicks=1, cost=1,
+                                           attributed_sales_7d=7, attributed_sales_14d=14))
+            session.flush()
+            detail = await load_campaign_detail(db, org, account.id, str(index), day, day)
+            assert detail.totals.sales == expected
+        result = await get_advertising_insights(None, SimpleNamespace(id=org), db, day, day, None)
+        assert result.total_sales == 28
+        assert {c["campaign_id"]: c["sales"] for c in result.campaigns} == {"1": 14, "2": 7, "3": 7}
+        assert (await AnalyticsService(db).compute_advertising_metrics(accounts, day, day))["sales"] == 28
+        assert (await fetch_campaign_ads(db, accounts, day, day)) == (3, 28)
+        report = ExportService(db)
+        assert (await report._advertising_summary(accounts, day, day))["attributed_sales"] == 28
+        for read in (report._advertising_daily_rows, report._advertising_rollup_rows):
+            rows = await read(accounts, day, day)
+            assert {r["campaign_id"]: r["attributed_sales"] for r in rows} == {"1": 14, "2": 7, "3": 7}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("report", ["sp_campaigns", "sp_advertised_product", "sp_keyword_targeting"])
+@pytest.mark.parametrize("field,bad", [("sales14d", None), ("sales14d", "NaN"),
+                                      ("unitsSoldClicks14d", ""), ("purchases14d", "invalid")])
+async def test_incomplete_vendor_attribution_keeps_existing_report(report, field, bad):
+    from app.core.exceptions import AmazonAPIError
+
+    day = date(2026, 8, 3)
+    sample = dict(date=day.isoformat(), campaignId="123", advertisedAsin="A", keyword="drill", matchType="EXACT",
+                  sales14d="0.00", unitsSoldClicks14d=0, purchases14d=0)
+    service = DataExtractionService(SimpleNamespace(execute=AsyncMock()))
+    service._upsert_advertising_metrics = AsyncMock()
+    service._upsert_advertising_asin_metrics = AsyncMock()
+    rows = [sample, dict(sample, **{field: bad})]
+    scope = (SimpleNamespace(id=uuid4(), account_type=AccountType.VENDOR), {"123": uuid4()})
+    with pytest.raises(AmazonAPIError, match="14-day"):
+        if report == "sp_campaigns":
+            await service._process_campaign_report(report, rows, *scope)
+        else:
+            await service._process_breakdown_report(report, rows, *scope, day, day)
+    service._upsert_advertising_metrics.assert_not_awaited()
+    service._upsert_advertising_asin_metrics.assert_not_awaited()
+    service.db.execute.assert_not_awaited()

@@ -11,8 +11,10 @@ tokens are written to --out (default ~/.inthezon/helium10_tokens.json, mode
 Then set on the API service (Render):
     HELIUM10_CLIENT_ID      = client id printed below
     HELIUM10_REFRESH_TOKEN  = "refresh_token" from the --out file
-The backend renews its ~18-minute access token from these by itself. Revoke
-the approval any time from the Helium 10 account settings.
+Save both values together on inthezon-api and deploy. Open Brand Analysis,
+choose Create from Helium 10 and verify the Market Tracker 360 market list.
+The backend renews access and stores rotated refresh tokens encrypted in
+PostgreSQL. Revoke the approval any time from the Helium 10 account settings.
 
 Usage:
     python scripts/connect_helium10.py [--out PATH]

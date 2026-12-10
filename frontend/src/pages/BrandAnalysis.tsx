@@ -45,6 +45,7 @@ import { eyebrow, fieldInput, ghostButton, inkButton, monoTag, tabTrigger } from
 import { useTranslation } from '@/i18n'
 import { translateProgressStep } from '@/lib/progressSteps'
 import { useFilterStore } from '@/store/filterStore'
+import { useAuthStore } from '@/store/authStore'
 import { ReportTable, type ReportColumn } from '@/components/shared/ReportTable'
 import { SectionMark } from '@/components/shared/SectionMark'
 import { BrandOverviewCharts } from '@/components/brand-analysis/BrandOverviewCharts'
@@ -60,6 +61,7 @@ import type {
 type DataSource = 'internal' | 'manual' | 'helium10'
 // Sources the brief form creates directly; Helium 10 runs have their own panel.
 type FormDataSource = Exclude<DataSource, 'helium10'>
+const helium10ApprovalKey = 'inthezon-helium10-approval'
 type ReadinessState = 'ready' | 'warning' | 'missing' | 'unknown'
 
 const runningStatuses: BrandAnalysisStatus[] = [
@@ -334,11 +336,11 @@ export default function BrandAnalysis() {
   const queryClient = useQueryClient()
   const { toast } = useToast()
   const { accountIds } = useFilterStore()
+  const organization = useAuthStore((state) => state.organization)
 
   const [brandName, setBrandName] = useState('')
-  const [selectedAccount, setSelectedAccount] = useState<string>('none')
+  const [accountChoice, setAccountChoice] = useState<string | null>(null)
   const [language, setLanguage] = useState<'en' | 'it'>(uiLanguage)
-  const [dataSource, setDataSource] = useState<FormDataSource>('internal')
   const [marketType, setMarketType] = useState<'brand' | 'asin'>('brand')
   const [asinText, setAsinText] = useState('')
   const [selectedJobId, setSelectedJobId] = useState<string | null>(null)
@@ -353,11 +355,12 @@ export default function BrandAnalysis() {
   // once the panel is opened.
   const [showHelium10, setShowHelium10] = useState(false)
   const [helium10MarketId, setHelium10MarketId] = useState<string>('')
+  const [completingApproval, setCompletingApproval] = useState(false)
 
   const helium10MarketsQuery = useQuery({
-    queryKey: ['brand-analysis', 'helium10-markets'],
+    queryKey: ['brand-analysis', 'helium10-markets', organization?.id],
     queryFn: () => brandAnalysisApi.helium10Markets(),
-    enabled: showHelium10,
+    enabled: showHelium10 && !completingApproval,
     staleTime: 10 * 60 * 1000,
   })
   const helium10Markets = helium10MarketsQuery.data?.markets ?? []
@@ -367,21 +370,65 @@ export default function BrandAnalysis() {
     queryFn: () => accountsApi.list(),
   })
 
+  const globalAccountId = accountIds[0]
+  // Follow changes to the global switcher until the user picks a local account
+  // or explicitly chooses an unconnected brand.
   useEffect(() => {
-    if (!accounts) return
-    if (accounts.length === 0) {
-      setDataSource((prev) => (prev === 'internal' ? 'manual' : prev))
-    } else if (selectedAccount === 'none') {
-      setSelectedAccount(accountIds[0] || accounts[0].id)
-    }
-  }, [accounts, selectedAccount, accountIds])
+    setAccountChoice(null)
+  }, [globalAccountId])
 
-  // Follow the global account switcher.
+  const selectedAccount = accountChoice === 'none' ? 'none' : (
+    accounts?.find((account) => account.id === accountChoice)?.id ??
+    accounts?.find((account) => account.id === globalAccountId)?.id ??
+    accounts?.[0]?.id ?? 'none'
+  )
+  const dataSource: FormDataSource = accounts && selectedAccount === 'none' ? 'manual' : 'internal'
+
+  const beginApproval = useMutation({
+    mutationFn: async () => {
+      const { url } = await brandAnalysisApi.beginHelium10Connection()
+      sessionStorage.setItem(helium10ApprovalKey, JSON.stringify({
+        state: new URL(url).searchParams.get('state'), brandName, accountChoice, marketType, asinText, language,
+      }))
+      window.location.assign(url)
+    },
+    onError: () => toast({ variant: 'destructive', title: t('brandAnalysis.helium10.approvalFailed') }),
+  })
+
   useEffect(() => {
-    if (accountIds.length > 0) {
-      setSelectedAccount(accountIds[0])
+    const params = new URLSearchParams(window.location.search)
+    if (!params.has('state') || (!params.has('code') && !params.has('error'))) return
+    const code = params.get('code')
+    const state = params.get('state')
+    window.history.replaceState(window.history.state, '', window.location.pathname)
+    const saved = sessionStorage.getItem(helium10ApprovalKey)
+    sessionStorage.removeItem(helium10ApprovalKey)
+    setShowHelium10(true)
+    const failed = () => toast({ variant: 'destructive', title: t('brandAnalysis.helium10.approvalFailed') })
+    try {
+      const draft = saved ? JSON.parse(saved) : null
+      if (!draft || !state || draft.state !== state) {
+        failed()
+        return
+      }
+      setBrandName(draft.brandName)
+      setAccountChoice(draft.accountChoice)
+      setMarketType(draft.marketType)
+      setAsinText(draft.asinText)
+      setLanguage(draft.language)
+      if (!code) {
+        failed()
+        return
+      }
+      setCompletingApproval(true)
+      brandAnalysisApi.completeHelium10Connection(code, state)
+        .then(() => queryClient.invalidateQueries({ queryKey: ['brand-analysis', 'helium10-markets'] }))
+        .catch(failed)
+        .finally(() => setCompletingApproval(false))
+    } catch {
+      failed()
     }
-  }, [accountIds])
+  }, [queryClient, t, toast])
 
   const selectedAccountObj = useMemo(
     () => accounts?.find((account) => account.id === selectedAccount) || null,
@@ -1057,9 +1104,9 @@ export default function BrandAnalysis() {
                 </Select>
               </div>
               <div>
-                <Label className={eyebrow}>{t('brandAnalysis.field.account')}</Label>
-                <Select value={selectedAccount} onValueChange={setSelectedAccount}>
-                  <SelectTrigger className={cn(fieldInput, 'mt-1 h-11')}>
+                <Label htmlFor="brand-account" className={eyebrow}>{t('brandAnalysis.field.account')}</Label>
+                <Select value={selectedAccount} onValueChange={setAccountChoice}>
+                  <SelectTrigger id="brand-account" className={cn(fieldInput, 'mt-1 h-11')}>
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
@@ -1159,7 +1206,7 @@ export default function BrandAnalysis() {
                 <p className="mt-1.5 max-w-2xl text-sm leading-6 text-muted-foreground">
                   {t('brandAnalysis.helium10.hint')}
                 </p>
-                {helium10MarketsQuery.isLoading ? (
+                {completingApproval || helium10MarketsQuery.isLoading ? (
                   <p className="mt-4 flex items-center gap-2 text-sm text-muted-foreground">
                     <Loader2 className="h-4 w-4 animate-spin" />
                     {t('brandAnalysis.helium10.loading')}
@@ -1216,6 +1263,12 @@ export default function BrandAnalysis() {
                     </Button>
                   </div>
                 )}
+                {organization?.my_role === 'admin' && !completingApproval &&
+                  (helium10MarketsQuery.data?.error === 'helium10_auth' || helium10MarketsQuery.data?.connected === false) ? (
+                    <Button className="mt-3" variant="outline" onClick={() => beginApproval.mutate()} disabled={beginApproval.isPending}>
+                      {t('brandAnalysis.helium10.authorize')}
+                    </Button>
+                  ) : null}
               </div>
             ) : null}
           </div>

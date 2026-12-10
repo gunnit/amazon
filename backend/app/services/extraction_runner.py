@@ -31,7 +31,7 @@ from app.models.amazon_account import (
     BackfillStatus,
     SyncStatus,
 )
-from app.services.data_extraction import DataExtractionService
+from app.services.data_extraction import ADS_REPORT_MAX_WINDOW_DAYS, DataExtractionService
 
 logger = logging.getLogger(__name__)
 
@@ -70,11 +70,8 @@ SALES_GAP_LOOKBACK_DAYS = 730
 SALES_GAP_PUBLISH_LAG_DAYS = 2
 SALES_GAP_MAX_WINDOWS_PER_ACCOUNT = 5
 
-# The daily advertising sync only re-pulls a trailing 7-day window (see
-# DataExtractionService.sync_advertising), so anything older than that is
-# unreachable unless the history backfill runs.
-ADS_SYNC_WINDOW_DAYS = 7
-
+# The daily report refresh revisits this many dates for delayed conversions.
+ADS_SYNC_WINDOW_DAYS = ADS_REPORT_MAX_WINDOW_DAYS
 
 
 def _subtract_calendar_months(value: date, months: int) -> date:
@@ -569,6 +566,25 @@ async def _refresh_recent_seller_sales(account_id: UUID, session_factory) -> int
             organization = await service._load_organization(account)
             count = await service.sync_sales_data(account, organization)
             await db.commit()
+            # The rolling report contains daily totals, but its ASIN breakdown
+            # spans the whole window. Fetch one published day's child detail
+            # per refresh and gradually reconcile the recent order estimates.
+            from app.models.sales_data import SalesData
+            from app.services.data_extraction import DAILY_TOTAL_ASIN
+            settled = date.today() - timedelta(days=SALES_GAP_PUBLISH_LAG_DAYS)
+            day = await db.scalar(select(SalesData.date).where(
+                SalesData.account_id == account.id, SalesData.asin == DAILY_TOTAL_ASIN,
+                SalesData.date.between(settled - timedelta(days=90), settled),
+                (SalesData.asin_report_at.is_(None)) |
+                (func.date(SalesData.asin_report_at) < SalesData.date + SALES_GAP_PUBLISH_LAG_DAYS),
+            ).order_by(SalesData.date.desc()).limit(1))
+            if day is not None:
+                try:
+                    count += await service.sync_sales_data(account, organization, day, day)
+                    await db.commit()
+                except Exception:
+                    await db.rollback()
+                    logger.exception("Seller child-ASIN refresh failed for %s on %s", account_name, day)
             logger.info(
                 "Recent seller sales refresh completed for %s: %d records",
                 account_name,

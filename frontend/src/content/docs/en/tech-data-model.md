@@ -1,15 +1,16 @@
 # Data model
 > Generated from the source by `backend/scripts/gen_tech_docs.py`. Re-run it after changing the code; do not edit this page by hand.
 
-49 tables, read from the SQLAlchemy metadata.
+52 tables, read from the SQLAlchemy metadata.
 
 ## Tables
 
 | Table | Columns | References |
 | --- | --- | --- |
 | `advertising_campaigns` | 9 | `amazon_accounts` |
-| `advertising_metrics` | 19 | `advertising_campaigns` |
-| `advertising_metrics_by_asin` | 15 | `advertising_campaigns`, `amazon_accounts` |
+| `advertising_keyword_metrics` | 13 | `advertising_campaigns` |
+| `advertising_metrics` | 21 | `advertising_campaigns` |
+| `advertising_metrics_by_asin` | 19 | `advertising_campaigns`, `amazon_accounts` |
 | `alert_rules` | 13 | `organizations` |
 | `alerts` | 18 | `alert_rules`, `amazon_accounts`, `organizations` |
 | `amazon_accounts` | 33 | `organizations` |
@@ -34,6 +35,7 @@
 | `google_sheets_connections` | 13 | `organizations`, `users` |
 | `google_sheets_sync_runs` | 11 | `google_sheets_syncs`, `organizations` |
 | `google_sheets_syncs` | 20 | `google_sheets_connections`, `organizations`, `users` |
+| `helium10_refresh_grants` | 4 | `organizations` |
 | `image_checks` | 9 | — |
 | `inventory_data` | 13 | `amazon_accounts` |
 | `listing_content_baselines` | 7 | `amazon_accounts`, `users` |
@@ -49,17 +51,18 @@
 | `product_type_definitions_cache` | 6 | — |
 | `products` | 19 | `amazon_accounts` |
 | `returns_data` | 11 | `amazon_accounts` |
-| `sales_data` | 18 | `amazon_accounts` |
+| `sales_data` | 19 | `amazon_accounts` |
 | `scheduled_report_runs` | 21 | `organizations`, `scheduled_reports` |
 | `scheduled_reports` | 18 | `organizations`, `users` |
+| `seller_asin_periods` | 5 | `amazon_accounts` |
 | `strategic_recommendations` | 20 | `amazon_accounts`, `organizations`, `users` |
 | `sync_jobs` | 11 | `amazon_accounts` |
 | `users` | 8 | — |
-| `variation_family_baselines` | 6 | `amazon_accounts` |
+| `variation_family_baselines` | 7 | `amazon_accounts` |
 
 ## Migrations
 
-37 revisions, applied on deploy by `alembic upgrade head` in the start command.
+43 revisions, applied on deploy by `alembic upgrade head` in the start command.
 
 - `001_initial_schema`
 - `002_align_schema`
@@ -98,3 +101,9 @@
 - `032_account_backfill_tracking`
 - `033_ingestion_expansion`
 - `034_catalog_monitor`
+- `035_partial_variation_references`
+- `036_campaign_drilldown`
+- `037_vendor_sp_attribution`
+- `038_helium10_refresh_grants`
+- `039_seller_asin_reports`
+- `040_seller_asin_periods`

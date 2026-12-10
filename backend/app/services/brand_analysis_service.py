@@ -3298,7 +3298,7 @@ def process_brand_analysis_job(job_id: str) -> None:
                 market_id = int(job.market_query or "")
             except ValueError as exc:
                 raise BrandAnalysisDataError("Helium 10 analysis has no Market Tracker 360 market") from exc
-            return Helium10MarketDataSource(market_id=market_id)
+            return Helium10MarketDataSource(market_id=market_id, organization_id=job.organization_id)
 
         has_complete_manual_fallback = {2024, 2025}.issubset(source_by_year)
         if mode == "manual" or has_complete_manual_fallback:

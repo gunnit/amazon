@@ -34,6 +34,7 @@ from app.models.listing_quality import ListingQualitySnapshot
 from app.models.product import Product
 from app.models.returns_data import ReturnData
 from app.models.sales_data import SalesData
+from app.services.ads_attribution import complete_sum, console_sales
 from app.services.analytics_service import AnalyticsService
 from app.services.data_extraction import DAILY_TOTAL_ASIN
 from app.services.quarterly_report.deck import t
@@ -334,11 +335,11 @@ async def fetch_asin_sales(db, account_ids: list[UUID], start: date, end: date,
 
 async def fetch_campaign_ads(db, account_ids: list[UUID], start: date,
                              end: date) -> Optional[tuple[float, float]]:
-    """(spend, attributed sales 7d) over all campaigns; None without any metric row."""
+    """(spend, ad sales at Amazon campaign attribution window) over all campaigns; None without any metric row."""
     query = (
         select(
             func.sum(AdvertisingMetrics.cost).label("spend"),
-            func.sum(AdvertisingMetrics.attributed_sales_7d).label("sales"),
+            func.sum(console_sales(AdvertisingMetrics)).label("sales"),
             func.count().label("rows"),
         )
         .select_from(AdvertisingMetrics)
@@ -370,13 +371,13 @@ async def fetch_report_coverage(db, account_ids: list[UUID], start: date, end: d
 
 
 async def fetch_asin_ads(db, account_ids: list[UUID], start: date, end: date,
-                         asins: list[str]) -> Optional[tuple[float, float]]:
+                         asins: list[str]) -> Optional[tuple[float, Optional[float]]]:
     """Spend and attributed sales from SP and SD advertised-product reports."""
     if not asins:
         return None
     query = select(
         func.sum(AdvertisingMetricsByAsin.cost).label("spend"),
-        func.sum(AdvertisingMetricsByAsin.attributed_sales_7d).label("sales"),
+        complete_sum(console_sales(AdvertisingMetricsByAsin)).label("sales"),
         func.count().label("rows"),
     ).where(
         AdvertisingMetricsByAsin.account_id.in_(account_ids),
@@ -387,7 +388,7 @@ async def fetch_asin_ads(db, account_ids: list[UUID], start: date, end: date,
     row = (await db.execute(query)).one()
     if not row.rows:
         return None
-    return float(row.spend or 0), float(row.sales or 0)
+    return float(row.spend or 0), float(row.sales) if row.sales is not None else None
 
 
 async def fetch_returned_units(db, account_ids: list[UUID], start: date, end: date,

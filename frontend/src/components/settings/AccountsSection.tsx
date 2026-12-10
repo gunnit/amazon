@@ -102,10 +102,9 @@ function translateCode(
 
 function connectionState(account: AmazonAccount): StatusFilter {
   if (account.sync_status === 'error') return 'error'
-  // A populated error message with a "success" status means part of the sync
-  // failed (typically inventory); green would contradict the Performance tab.
-  if (account.sync_error_message) return 'partial'
-  if (account.has_refresh_token && account.has_advertising_refresh_token && account.advertising_profile_id) {
+  // Import warnings have their own status. A failed inventory report does not
+  // disconnect the account from either Amazon API.
+  if (account.has_refresh_token && resolveAdsState(account) === 'ok') {
     return 'connected'
   }
   if (account.has_refresh_token || account.has_advertising_refresh_token || account.advertising_profile_id) {

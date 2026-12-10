@@ -933,15 +933,18 @@ class Helium10MarketDataSource:
     source_name: str = "helium10_mt360"
     market: Optional[dict] = None
     today: Optional[date] = None
+    organization_id: Optional[UUID] = None
 
     def _client(self):
         if self.client is None:
             from app.core import helium10
 
-            self.client = helium10.get_client()
+            self.client = (
+                helium10.get_brand_client(self.organization_id) if self.organization_id else helium10.get_client()
+            )
         if self.client is None:
             raise BrandAnalysisDataError(
-                "Helium 10 is not connected: set HELIUM10_CLIENT_ID and HELIUM10_REFRESH_TOKEN"
+                "An organization administrator can connect Helium 10 from Brand Analysis."
             )
         return self.client
 
