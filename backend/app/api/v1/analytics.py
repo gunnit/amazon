@@ -2,7 +2,7 @@
 from typing import List, Optional
 from datetime import date, timedelta, datetime, time as dt_time, timezone
 from uuid import UUID
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 import logging
 import re
 from fastapi import APIRouter, HTTPException, Query
@@ -1641,7 +1641,10 @@ async def get_per_product_performance(
             total_orders=int(row.total_orders) if row.total_orders is not None else None,
             estimated_units=int(row.estimated_units or 0),
             estimated_revenue=Decimal(row.estimated_revenue or 0),
-            avg_price=None,
+            avg_price=(
+                (Decimal(row.total_revenue) / row.total_units).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+                if row.total_units and row.total_units > 0 and row.total_revenue is not None else None
+            ),
             current_bsr=row.current_bsr,
             bsr_change=None,
             revenue_share=(
