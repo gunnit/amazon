@@ -1977,26 +1977,30 @@ class DataExtractionService:
         await self.db.execute(stmt)
 
     def _inventory_summary_fallback(self, client, account):
+        registration_error = None
         try:
             rows = client.get_inventory_summaries()
         except AmazonAPIError as exc:
-            # FBA can reject a marketplace even while the seller is fulfilling
-            # orders there. Only quantities explicitly reported for MFN count.
             if str(exc.error_code) != "400" or f"is not registered in marketplace: {account.marketplace_id}" not in str(exc):
                 raise
-            merchant_stock = [
-                {**row, "fulfillment_channel": "MFN"}
-                for row in client.fetch_merchant_listings()
-                if str(row.get("fulfillment_channel") or "").upper() in {"DEFAULT", "MFN"}
-                and str(row.get("quantity")).isdecimal()
+            registration_error = exc
+            rows = []
+        if rows:
+            return [
+                normalized for row in rows
+                if (normalized := self._normalize_inventory_summary_item(row))
             ]
-            if not merchant_stock:
-                raise
-            return merchant_stock
-        return [
-            normalized for row in rows
-            if (normalized := self._normalize_inventory_summary_item(row))
+        # Merchant-fulfilled sellers may have no FBA summaries at all. The
+        # listings report distinguishes a real zero from an unreported quantity.
+        merchant_stock = [
+            {**row, "fulfillment_channel": "MFN"}
+            for row in client.fetch_merchant_listings()
+            if str(row.get("fulfillment_channel") or "").upper() in {"DEFAULT", "MFN"}
+            and str(row.get("quantity")).isdecimal()
         ]
+        if registration_error is not None and not merchant_stock:
+            raise registration_error
+        return merchant_stock
 
     async def sync_inventory(self, account: AmazonAccount, organization=None) -> int:
         """Sync available stock from Amazon's inventory or seller listings reports."""

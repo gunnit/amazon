@@ -180,7 +180,8 @@ async def test_inventory_retries_the_view_allowed_by_vendor_central(monkeypatch)
     assert views == ["MANUFACTURING", "SOURCING"]
 
 @pytest.mark.asyncio
-async def test_non_fba_seller_uses_merchant_stock_when_amazon_rejects_inventory_summaries(monkeypatch):
+@pytest.mark.parametrize("summaries", ["unregistered", "empty"])
+async def test_non_fba_seller_uses_verified_merchant_stock(monkeypatch, summaries):
     service = DATA_EXTRACTION_MODULE.DataExtractionService(FakeDb())
     account = SimpleNamespace(id=uuid4(), account_name="Seller IT", marketplace_country="IT", marketplace_id="IT-MP")
     rejected = DATA_EXTRACTION_MODULE.AmazonAPIError("Merchant: A123 is not registered in marketplace: IT-MP")
@@ -191,7 +192,7 @@ async def test_non_fba_seller_uses_merchant_stock_when_amazon_rejects_inventory_
 
     client = SimpleNamespace(
         fetch_inventory_report=lambda: [],
-        get_inventory_summaries=unregistered,
+        get_inventory_summaries=unregistered if summaries == "unregistered" else lambda: [],
         fetch_merchant_listings=lambda: [
             {"asin": "SELLER", "sku": "A", "quantity": "11", "fulfillment_channel": "DEFAULT"},
             {"asin": "SELLER", "sku": "B", "quantity": "3", "fulfillment_channel": "DEFAULT"},
@@ -209,3 +210,23 @@ async def test_non_fba_seller_uses_merchant_stock_when_amazon_rejects_inventory_
     monkeypatch.setattr(service, "_upsert_inventory_record", upsert)
     assert await service.sync_inventory(account) == 2
     assert saved == {"SELLER": (14, 0), "ZERO": (0, 0)}
+
+
+def test_unregistered_fba_warning_survives_without_explicit_merchant_quantities():
+    service = DATA_EXTRACTION_MODULE.DataExtractionService(FakeDb())
+    rejected = DATA_EXTRACTION_MODULE.AmazonAPIError("Merchant is not registered in marketplace: IT-MP")
+    rejected.error_code = "400"
+
+    def unregistered():
+        raise rejected
+
+    client = SimpleNamespace(
+        get_inventory_summaries=unregistered,
+        fetch_merchant_listings=lambda: [
+            {"asin": "UNKNOWN", "quantity": "", "fulfillment_channel": "DEFAULT"},
+            {"asin": "FBA", "quantity": "9", "fulfillment_channel": "AMAZON_EU"},
+        ],
+    )
+    with pytest.raises(DATA_EXTRACTION_MODULE.AmazonAPIError) as failure:
+        service._inventory_summary_fallback(client, SimpleNamespace(marketplace_id="IT-MP"))
+    assert failure.value is rejected
