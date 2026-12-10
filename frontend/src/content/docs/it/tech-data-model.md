@@ -1,7 +1,7 @@
 # Data model
 > Generated from the source by `backend/scripts/gen_tech_docs.py`. Re-run it after changing the code; do not edit this page by hand.
 
-52 tables, read from the SQLAlchemy metadata.
+53 tables, read from the SQLAlchemy metadata.
 
 ## Tables
 
@@ -11,6 +11,7 @@
 | `advertising_keyword_metrics` | 13 | `advertising_campaigns` |
 | `advertising_metrics` | 21 | `advertising_campaigns` |
 | `advertising_metrics_by_asin` | 19 | `advertising_campaigns`, `amazon_accounts` |
+| `advertising_report_requests` | 11 | `amazon_accounts` |
 | `alert_rules` | 13 | `organizations` |
 | `alerts` | 18 | `alert_rules`, `amazon_accounts`, `organizations` |
 | `amazon_accounts` | 33 | `organizations` |
@@ -62,7 +63,7 @@
 
 ## Migrations
 
-43 revisions, applied on deploy by `alembic upgrade head` in the start command.
+44 revisions, applied on deploy by `alembic upgrade head` in the start command.
 
 - `001_initial_schema`
 - `002_align_schema`
@@ -107,3 +108,4 @@
 - `038_helium10_refresh_grants`
 - `039_seller_asin_reports`
 - `040_seller_asin_periods`
+- `041_ads_report_requests`

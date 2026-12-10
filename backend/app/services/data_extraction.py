@@ -8,6 +8,7 @@ import asyncio
 import logging
 import time
 
+import httpx
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import case, delete, func, or_, select, text, tuple_, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -446,16 +447,17 @@ class DataExtractionService:
             "targeting_type": payload.get("targetingType") or payload.get("targeting_type"),
         }
 
+        # Breakdown reports can mention a campaign missing from the list feed
+        # and omit its name/status. Preserve any metadata already on its row.
+        supplied = {key for key, value in values.items() if value is not None}
+        values["campaign_name"] = values["campaign_name"] or campaign_id
+        values["campaign_type"] = values["campaign_type"] or "unknown"
+        values["state"] = values["state"] or "unknown"
         stmt = pg_insert(AdvertisingCampaign).values(**values)
+        updates = {key: stmt.excluded[key] for key in supplied - {"account_id", "campaign_id"}}
         stmt = stmt.on_conflict_do_update(
             constraint="uq_ad_campaign_account_campaign",
-            set_={
-                "campaign_name": stmt.excluded.campaign_name,
-                "campaign_type": stmt.excluded.campaign_type,
-                "state": stmt.excluded.state,
-                "daily_budget": stmt.excluded.daily_budget,
-                "targeting_type": stmt.excluded.targeting_type,
-            },
+            set_=updates or {"campaign_name": AdvertisingCampaign.campaign_name},
         ).returning(AdvertisingCampaign.id)
 
         result = await self.db.execute(stmt)
@@ -2559,6 +2561,184 @@ class DataExtractionService:
         )
         await self.db.execute(stmt)
 
+    async def _request_advertising_receipt(self, client, profile_id, account, report_type, start_date, end_date):
+        from app.models.advertising import AdvertisingReportRequest as Receipt
+
+        # An account sync may roll back or the worker may exit before any report
+        # completes. Commit Amazon's ID independently of the metric transaction.
+        async with AsyncSession(bind=self.db.bind, expire_on_commit=False) as journal, journal.begin():
+            window = (Receipt.account_id == account.id, Receipt.profile_id == profile_id,
+                      Receipt.report_type == report_type, Receipt.start_date == start_date, Receipt.end_date == end_date)
+            scope = f"ads-request:{account.id}:{profile_id}:{report_type}:{start_date}:{end_date}"
+            await journal.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:scope, 0))"), {"scope": scope})
+            existing = await journal.scalar(select(Receipt).where(*window, Receipt.status == "pending")
+                                            .order_by(Receipt.requested_at.desc(), Receipt.id.desc()).limit(1))
+            if existing is not None:
+                return existing
+            requested_at = datetime.now(timezone.utc)
+            report_id = client.request_report(profile_id=profile_id, report_type=report_type,
+                                              date_range=(start_date, end_date))
+            requested_at = getattr(client, "report_creation_times", {}).get(report_id, requested_at)
+            await journal.execute(pg_insert(Receipt).values(
+                account_id=account.id, profile_id=profile_id, report_type=report_type,
+                start_date=start_date, end_date=end_date, requested_at=requested_at, report_id=report_id,
+            ).on_conflict_do_nothing(constraint="uq_ads_request_provider_id"))
+            receipt = (await journal.execute(select(Receipt).where(*window, Receipt.report_id == report_id))).scalar_one()
+            return receipt
+
+    async def _lock_advertising_import(self, account, profile_id):
+        from app.config import settings
+
+        # Re-read after the HTTP call. A reconnect/disconnect during generation
+        # must take effect before any rows from the old profile are applied.
+        eligible = await self.db.scalar(select(AmazonAccount.id).where(
+            AmazonAccount.id == account.id, AmazonAccount.organization_id == account.organization_id,
+            AmazonAccount.is_active.is_(True), AmazonAccount.advertising_refresh_token_encrypted != "",
+            func.coalesce(func.nullif(AmazonAccount.advertising_profile_id, ""), settings.AMAZON_ADS_PROFILE_ID) == profile_id,
+        ).with_for_update(read=True))
+        if eligible is None:
+            raise AmazonAPIError("The connected advertising account changed", error_code="ADS_PROFILE_CHANGED")
+        # Campaign metadata and overlapping report windows must follow the same
+        # lock order, including when a late report discovers a new campaign.
+        scope = f"ads-apply:{account.id}:{profile_id}"
+        await self.db.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:scope, 0))"), {"scope": scope})
+
+    async def _lock_advertising_receipt(self, receipt, account):
+        from app.models.advertising import AdvertisingReportRequest as Receipt
+
+        await self._lock_advertising_import(account, receipt.profile_id)
+        return (await self.db.execute(select(Receipt).where(Receipt.id == receipt.id).with_for_update()
+                                      .execution_options(populate_existing=True))).scalar_one()
+
+    async def _newer_advertising_days(self, receipt):
+        from app.models.advertising import AdvertisingReportRequest as Receipt
+
+        intervals = await self.db.execute(select(Receipt.start_date, Receipt.end_date).where(
+            Receipt.account_id == receipt.account_id, Receipt.profile_id == receipt.profile_id,
+            Receipt.report_type == receipt.report_type, Receipt.status == "completed",
+            tuple_(Receipt.requested_at, Receipt.id) > tuple_(receipt.requested_at, receipt.id),
+            Receipt.start_date <= receipt.end_date, Receipt.end_date >= receipt.start_date,
+        ))
+        protected = set()
+        for start, end in intervals:
+            day, last_day = max(start, receipt.start_date), min(end, receipt.end_date)
+            while day <= last_day:
+                protected.add(day)
+                day += timedelta(days=1)
+        return protected
+
+    def _validate_advertising_snapshot(self, receipt, payload, account):
+        """Only complete daily source rows can establish a newer coverage watermark."""
+        if not isinstance(payload, list):
+            raise AmazonAPIError("Expected daily rows from Amazon Ads", error_code="INCOMPLETE_ADS_REPORT")
+        product, breakdown = receipt.report_type.split("_", 1)
+        sales = "sales"
+        if product == "sp":
+            sales = "sales14d" if getattr(account, "account_type", None) == "vendor" else "sales7d"
+        for row in payload:
+            day = self._extract_report_date(row) if isinstance(row, dict) else None
+            if not day or not receipt.start_date <= day <= receipt.end_date or not self._normalize_campaign_id(row):
+                raise AmazonAPIError("Amazon Ads row lacks a valid campaign or date", error_code="INCOMPLETE_ADS_REPORT")
+            dimension = True
+            if breakdown == "advertised_product":
+                dimension = row.get("promotedAsin") if product == "sd" else row.get("advertisedAsin") or row.get("asin")
+            elif breakdown == "keyword_targeting":
+                dimension = row.get("matchType") and (row.get("keywordText") if product == "sb" else row.get("keyword"))
+            if not str(dimension or "").strip():
+                raise AmazonAPIError("Amazon Ads row lacks its report dimension", error_code="INCOMPLETE_ADS_REPORT")
+            try:
+                for field in ("cost", "impressions", "clicks", sales):
+                    number = Decimal(str(row[field]))
+                    if not number.is_finite() or (field in {"clicks", "impressions"} and number != number.to_integral_value()):
+                        raise ValueError
+                # Orders may be absent from older Amazon formats; preserve that
+                # distinction while rejecting malformed values actually supplied.
+                for field, raw in row.items():
+                    if raw is None or not field.startswith(("sales", "unitsSold", "purchases")):
+                        continue
+                    number = Decimal(str(raw))
+                    if not number.is_finite() or (not field.startswith("sales") and number != number.to_integral_value()):
+                        raise ValueError
+            except (KeyError, ValueError, InvalidOperation) as exc:
+                raise AmazonAPIError("Amazon Ads row has incomplete metrics", error_code="INCOMPLETE_ADS_REPORT") from exc
+
+    async def _check_advertising_receipt(self, client, account, receipt, campaign_id_map):
+        if receipt.status == "completed":
+            return 0
+        if receipt.status == "failed":
+            raise AmazonAPIError("The provider report previously failed", error_code=receipt.last_error_code)
+        try:
+            # Do not hold a receipt lock while waiting for an HTTP response.
+            payload = client.download_report_if_ready(profile_id=receipt.profile_id, report_id=receipt.report_id)
+            current = await self._lock_advertising_receipt(receipt, account)
+            if current.status != "pending":
+                return 0
+            current.last_checked_at = datetime.now(timezone.utc)
+            current.last_error_code = None
+            provider_time = getattr(client, "report_creation_times", {}).get(receipt.report_id)
+            if provider_time is not None:
+                current.requested_at = provider_time
+            if payload is None:
+                return 0
+            self._validate_advertising_snapshot(current, payload, account)
+            protected = await self._newer_advertising_days(current)
+            report_campaigns = campaign_id_map.copy()
+            async with self.db.begin_nested():
+                if current.report_type.endswith("_campaigns"):
+                    count = await self._process_campaign_report(current.report_type, payload, account, report_campaigns,
+                                                                protected_days=protected)
+                else:
+                    count = await self._process_breakdown_report(current.report_type, payload, account, report_campaigns,
+                                                                 current.start_date, current.end_date, protected_days=protected)
+                current.status = "completed"
+                await self.db.flush()
+            campaign_id_map.update(report_campaigns)
+            return count
+        except (AmazonAPIError, httpx.HTTPError, SQLAlchemyError) as exc:
+            if isinstance(exc, DBAPIError) and exc.connection_invalidated:
+                raise
+            if getattr(exc, "error_code", None) == "ADS_PROFILE_CHANGED":
+                raise
+            current = await self._lock_advertising_receipt(receipt, account)
+            if current.status == "pending":
+                current.last_checked_at = datetime.now(timezone.utc)
+                code = getattr(exc, "error_code", None) or type(exc).__name__
+                current.last_error_code = code
+                if code in {"REPORT_FAILED", "REPORT_FAILURE", "REPORT_CANCELLED", "REPORT_EXPIRED",
+                            "INCOMPLETE_ADS_REPORT", "REPORT_PARSE_FAILED"}:
+                    current.status = "failed"
+            raise
+
+    async def resume_advertising_reports(self, account, organization=None, *, limit=20) -> int:
+        """Check each pending provider ID once, prioritizing the least recently checked."""
+        from app.models.advertising import AdvertisingReportRequest as Receipt
+
+        if not account.advertising_refresh_token_encrypted or limit <= 0:
+            return 0
+        if organization is None:
+            organization = await self._load_organization(account)
+        client, profile_id = self._create_advertising_api_client(account, organization)
+        total = 0
+        try:
+            pending = (await self.db.scalars(select(Receipt).where(
+                Receipt.account_id == account.id, Receipt.profile_id == profile_id, Receipt.status == "pending",
+            ).order_by(Receipt.last_checked_at.asc().nulls_first(), Receipt.requested_at, Receipt.id)
+              .limit(limit))).all()
+            campaigns = await self._campaign_ids_by_external_id(account)
+            for receipt in pending:
+                try:
+                    total += await self._check_advertising_receipt(client, account, receipt, campaigns)
+                except (AmazonAPIError, httpx.HTTPError, SQLAlchemyError) as exc:
+                    if isinstance(exc, DBAPIError) and exc.connection_invalidated:
+                        raise
+                    logger.warning("Advertising recovery for %s on account %s: %s", receipt.report_type,
+                                   account.id, getattr(exc, "error_code", None) or type(exc).__name__)
+                # Release this receipt's scope lock before checking another format.
+                await self.db.commit()
+        finally:
+            client.close()
+        return total
+
     async def _run_advertising_reports(
         self,
         client,
@@ -2575,42 +2755,28 @@ class DataExtractionService:
         here; the caller decides whether they are fatal."""
         total = 0
         failed: list[str] = []
-        reports = []
+        receipts = []
         for report_type in report_types:
             try:
-                report_id = client.request_report(
-                    profile_id=profile_id,
-                    report_type=report_type,
-                    date_range=(start_date, end_date),
-                )
-                reports.append((report_type, client.download_report(profile_id=profile_id, report_id=report_id)))
-            except AmazonAPIError as exc:
+                receipt = await self._request_advertising_receipt(client, profile_id, account, report_type, start_date, end_date)
+                receipts.append(receipt)
+            except (AmazonAPIError, httpx.HTTPError) as exc:
                 logger.warning(
                     "Advertising report %s (%s..%s) failed for %s: %s",
                     report_type, start_date, end_date, account.account_name, exc,
                 )
                 failed.append(report_type)
 
-        # Finish all network polling before acquiring a snapshot replacement lock.
-        for report_type, payload in reports:
-            report_campaigns = campaign_id_map.copy()
+        # Every writer acquires format locks in the same order within a transaction.
+        for receipt in sorted(receipts, key=lambda item: item.report_type):
             try:
-                async with self.db.begin_nested():
-                    if report_type.endswith("_campaigns"):
-                        count = await self._process_campaign_report(report_type, payload, account, report_campaigns)
-                    else:
-                        count = await self._process_breakdown_report(
-                            report_type, payload, account, report_campaigns, start_date, end_date,
-                        )
-            except (AmazonAPIError, SQLAlchemyError) as exc:
+                total += await self._check_advertising_receipt(client, account, receipt, campaign_id_map)
+            except (AmazonAPIError, httpx.HTTPError, SQLAlchemyError) as exc:
                 if isinstance(exc, DBAPIError) and exc.connection_invalidated:
                     raise
-                logger.warning("Could not store %s (%s..%s) for account %s: %s",
-                               report_type, start_date, end_date, account.id, type(exc).__name__)
-                failed.append(report_type)
-                continue
-            campaign_id_map.update(report_campaigns)
-            total += count
+                logger.warning("Could not ingest %s (%s..%s) for account %s: %s", receipt.report_type, start_date,
+                               end_date, account.id, getattr(exc, "error_code", None) or type(exc).__name__)
+                failed.append(receipt.report_type)
         return total, failed
 
     async def _process_campaign_report(
@@ -2619,12 +2785,16 @@ class DataExtractionService:
         report_payload: Any,
         account: AmazonAccount,
         campaign_id_map: dict[str, UUID],
+        *, protected_days=frozenset(),
     ) -> int:
         """Download and process a campaign-level report. Returns count of metric rows."""
         campaign_type = ADS_CAMPAIGN_TYPES[report_type.split("_", 1)[0]]
 
         metric_count = 0
         for row in self._advertising_rows(report_type, report_payload, account):
+            metric_date = self._extract_report_date(row)
+            if not metric_date or metric_date in protected_days:
+                continue
             external_campaign_id = self._normalize_campaign_id(row)
             if not external_campaign_id:
                 continue
@@ -2643,10 +2813,6 @@ class DataExtractionService:
                 if internal_campaign_id is None:
                     continue
                 campaign_id_map[external_campaign_id] = internal_campaign_id
-
-            metric_date = self._extract_report_date(row)
-            if not metric_date:
-                continue
 
             impressions = self._int_value(row.get("impressions"))
             clicks = self._int_value(row.get("clicks"))
@@ -2701,6 +2867,7 @@ class DataExtractionService:
         campaign_id_map: dict[str, UUID],
         start_date: date,
         end_date: date,
+        *, protected_days=frozenset(),
     ) -> int:
         """Combine advertised products or targeted keywords across a campaign's ad groups."""
         from app.models.advertising import AdvertisingKeywordMetrics
@@ -2734,6 +2901,7 @@ class DataExtractionService:
             if self.db.get_bind().dialect.name == "postgresql":
                 await self.db.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:scope, 0))"),
                                       {"scope": f"ads-breakdown:{account.id}:{product}"})
+        has_reportable_rows = False
         for row in rows:
             if by_keyword:
                 keyword = (row.get(keyword_field) or "").strip()
@@ -2755,6 +2923,9 @@ class DataExtractionService:
 
             external_campaign_id = self._normalize_campaign_id(row)
             if not external_campaign_id:
+                continue
+            has_reportable_rows = True
+            if metric_date in protected_days:
                 continue
             internal_campaign_id = campaign_id_map.get(external_campaign_id)
             if internal_campaign_id is None:
@@ -2799,7 +2970,7 @@ class DataExtractionService:
             elif metrics["attributed_orders"] is not None:
                 metrics["attributed_orders"] += self._int_value(row[orders_field])
 
-        if grouped and product != "sp":
+        if has_reportable_rows and product != "sp":
             # A complete populated report replaces the entire account/format/date
             # snapshot, including grains withdrawn by Amazon after reattribution.
             # An empty report provides no affirmative evidence to clear old rows.
@@ -2809,9 +2980,10 @@ class DataExtractionService:
                 func.lower(func.replace(AdvertisingCampaign.campaign_type, "_", "")).in_(
                     [product, ADS_CAMPAIGN_TYPES[product].lower()]),
             )
-            await self.db.execute(delete(model).where(
-                model.campaign_id.in_(campaigns), model.date.between(start_date, end_date),
-            ))
+            replacement = delete(model).where(model.campaign_id.in_(campaigns), model.date.between(start_date, end_date))
+            if protected_days:
+                replacement = replacement.where(model.date.not_in(protected_days))
+            await self.db.execute(replacement)
 
         if by_keyword:
             rows = list(grouped.values())
@@ -2874,6 +3046,8 @@ class DataExtractionService:
         report_types = [report for reports in ADS_REPORTS_BY_PRODUCT.values() for report in reports]
         try:
             campaigns = client.list_campaigns(profile_id)
+            if campaigns:
+                await self._lock_advertising_import(account, profile_id)
             await self._sync_advertising_campaigns(account, campaigns)
             await self.db.flush()
 
@@ -2938,6 +3112,8 @@ class DataExtractionService:
         windows_failed = 0
         try:
             campaigns = client.list_campaigns(profile_id)
+            if campaigns:
+                await self._lock_advertising_import(account, profile_id)
             await self._sync_advertising_campaigns(account, campaigns)
             await self.db.flush()
             campaign_id_map = await self._campaign_ids_by_external_id(account)

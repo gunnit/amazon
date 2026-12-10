@@ -7,8 +7,9 @@ import json
 import logging
 import re
 import time
+import zlib
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
 import httpx
@@ -322,6 +323,7 @@ class AdvertisingAPIClient:
         self._client = httpx.Client(timeout=self.timeout)
         self._access_token: str | None = None
         self._access_token_expires_at: datetime | None = None
+        self.report_creation_times: dict[str, datetime] = {}
 
     def close(self) -> None:
         """Close the underlying HTTP client."""
@@ -434,6 +436,9 @@ class AdvertisingAPIClient:
         if response.status_code == 425 and method == "POST" and path == "/reporting/reports":
             # Reporting v3 returns the existing report ID for a duplicate window/config.
             return response
+        if response.status_code in (404, 410) and method == "GET" and path.startswith("/reporting/reports/"):
+            raise AmazonAPIError("The requested advertising report is no longer available",
+                                 error_code="REPORT_EXPIRED")
         if response.status_code >= 400:
             raise AmazonAPIError(
                 f"Advertising API request failed ({response.status_code}) on {method} {url}: {response.text}",
@@ -634,7 +639,11 @@ class AdvertisingAPIClient:
             duplicate = re.search(r"duplicate of\s*:?\s*([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\b",
                                   str(payload.get("detail", "")), re.IGNORECASE)
             if duplicate:
-                return duplicate.group(1)
+                report_id = duplicate.group(1)
+                # This ID might predate the local receipt system. Give it the
+                # oldest priority until its status supplies Amazon's createdAt.
+                self.report_creation_times.setdefault(report_id, datetime(1970, 1, 1, tzinfo=timezone.utc))
+                return report_id
             raise AmazonAPIError("Amazon Ads returned a duplicate response without a report ID",
                                  error_code="INVALID_REPORT_ID")
         report_id = payload.get("reportId")
@@ -645,34 +654,42 @@ class AdvertisingAPIClient:
             )
         return str(report_id)
 
+    def _report_location_if_ready(self, profile_id: str, report_id: str) -> str | None:
+        response = self._request("GET", f"/reporting/reports/{report_id}", profile_id=profile_id)
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise AmazonAPIError("Advertising report status is unreadable", error_code="REPORT_UNKNOWN_STATUS") from exc
+        if not isinstance(payload, dict):
+            raise AmazonAPIError("Advertising report status is unreadable", error_code="REPORT_UNKNOWN_STATUS")
+        if payload.get("createdAt"):
+            try:
+                created = datetime.fromisoformat(str(payload["createdAt"]).replace("Z", "+00:00"))
+                self.report_creation_times[report_id] = created if created.tzinfo else created.replace(tzinfo=timezone.utc)
+            except ValueError:
+                pass  # Keep the original, conservative receipt time.
+        status = str(payload.get("status") or payload.get("processingStatus") or "").upper()
+        if status in {"COMPLETED", "SUCCESS", "DONE"}:
+            location = payload.get("location") or payload.get("url")
+            if not location:
+                raise AmazonAPIError(f"Advertising report {report_id} completed without a download location",
+                                     error_code="REPORT_NO_DOCUMENT")
+            return str(location)
+        if status in {"FAILED", "FAILURE", "CANCELLED"}:
+            raise AmazonAPIError(f"Advertising report {report_id} ended with status {status}",
+                                 error_code=f"REPORT_{status}")
+        if status in {"PENDING", "PROCESSING", "IN_PROGRESS", "QUEUED"}:
+            return None
+        raise AmazonAPIError("Advertising report has an unrecognized status", error_code="REPORT_UNKNOWN_STATUS")
+
     def _poll_report_location(self, profile_id: str, report_id: str) -> str:
         """Wait for a report to complete and return its download URL."""
         poll_interval = settings.AMAZON_ADS_REPORT_POLL_INTERVAL_SECONDS
         max_attempts = settings.AMAZON_ADS_REPORT_POLL_MAX_ATTEMPTS
-
         for attempt in range(max_attempts):
-            response = self._request(
-                "GET",
-                f"/reporting/reports/{report_id}",
-                profile_id=profile_id,
-            )
-            payload = response.json()
-            status = str(payload.get("status") or payload.get("processingStatus") or "").upper()
-            if status in {"COMPLETED", "SUCCESS", "DONE"}:
-                location = payload.get("location") or payload.get("url")
-                if not location:
-                    raise AmazonAPIError(
-                        f"Advertising report {report_id} completed without a download location",
-                        error_code="REPORT_NO_DOCUMENT",
-                    )
-                return str(location)
-
-            if status in {"FAILED", "FAILURE", "CANCELLED"}:
-                raise AmazonAPIError(
-                    f"Advertising report {report_id} ended with status {status}",
-                    error_code=f"REPORT_{status}",
-                )
-
+            location = self._report_location_if_ready(profile_id, report_id)
+            if location is not None:
+                return location
             if attempt < max_attempts - 1:
                 time.sleep(poll_interval)
 
@@ -691,21 +708,17 @@ class AdvertisingAPIClient:
         double-decompress crash.
         """
         raw = response.content
-        if raw[:2] == b"\x1f\x8b":
-            raw = gzip.decompress(raw)
-
         try:
+            if raw[:2] == b"\x1f\x8b":
+                raw = gzip.decompress(raw)
             return json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        except (UnicodeDecodeError, json.JSONDecodeError, OSError, EOFError, zlib.error) as exc:
             raise AmazonAPIError(
                 f"Failed to parse Advertising report payload: {exc}",
                 error_code="REPORT_PARSE_FAILED",
             ) from exc
 
-    @with_throttle_retry(max_retries=3, base_delay=2.0)
-    def download_report(self, profile_id: str, report_id: str) -> Any:
-        """Poll until a report is ready, then download and decode the GZIP JSON payload."""
-        location = self._poll_report_location(profile_id, report_id)
+    def _download_report_location(self, location: str) -> Any:
         response = self._request(
             "GET",
             location,
@@ -713,3 +726,18 @@ class AdvertisingAPIClient:
             authenticated=False,
         )
         return self._decode_report_content(response)
+
+    def download_report_if_ready(self, profile_id: str, report_id: str) -> Any:
+        """Check status once; a later scheduled run resumes a pending report."""
+        location = self._report_location_if_ready(profile_id, report_id)
+        if location is None:
+            return None
+        payload = self._download_report_location(location)
+        if payload is None:
+            raise AmazonAPIError("Amazon returned an empty JSON document", error_code="REPORT_PARSE_FAILED")
+        return payload
+
+    @with_throttle_retry(max_retries=3, base_delay=2.0)
+    def download_report(self, profile_id: str, report_id: str) -> Any:
+        """Poll until a report is ready, then download and decode the GZIP JSON payload."""
+        return self._download_report_location(self._poll_report_location(profile_id, report_id))

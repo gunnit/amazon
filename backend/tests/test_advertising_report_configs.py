@@ -7,7 +7,7 @@ accepts, so a future edit cannot silently reintroduce invalid columns (which mak
 import gzip
 import json
 import re
-from datetime import date
+from datetime import date, datetime, timezone
 
 import httpx
 import pytest
@@ -228,6 +228,41 @@ def test_duplicate_report_reuses_only_the_report_id_named_by_amazon(detail, acce
         client.close()
 
 
+@pytest.mark.parametrize("status", ["PENDING", "PROCESSING", "COMPLETED", "FAILED", "MISSING", "UNEXPECTED",
+                                   "NULL_DOCUMENT", "BROKEN_GZIP"])
+def test_recovery_probes_once_without_waiting(status, monkeypatch):
+    probes = []
+
+    def handler(request):
+        if request.url.path.endswith("/auth/o2/token"):
+            return httpx.Response(200, json={"access_token": "access", "expires_in": 3600})
+        if request.url.host == "files.test":
+            if status == "BROKEN_GZIP":
+                return httpx.Response(200, content=gzip.compress(b"[]")[:-3])
+            return httpx.Response(200, content=b"null" if status == "NULL_DOCUMENT" else b"[]")
+        probes.append(request.url.path)
+        if status == "MISSING":
+            return httpx.Response(404, json={})
+        return httpx.Response(200, json={"status": "COMPLETED" if status in {"NULL_DOCUMENT", "BROKEN_GZIP"} else status,
+                                         "url": "https://files.test/result"})
+
+    monkeypatch.setattr("app.core.amazon.advertising_client.time.sleep",
+                        lambda _seconds: pytest.fail("one recovery probe must not wait"))
+    client = _mock_client(handler)
+    try:
+        errors = {"FAILED": "REPORT_FAILED", "MISSING": "REPORT_EXPIRED", "UNEXPECTED": "REPORT_UNKNOWN_STATUS",
+                  "NULL_DOCUMENT": "REPORT_PARSE_FAILED", "BROKEN_GZIP": "REPORT_PARSE_FAILED"}
+        if status in errors:
+            with pytest.raises(AmazonAPIError) as error:
+                client.download_report_if_ready("profile", "slow-report")
+            assert error.value.error_code == errors[status]
+        else:
+            assert client.download_report_if_ready("profile", "slow-report") == ([] if status == "COMPLETED" else None)
+    finally:
+        client.close()
+    assert probes == ["/reporting/reports/slow-report"]
+
+
 def test_download_report_decodes_gzip_json_from_presigned_url(monkeypatch):
     import app.core.amazon.advertising_client as ac
 
@@ -255,3 +290,23 @@ def test_download_report_decodes_gzip_json_from_presigned_url(monkeypatch):
         client.close()
 
     assert result == rows
+
+
+def test_duplicate_before_rollout_preserves_amazons_original_request_order():
+    report_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+    def handler(request):
+        if request.url.path.endswith("/auth/o2/token"):
+            return httpx.Response(200, json={"access_token": "access", "expires_in": 3600})
+        if request.method == "POST":
+            return httpx.Response(425, json={"detail": f"duplicate of {report_id}"})
+        return httpx.Response(200, json={"status": "PROCESSING", "createdAt": "2026-10-10T12:15:00Z"})
+    client = _mock_client(handler)
+    try:
+        assert client.request_report("profile", "sp_campaigns", (date(2026, 10, 4), date(2026, 10, 8))) == report_id
+        # Until the provider supplies its original time, a rediscovered report
+        # sorts below every locally tracked report.
+        assert client.report_creation_times[report_id].year == 1970
+        assert client.download_report_if_ready("profile", report_id) is None
+        assert client.report_creation_times[report_id] == datetime(2026, 10, 10, 12, 15, tzinfo=timezone.utc)
+    finally:
+        client.close()

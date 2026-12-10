@@ -13,7 +13,7 @@ The system follows a three-tier architecture deployed on Render.com:
 ```
 Frontend (React/Vite)  ←→  Backend (FastAPI)  ←→  PostgreSQL
  Render Static Site          Render Web Service
-                             └── APScheduler, in-process (21 jobs)
+                             └── APScheduler, in-process (22 jobs)
 ```
 
 ### Core Services
