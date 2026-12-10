@@ -416,7 +416,7 @@ export interface TopPerformerData {
   total_units: number
   total_orders: number
   ad_spend: number
-  ad_sales: number
+  ad_sales: number | null
   acos: number | null
   roas: number | null
 }
@@ -432,6 +432,8 @@ export interface PerProductPerformanceItem {
   title: string | null
   sku: string | null
   total_units: number
+  estimated_units?: number
+  estimated_revenue?: number | string
   total_revenue: string | number
   total_orders: number | null
   avg_price: string | number | null
@@ -439,7 +441,7 @@ export interface PerProductPerformanceItem {
   bsr_change: number | null
   revenue_share: number
   ad_spend: number
-  ad_sales: number
+  ad_sales: number | null
   acos: number | null
   roas: number | null
   rating: number | null
@@ -459,6 +461,10 @@ export interface PaginatedProductPerformance {
   offset: number
   limit: number
   catalog_total: number
+  reported_seller_days?: number
+  expected_seller_days?: number
+  exact_seller_accounts?: number
+  seller_snapshot_at?: string | null
 }
 
 export type PerProductSortKey = 'revenue' | 'units' | 'orders' | 'acos' | 'roas' | 'ad_spend'
@@ -559,7 +565,7 @@ export interface ProductTrendItem {
   inventory_days_of_cover: number | null
   review_velocity_change_percent: number | null
   ad_spend: number
-  ad_sales: number
+  ad_sales: number | null
   acos: number | null
   roas: number | null
   supporting_signals: string[]
@@ -681,8 +687,8 @@ export interface CampaignMetrics {
   impressions: number
   clicks: number
   spend: number | string
-  sales: number | string
-  units: number
+  sales: number | string | null
+  units: number | null
   orders: number | null
   ctr: number | string | null
   cpc: number | string | null
@@ -701,6 +707,7 @@ export interface CampaignDetail {
   currency: string | null
   start_date: string
   end_date: string
+  attribution_window_days?: number | null
   totals: CampaignMetrics | null
   supported_breakdowns?: ('products' | 'keywords')[]
   daily: (CampaignMetrics & { date: string })[]

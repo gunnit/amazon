@@ -62,9 +62,13 @@ async def _run_sales_sync(monkeypatch, start, end):
     async def fake_upsert(values):
         written.append(values.copy())
 
+    report = _report()
+    if start == end:
+        report["by_date"] = [dict(report["by_date"][-1], salesByDate=report["by_asin"][0]["salesByAsin"])]
+        report["by_asin"][0]["salesByAsin"]["orderedProductSales"]["currencyCode"] = "EUR"
     monkeypatch.setattr(
         service, "_create_sp_api_client",
-        lambda *_a, **_k: SimpleNamespace(get_sales_report=lambda _s, _e: _report()),
+        lambda *_a, **_k: SimpleNamespace(get_sales_report=lambda _s, _e: report),
     )
     monkeypatch.setattr(service, "_upsert_sales_record", fake_upsert)
     await service.sync_sales_data(

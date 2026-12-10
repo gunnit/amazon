@@ -5,7 +5,7 @@ from datetime import datetime, date
 from decimal import Decimal
 from sqlalchemy import String, Integer, ForeignKey, DateTime, Date, Numeric, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
-from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy.dialects.postgresql import JSONB, UUID
 
 from app.db.base import Base
 
@@ -50,6 +50,8 @@ class SalesData(Base):
     # Currency
     currency: Mapped[str] = mapped_column(String(3), default="EUR")
 
+    # Set on the daily aggregate when a complete daily child-ASIN report was imported.
+    asin_report_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=datetime.utcnow)
 
     # Relationships
@@ -57,3 +59,14 @@ class SalesData(Base):
 
 
 from app.models.amazon_account import AmazonAccount
+
+
+class SellerAsinPeriod(Base):
+    """The latest child-ASIN report for a seller and requested date range."""
+    __tablename__ = "seller_asin_periods"
+
+    account_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("amazon_accounts.id", ondelete="CASCADE"), primary_key=True)
+    start_date: Mapped[date] = mapped_column(Date, primary_key=True)
+    end_date: Mapped[date] = mapped_column(Date, primary_key=True)
+    captured_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    metrics: Mapped[dict] = mapped_column(JSONB)

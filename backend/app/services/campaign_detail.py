@@ -3,14 +3,15 @@ from datetime import date
 from decimal import Decimal
 from uuid import UUID
 
-from sqlalchemy import case, func, select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.advertising import (
     AdvertisingCampaign, AdvertisingKeywordMetrics, AdvertisingMetrics, AdvertisingMetricsByAsin,
 )
-from app.models.amazon_account import AmazonAccount
+from app.models.amazon_account import AccountType, AmazonAccount
 from app.schemas.analytics import CampaignDay, CampaignDetail, CampaignKeyword, CampaignMetrics, CampaignProduct
+from app.services.ads_attribution import complete_sum
 from app.services.catalog_service import _marketplace_currency
 
 
@@ -27,7 +28,7 @@ def _ratio(numerator, denominator, multiplier=1):
     return (Decimal(numerator) * multiplier / Decimal(denominator)).quantize(Decimal("0.0001"))
 
 
-def _metrics(*, impressions: int, clicks: int, spend: Decimal, sales: Decimal, units: int,
+def _metrics(*, impressions: int, clicks: int, spend: Decimal, sales: Decimal | None, units: int | None,
              orders: int | None) -> CampaignMetrics:
     return CampaignMetrics(
         impressions=impressions, clicks=clicks, spend=spend, sales=sales, units=units, orders=orders,
@@ -37,17 +38,18 @@ def _metrics(*, impressions: int, clicks: int, spend: Decimal, sales: Decimal, u
     )
 
 
-def _aggregate_query(model, campaign_id: UUID, start_date: date, end_date: date, *dimensions):
+def _aggregate_query(model, campaign_id: UUID, start_date: date, end_date: date, vendor_sp: bool, *dimensions):
+    sales = model.attributed_sales_14d if vendor_sp else model.attributed_sales_7d
+    units = model.attributed_units_ordered_14d if vendor_sp else model.attributed_units_ordered_7d
+    orders = model.attributed_orders_14d if vendor_sp else model.attributed_orders
     return select(
         *dimensions,
         func.sum(model.impressions).label("impressions"),
         func.sum(model.clicks).label("clicks"),
         func.sum(model.cost).label("spend"),
-        func.sum(model.attributed_sales_7d).label("sales"),
-        func.sum(model.attributed_units_ordered_7d).label("units"),
-        # COUNT(column) ignores NULL. A partial tally from a mix of historical
-        # and refreshed reports would understate orders and conversion rate.
-        case((func.count(model.attributed_orders) == func.count(), func.sum(model.attributed_orders))).label("orders"),
+        complete_sum(sales).label("sales"),
+        complete_sum(units).label("units"),
+        complete_sum(orders).label("orders"),
     ).where(
         model.campaign_id == campaign_id, model.date.between(start_date, end_date),
     ).group_by(*dimensions)
@@ -58,7 +60,7 @@ async def load_campaign_detail(
     start_date: date, end_date: date,
 ) -> CampaignDetail | None:
     campaign_row = (await db.execute(
-        select(AdvertisingCampaign, AmazonAccount.marketplace_country)
+        select(AdvertisingCampaign, AmazonAccount.marketplace_country, AmazonAccount.account_type)
         .join(AmazonAccount, AmazonAccount.id == AdvertisingCampaign.account_id)
         .where(
             AmazonAccount.organization_id == organization_id,
@@ -68,8 +70,11 @@ async def load_campaign_detail(
     )).one_or_none()
     if campaign_row is None:
         return None
-    campaign, country = campaign_row
-    scope = (campaign.id, start_date, end_date)
+    campaign, country, account_type = campaign_row
+    format_key = "".join(c for c in (campaign.campaign_type or "").lower() if c.isalnum())
+    sp = format_key in ("sp", "sponsoredproducts")
+    vendor_sp = sp and account_type == AccountType.VENDOR
+    scope = (campaign.id, start_date, end_date, vendor_sp)
     daily_query = _aggregate_query(AdvertisingMetrics, *scope, AdvertisingMetrics.date).order_by(AdvertisingMetrics.date)
     daily = []
     for row in (await db.execute(daily_query)).mappings():
@@ -81,12 +86,12 @@ async def load_campaign_detail(
     if daily:
         totals = _metrics(
             impressions=sum(day.impressions for day in daily), clicks=sum(day.clicks for day in daily),
-            spend=sum(day.spend for day in daily), sales=sum(day.sales for day in daily),
-            units=sum(day.units for day in daily),
+            spend=sum(day.spend for day in daily),
+            sales=sum(day.sales for day in daily) if all(day.sales is not None for day in daily) else None,
+            units=sum(day.units for day in daily) if all(day.units is not None for day in daily) else None,
             orders=sum(day.orders for day in daily) if all(day.orders is not None for day in daily) else None,
         )
 
-    format_key = "".join(c for c in (campaign.campaign_type or "").lower() if c.isalnum())
     breakdowns = _BREAKDOWNS.get(format_key, ())
     products = []
     if "products" in breakdowns:
@@ -116,5 +121,6 @@ async def load_campaign_detail(
         account_id=account_id, campaign_id=campaign_id, campaign_name=campaign.campaign_name,
         campaign_type=campaign.campaign_type, state=campaign.state, marketplace_country=country,
         currency=_marketplace_currency(country), start_date=start_date, end_date=end_date,
+        attribution_window_days=(14 if vendor_sp else 7) if sp else None,
         supported_breakdowns=list(breakdowns), totals=totals, daily=daily, products=products, keywords=keywords,
     )

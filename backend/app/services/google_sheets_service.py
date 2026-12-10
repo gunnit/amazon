@@ -38,6 +38,7 @@ from app.schemas.google_sheets import (
     GoogleSheetsSyncUpdate,
 )
 from app.services.analytics_service import AnalyticsService
+from app.services.ads_attribution import console_sales
 from app.services.data_extraction import DAILY_TOTAL_ASIN
 from app.services.sales_metrics import display_revenue_expr, display_units_expr
 from app.services.scheduled_report_utils import get_timezone, local_to_utc, utcnow
@@ -760,6 +761,7 @@ class GoogleSheetsService:
                 "Clicks": "integer",
                 "Spend": "currency",
                 "Sales 7d": "currency",
+                "Attributed Sales": "currency",
                 "CTR": "percent",
                 "CPC": "currency",
                 "ACoS": "percent",
@@ -1210,10 +1212,7 @@ class GoogleSheetsService:
                 func.sum(AdvertisingMetrics.clicks).label("clicks"),
                 func.sum(AdvertisingMetrics.cost).label("spend"),
                 func.sum(AdvertisingMetrics.attributed_sales_7d).label("sales_7d"),
-                func.avg(AdvertisingMetrics.ctr).label("ctr"),
-                func.avg(AdvertisingMetrics.cpc).label("cpc"),
-                func.avg(AdvertisingMetrics.acos).label("acos"),
-                func.avg(AdvertisingMetrics.roas).label("roas"),
+                func.sum(console_sales(AdvertisingMetrics)).label("attributed_sales"),
             )
             .select_from(AdvertisingMetrics)
             .join(AdvertisingCampaign, AdvertisingCampaign.id == AdvertisingMetrics.campaign_id)
@@ -1238,14 +1237,15 @@ class GoogleSheetsService:
                 "Clicks": int(row.clicks or 0),
                 "Spend": float(row.spend or 0),
                 "Sales 7d": float(row.sales_7d or 0),
-                "CTR": float(row.ctr or 0) / 100 if float(row.ctr or 0) > 1 else float(row.ctr or 0),
-                "CPC": float(row.cpc or 0),
-                "ACoS": float(row.acos or 0) / 100 if float(row.acos or 0) > 1 else float(row.acos or 0),
-                "ROAS": float(row.roas or 0),
+                "CTR": float(row.clicks / row.impressions) if row.impressions else 0,
+                "CPC": float(row.spend / row.clicks) if row.clicks else 0,
+                "ACoS": float(row.spend / row.attributed_sales) if row.attributed_sales else 0,
+                "ROAS": float(row.attributed_sales / row.spend) if row.spend else 0,
+                "Attributed Sales": float(row.attributed_sales or 0),
             }
             for row in result.all()
         ]
-        headers = ["Date", "Campaign", "Type", "Impressions", "Clicks", "Spend", "Sales 7d", "CTR", "CPC", "ACoS", "ROAS"]
+        headers = ["Date", "Campaign", "Type", "Impressions", "Clicks", "Spend", "Sales 7d", "CTR", "CPC", "ACoS", "ROAS", "Attributed Sales"]
         return {"sheet_title": SHEET_TITLES["advertising"], "headers": headers, "rows": rows}
 
     async def _collect_forecasts_sheet(

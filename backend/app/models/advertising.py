@@ -59,6 +59,7 @@ class AdvertisingMetrics(Base):
     attributed_sales_7d: Mapped[Decimal] = mapped_column(Numeric(10, 2), default=0)
     attributed_sales_14d: Mapped[Decimal] = mapped_column(Numeric(10, 2), default=0)
     attributed_sales_30d: Mapped[Decimal] = mapped_column(Numeric(10, 2), default=0)
+    attributed_orders_14d: Mapped[int | None] = mapped_column(Integer, nullable=True)
     attributed_orders: Mapped[int | None] = mapped_column(Integer, nullable=True)
     attributed_units_ordered_1d: Mapped[int] = mapped_column(Integer, default=0)
     attributed_units_ordered_7d: Mapped[int] = mapped_column(Integer, default=0)
@@ -101,6 +102,9 @@ class AdvertisingMetricsByAsin(Base):
     cost: Mapped[Decimal] = mapped_column(Numeric(10, 2), default=0)
     attributed_sales_7d: Mapped[Decimal] = mapped_column(Numeric(10, 2), default=0)
     attributed_units_ordered_7d: Mapped[int] = mapped_column(Integer, default=0)
+    attributed_sales_14d: Mapped[Decimal | None] = mapped_column(Numeric(10, 2), nullable=True)
+    attributed_units_ordered_14d: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    attributed_orders_14d: Mapped[int | None] = mapped_column(Integer, nullable=True)
     attributed_orders: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
     ctr: Mapped[Decimal] = mapped_column(Numeric(8, 4), nullable=True)
@@ -129,6 +133,9 @@ class AdvertisingKeywordMetrics(Base):
     cost: Mapped[Decimal] = mapped_column(Numeric(10, 2))
     attributed_sales_7d: Mapped[Decimal] = mapped_column(Numeric(10, 2))
     attributed_units_ordered_7d: Mapped[int] = mapped_column(Integer)
+    attributed_sales_14d: Mapped[Decimal | None] = mapped_column(Numeric(10, 2), nullable=True)
+    attributed_units_ordered_14d: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    attributed_orders_14d: Mapped[int | None] = mapped_column(Integer, nullable=True)
     attributed_orders: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
 

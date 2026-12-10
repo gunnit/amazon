@@ -84,7 +84,7 @@ _stub_table_module(
     AdvertisingMetrics=[
         "campaign_id",
         "cost",
-        "attributed_sales_7d",
+        "attributed_sales_7d", "attributed_sales_14d",
         "impressions",
         "clicks",
         "date",
@@ -93,7 +93,7 @@ _stub_table_module(
         "account_id",
         "asin",
         "cost",
-        "attributed_sales_7d",
+        "attributed_sales_7d", "attributed_sales_14d",
         "date",
     ],
 )

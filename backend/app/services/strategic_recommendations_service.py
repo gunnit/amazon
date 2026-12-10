@@ -26,6 +26,7 @@ from app.models.product import Product
 from app.models.sales_data import SalesData
 from app.models.strategic_recommendation import StrategicRecommendation
 from app.services.ai_analysis_service import build_lang_instruction
+from app.services.ads_attribution import console_sales
 from app.services.data_extraction import DAILY_TOTAL_ASIN
 from app.services.sales_metrics import display_revenue_expr, display_units_expr
 from app.services.granularity import Granularity, resolve_granularity
@@ -250,9 +251,9 @@ def build_pulse_recommendations(pulse: Dict[str, Any], *, language: str = "it") 
                 source="Amazon Ads",
                 evidence=_pulse_text(language,
                     f"Spend {_pulse_money(ads.get('spend'))}, ad sales {_pulse_money(ads.get('ad_sales'))}, "
-                    f"ACOS {acos}% (7-day attribution).",
+                    f"ACOS {acos}% (Amazon campaign attribution).",
                     f"Spesa {_pulse_money(ads.get('spend'))}, vendite ADV {_pulse_money(ads.get('ad_sales'))}, "
-                    f"ACOS {acos}% (attribuzione 7 giorni)."),
+                    f"ACOS {acos}% (attribuzione della campagna Amazon)."),
                 rationale=_pulse_text(language,
                     "Trim spend on targets above the brand-average ACOS and shift budget to efficient terms.",
                     "Riduci la spesa sui target sopra l'ACOS medio e sposta budget sui termini efficienti."),
@@ -654,7 +655,7 @@ class StrategicRecommendationsService:
             select(
                 AdvertisingCampaign.account_id,
                 func.sum(AdvertisingMetrics.cost).label("spend"),
-                func.sum(AdvertisingMetrics.attributed_sales_7d).label("ad_sales"),
+                func.sum(console_sales(AdvertisingMetrics)).label("ad_sales"),
                 func.sum(AdvertisingMetrics.clicks).label("clicks"),
                 func.sum(AdvertisingMetrics.impressions).label("impressions"),
             )

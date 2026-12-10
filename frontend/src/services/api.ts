@@ -1456,6 +1456,13 @@ export const brandAnalysisApi = {
     return response.data
   },
 
+  beginHelium10Connection: async (): Promise<{ url: string }> =>
+    (await api.post('/brand-analysis/helium10/connect')).data,
+
+  completeHelium10Connection: async (code: string, state: string): Promise<void> => {
+    await api.post('/brand-analysis/helium10/connect/complete', { code, state })
+  },
+
   list: async (params?: { limit?: number; offset?: number }): Promise<BrandAnalysisListItem[]> => {
     const response = await api.get('/brand-analysis', { params })
     return response.data

@@ -15,6 +15,7 @@ from app.models.amazon_account import AccountType, AmazonAccount
 from app.models.inventory import InventoryData
 from app.models.product import BSRHistory, Product
 from app.models.sales_data import SalesData
+from app.services.ads_attribution import complete_sum, console_sales
 from app.services.data_extraction import DAILY_TOTAL_ASIN
 from app.services.product_scope import has_product_scope, product_scope_conditions
 from app.services.sales_metrics import display_revenue_expr, display_units_expr
@@ -603,8 +604,8 @@ class ProductTrendsService:
             product_ad = ad_data.get(product_asin, {})
             ad_spend = product_ad.get("ad_spend", 0.0)
             ad_sales = product_ad.get("ad_sales", 0.0)
-            ad_acos = round((ad_spend / ad_sales * 100), 1) if ad_sales > 0 else None
-            ad_roas = round((ad_sales / ad_spend), 2) if ad_spend > 0 else None
+            ad_acos = round((ad_spend / ad_sales * 100), 1) if ad_sales and ad_sales > 0 else None
+            ad_roas = round((ad_sales / ad_spend), 2) if ad_sales is not None and ad_spend > 0 else None
 
             all_products.append(
                 {
@@ -632,7 +633,7 @@ class ProductTrendsService:
                     "inventory_days_of_cover": inventory_days_of_cover,
                     "review_velocity_change_percent": None,
                     "ad_spend": round(ad_spend, 2),
-                    "ad_sales": round(ad_sales, 2),
+                    "ad_sales": round(ad_sales, 2) if ad_sales is not None else None,
                     "acos": ad_acos,
                     "roas": ad_roas,
                     "supporting_signals": supporting_signals,
@@ -905,7 +906,7 @@ class ProductTrendsService:
             select(
                 AdvertisingMetricsByAsin.asin,
                 func.sum(AdvertisingMetricsByAsin.cost).label("ad_spend"),
-                func.sum(AdvertisingMetricsByAsin.attributed_sales_7d).label("ad_sales"),
+                complete_sum(console_sales(AdvertisingMetricsByAsin)).label("ad_sales"),
             )
             .where(
                 AdvertisingMetricsByAsin.account_id.in_(account_ids),
@@ -919,7 +920,7 @@ class ProductTrendsService:
         return {
             row.asin: {
                 "ad_spend": float(row.ad_spend or 0),
-                "ad_sales": float(row.ad_sales or 0),
+                "ad_sales": float(row.ad_sales) if row.ad_sales is not None else None,
             }
             for row in result.all()
         }

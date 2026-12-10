@@ -1,7 +1,7 @@
 # API surface
 > Generated from the source by `backend/scripts/gen_tech_docs.py`. Re-run it after changing the code; do not edit this page by hand.
 
-183 endpoints across 16 routers, all under `/api/v1`.
+186 endpoints across 16 routers, all under `/api/v1`.
 
 ## accounts
 
@@ -62,6 +62,7 @@ Prefix `/analytics`.
 | GET | `/analytics/product-trends/insights` |
 | GET | `/analytics/orders-by-hour` |
 | GET | `/analytics/advertising` |
+| GET | `/analytics/advertising/campaigns/{campaign_id}` |
 | GET | `/analytics/admin/data-health` |
 | GET | `/analytics/today` |
 | GET | `/analytics/profitability` |
@@ -100,6 +101,8 @@ Prefix `/brand-analysis`.
 
 | Method | Path |
 | --- | --- |
+| POST | `/brand-analysis/helium10/connect` |
+| POST | `/brand-analysis/helium10/connect/complete` |
 | GET | `/brand-analysis/helium10/markets` |
 | POST | `/brand-analysis` |
 | GET | `/brand-analysis` |

@@ -11,6 +11,7 @@ from app.models.sales_data import SalesData
 from app.models.advertising import AdvertisingMetrics, AdvertisingCampaign, AdvertisingMetricsByAsin
 from app.models.product import Product, BSRHistory
 from app.services.data_extraction import DAILY_TOTAL_ASIN
+from app.services.ads_attribution import complete_sum, console_sales
 from app.services.granularity import Granularity, granularity_for_account_types
 from app.services.sales_metrics import display_revenue_expr, display_units_expr
 
@@ -202,7 +203,7 @@ class AnalyticsService:
             select(
                 AdvertisingMetricsByAsin.asin,
                 func.sum(AdvertisingMetricsByAsin.cost).label("ad_spend"),
-                func.sum(AdvertisingMetricsByAsin.attributed_sales_7d).label("ad_sales"),
+                complete_sum(console_sales(AdvertisingMetricsByAsin)).label("ad_sales"),
             )
             .where(
                 AdvertisingMetricsByAsin.account_id.in_(account_ids),
@@ -229,9 +230,9 @@ class AnalyticsService:
 
             ad = ad_by_asin.get(row.asin)
             ad_spend = float(ad.ad_spend) if ad and ad.ad_spend else 0.0
-            ad_sales = float(ad.ad_sales) if ad and ad.ad_sales else 0.0
-            ad_acos = (ad_spend / ad_sales * 100) if ad_sales > 0 else None
-            ad_roas = (ad_sales / ad_spend) if ad_spend > 0 else None
+            ad_sales = None if ad and ad.ad_sales is None else float(ad.ad_sales if ad else 0)
+            ad_acos = (ad_spend / ad_sales * 100) if ad_sales and ad_sales > 0 else None
+            ad_roas = (ad_sales / ad_spend) if ad_spend > 0 and ad_sales is not None else None
 
             products.append({
                 "asin": row.asin,
@@ -284,7 +285,7 @@ class AnalyticsService:
                 func.sum(AdvertisingMetrics.impressions).label("impressions"),
                 func.sum(AdvertisingMetrics.clicks).label("clicks"),
                 func.sum(AdvertisingMetrics.cost).label("cost"),
-                func.sum(AdvertisingMetrics.attributed_sales_7d).label("sales"),
+                func.sum(console_sales(AdvertisingMetrics)).label("sales"),
             )
             .where(
                 AdvertisingMetrics.campaign_id.in_(campaigns_query),
@@ -510,9 +511,9 @@ class AnalyticsService:
                 else "With an ASIN filter, ad sales come from the available Sponsored Products and Sponsored Display product reports for the period. Sponsored Brands campaigns are excluded."
             )
         attribution_notes.append(
-            "Sponsored Products usa l’attribuzione a 7 giorni. Sponsored Brands e Display usano la finestra del proprio report. Le vendite attribuite possono superare il fatturato retail di un singolo giorno."
+            "Sponsored Products usa l’attribuzione a 7 giorni per i seller e a 14 giorni per i vendor. Sponsored Brands e Display usano la finestra del proprio report. Le vendite attribuite possono superare il fatturato retail di un singolo giorno."
             if language == "it"
-            else "Sponsored Products uses 7-day attribution. Sponsored Brands and Display use their report’s attribution window. Attributed sales can exceed retail revenue for an individual day."
+            else "Sponsored Products uses 7-day attribution for sellers and 14-day attribution for vendors. Sponsored Brands and Display use their report’s attribution window. Attributed sales can exceed retail revenue for an individual day."
         )
 
         response: Dict[str, Any] = {
@@ -622,7 +623,7 @@ class AnalyticsService:
             select(
                 campaign_accounts.c.account_id.label("account_id"),
                 ads_bucket,
-                func.sum(AdvertisingMetrics.attributed_sales_7d).label("ad_sales"),
+                func.sum(console_sales(AdvertisingMetrics)).label("ad_sales"),
                 func.sum(AdvertisingMetrics.cost).label("ad_spend"),
             )
             .select_from(AdvertisingMetrics)
@@ -698,7 +699,7 @@ class AnalyticsService:
             await self.db.execute(
                 select(
                     ads_bucket,
-                    func.sum(AdvertisingMetricsByAsin.attributed_sales_7d).label("ad_sales"),
+                    complete_sum(console_sales(AdvertisingMetricsByAsin)).label("ad_sales"),
                     func.sum(AdvertisingMetricsByAsin.cost).label("ad_spend"),
                 )
                 .where(
@@ -713,7 +714,7 @@ class AnalyticsService:
         for row in ads_rows:
             bucket_date = self._normalize_bucket_date(row.bucket_date)
             slot = _slot(bucket_date)
-            slot["ad_sales"] = slot.get("ad_sales", 0.0) + self._as_float(row.ad_sales)
+            slot["ad_sales"] = None if row.ad_sales is None else self._as_float(row.ad_sales)
             slot["ad_spend"] = slot.get("ad_spend", 0.0) + self._as_float(row.ad_spend)
 
         return totals
@@ -855,6 +856,8 @@ class AnalyticsService:
                 if value is not None:
                     totals[key] = (totals[key] or 0.0) + value
             series.append({"date": row["date"], **with_split(amounts)})
+        if any("ad_sales" in row and row["ad_sales"] is None for row in rows):
+            totals["ad_sales"] = None
         return series, with_split({key: self._round_money(value) if value is not None else None
                                    for key, value in totals.items()})
 

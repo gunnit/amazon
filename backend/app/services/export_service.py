@@ -17,6 +17,7 @@ from app.models.amazon_account import AmazonAccount
 from app.models.inventory import InventoryData
 from app.models.product import Product
 from app.models.sales_data import SalesData
+from app.services.ads_attribution import console_sales, console_units
 from app.services.data_extraction import DAILY_TOTAL_ASIN
 from app.services.sales_metrics import display_revenue_expr, display_units_expr
 
@@ -81,8 +82,8 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "impressions": "Impressions",
         "clicks": "Clicks",
         "spend": "Spend",
-        "attributed_sales_7d": "Attributed Sales 7d",
-        "attributed_units_7d": "Attributed Units 7d",
+        "attributed_sales": "Attributed Sales",
+        "attributed_units": "Attributed Units",
         "ctr": "CTR",
         "cpc": "CPC",
         "acos": "ACoS",
@@ -196,8 +197,8 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "impressions": "Impression",
         "clicks": "Clic",
         "spend": "Spesa",
-        "attributed_sales_7d": "Vendite Attribuite 7g",
-        "attributed_units_7d": "Unità Attribuite 7g",
+        "attributed_sales": "Vendite Attribuite",
+        "attributed_units": "Unità Attribuite",
         "ctr": "CTR",
         "cpc": "CPC",
         "acos": "ACoS",
@@ -349,7 +350,7 @@ _MONEY_COLUMNS = {
     "average_order_value",
     "average_selling_price",
     "spend",
-    "attributed_sales_7d",
+    "attributed_sales",
     "daily_budget",
     "cpc",
 }
@@ -856,12 +857,12 @@ class ExportService:
             self._metric_row(lang, "advertising", "spend", current_summary["spend"],
                              previous_summary["spend"] if previous_summary else "",
                              _percent_change(current_summary["spend"], previous_summary["spend"]) if previous_summary else None, "currency_unit"),
-            self._metric_row(lang, "advertising", "attributed_sales_7d", current_summary["attributed_sales_7d"],
-                             previous_summary["attributed_sales_7d"] if previous_summary else "",
-                             _percent_change(current_summary["attributed_sales_7d"], previous_summary["attributed_sales_7d"]) if previous_summary else None, "currency_unit"),
-            self._metric_row(lang, "advertising", "attributed_units_7d", current_summary["attributed_units_7d"],
-                             previous_summary["attributed_units_7d"] if previous_summary else "",
-                             _percent_change(float(current_summary["attributed_units_7d"]), float(previous_summary["attributed_units_7d"])) if previous_summary else None, "units_unit"),
+            self._metric_row(lang, "advertising", "attributed_sales", current_summary["attributed_sales"],
+                             previous_summary["attributed_sales"] if previous_summary else "",
+                             _percent_change(current_summary["attributed_sales"], previous_summary["attributed_sales"]) if previous_summary else None, "currency_unit"),
+            self._metric_row(lang, "advertising", "attributed_units", current_summary["attributed_units"],
+                             previous_summary["attributed_units"] if previous_summary else "",
+                             _percent_change(float(current_summary["attributed_units"]), float(previous_summary["attributed_units"])) if previous_summary else None, "units_unit"),
             self._metric_row(lang, "advertising", "impressions", current_summary["impressions"],
                              previous_summary["impressions"] if previous_summary else "",
                              _percent_change(float(current_summary["impressions"]), float(previous_summary["impressions"])) if previous_summary else None, "count_unit"),
@@ -889,7 +890,7 @@ class ExportService:
         daily_columns = [
             "report_date", "account_name", "campaign_id", "campaign_name", "campaign_type",
             "campaign_state", "daily_budget", "impressions", "clicks", "spend",
-            "attributed_sales_7d", "attributed_units_7d", "ctr", "cpc", "acos", "roas",
+            "attributed_sales", "attributed_units", "ctr", "cpc", "acos", "roas",
         ]
         rollup_columns = [c for c in daily_columns if c != "report_date"]
 
@@ -1273,19 +1274,19 @@ class ExportService:
                 self._metric_row(
                     lang,
                     "advertising",
-                    "attributed_sales_7d",
-                    current_summary["attributed_sales_7d"],
-                    previous_summary["attributed_sales_7d"] if previous_summary else "",
-                    _percent_change(current_summary["attributed_sales_7d"], previous_summary["attributed_sales_7d"]) if previous_summary else None,
+                    "attributed_sales",
+                    current_summary["attributed_sales"],
+                    previous_summary["attributed_sales"] if previous_summary else "",
+                    _percent_change(current_summary["attributed_sales"], previous_summary["attributed_sales"]) if previous_summary else None,
                     "currency_unit",
                 ),
                 self._metric_row(
                     lang,
                     "advertising",
-                    "attributed_units_7d",
-                    current_summary["attributed_units_7d"],
-                    previous_summary["attributed_units_7d"] if previous_summary else "",
-                    _percent_change(float(current_summary["attributed_units_7d"]), float(previous_summary["attributed_units_7d"])) if previous_summary else None,
+                    "attributed_units",
+                    current_summary["attributed_units"],
+                    previous_summary["attributed_units"] if previous_summary else "",
+                    _percent_change(float(current_summary["attributed_units"]), float(previous_summary["attributed_units"])) if previous_summary else None,
                     "units_unit",
                 ),
                 self._metric_row(
@@ -1364,8 +1365,8 @@ class ExportService:
             "impressions",
             "clicks",
             "spend",
-            "attributed_sales_7d",
-            "attributed_units_7d",
+            "attributed_sales",
+            "attributed_units",
             "ctr",
             "cpc",
             "acos",
@@ -1801,8 +1802,8 @@ class ExportService:
                 "impressions": 0,
                 "clicks": 0,
                 "spend": 0.0,
-                "attributed_sales_7d": 0.0,
-                "attributed_units_7d": 0,
+                "attributed_sales": 0.0,
+                "attributed_units": 0,
                 "ctr": 0.0,
                 "cpc": 0.0,
                 "acos": 0.0,
@@ -1816,8 +1817,8 @@ class ExportService:
                 func.sum(AdvertisingMetrics.impressions).label("impressions"),
                 func.sum(AdvertisingMetrics.clicks).label("clicks"),
                 func.sum(AdvertisingMetrics.cost).label("spend"),
-                func.sum(AdvertisingMetrics.attributed_sales_7d).label("sales"),
-                func.sum(AdvertisingMetrics.attributed_units_ordered_7d).label("units"),
+                func.sum(console_sales(AdvertisingMetrics)).label("sales"),
+                func.sum(console_units(AdvertisingMetrics)).label("units"),
                 func.count(func.distinct(AdvertisingMetrics.campaign_id)).label("campaigns"),
             )
             .where(
@@ -1837,8 +1838,8 @@ class ExportService:
             "impressions": impressions,
             "clicks": clicks,
             "spend": spend,
-            "attributed_sales_7d": sales,
-            "attributed_units_7d": _as_int(row.units),
+            "attributed_sales": sales,
+            "attributed_units": _as_int(row.units),
             "ctr": _round(_safe_divide(clicks * 100, impressions)),
             "cpc": _round(_safe_divide(spend, clicks)),
             "acos": _round(_safe_divide(spend * 100, sales)),
@@ -1868,8 +1869,8 @@ class ExportService:
                 AdvertisingMetrics.impressions.label("impressions"),
                 AdvertisingMetrics.clicks.label("clicks"),
                 AdvertisingMetrics.cost.label("spend"),
-                AdvertisingMetrics.attributed_sales_7d.label("attributed_sales_7d"),
-                AdvertisingMetrics.attributed_units_ordered_7d.label("attributed_units_7d"),
+                console_sales(AdvertisingMetrics).label("attributed_sales"),
+                console_units(AdvertisingMetrics).label("attributed_units"),
             )
             .select_from(AdvertisingMetrics)
             .join(AdvertisingCampaign, AdvertisingCampaign.id == AdvertisingMetrics.campaign_id)
@@ -1906,8 +1907,8 @@ class ExportService:
                 func.sum(AdvertisingMetrics.impressions).label("impressions"),
                 func.sum(AdvertisingMetrics.clicks).label("clicks"),
                 func.sum(AdvertisingMetrics.cost).label("spend"),
-                func.sum(AdvertisingMetrics.attributed_sales_7d).label("attributed_sales_7d"),
-                func.sum(AdvertisingMetrics.attributed_units_ordered_7d).label("attributed_units_7d"),
+                func.sum(console_sales(AdvertisingMetrics)).label("attributed_sales"),
+                func.sum(console_units(AdvertisingMetrics)).label("attributed_units"),
             )
             .select_from(AdvertisingMetrics)
             .join(AdvertisingCampaign, AdvertisingCampaign.id == AdvertisingMetrics.campaign_id)
@@ -1925,7 +1926,7 @@ class ExportService:
                 AdvertisingCampaign.state,
                 AdvertisingCampaign.daily_budget,
             )
-            .order_by(func.sum(AdvertisingMetrics.cost).desc(), func.sum(AdvertisingMetrics.attributed_sales_7d).desc())
+            .order_by(func.sum(AdvertisingMetrics.cost).desc(), func.sum(console_sales(AdvertisingMetrics)).desc())
         )
 
         rows = (await self.db.execute(query)).all()
@@ -1936,7 +1937,7 @@ class ExportService:
         clicks = _as_int(row.clicks)
         impressions = _as_int(row.impressions)
         spend = _as_float(row.spend)
-        sales = _as_float(row.attributed_sales_7d)
+        sales = _as_float(row.attributed_sales)
 
         data = {
             "account_name": row.account_name,
@@ -1948,8 +1949,8 @@ class ExportService:
             "impressions": impressions,
             "clicks": clicks,
             "spend": _round(spend),
-            "attributed_sales_7d": _round(sales),
-            "attributed_units_7d": _as_int(row.attributed_units_7d),
+            "attributed_sales": _round(sales),
+            "attributed_units": _as_int(row.attributed_units),
             "ctr": _round(_safe_divide(clicks * 100, impressions)),
             "cpc": _round(_safe_divide(spend, clicks)),
             "acos": _round(_safe_divide(spend * 100, sales)),

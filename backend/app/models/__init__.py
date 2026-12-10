@@ -1,6 +1,7 @@
 # Database Models
 from app.models.user import User, Organization, OrganizationMember
 from app.models.amazon_account import AmazonAccount
+from app.models.helium10 import Helium10RefreshGrant
 from app.models.sales_data import SalesData
 from app.models.inventory import InventoryData
 from app.models.advertising import AdvertisingCampaign, AdvertisingMetrics
@@ -48,6 +49,7 @@ __all__ = [
     "Organization",
     "OrganizationMember",
     "AmazonAccount",
+    "Helium10RefreshGrant",
     "SalesData",
     "InventoryData",
     "AdvertisingCampaign",

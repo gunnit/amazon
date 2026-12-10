@@ -9,7 +9,7 @@ import logging
 import time
 
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import delete, func, or_, select, text, tuple_, update
+from sqlalchemy import case, delete, func, or_, select, text, tuple_, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 
@@ -43,6 +43,11 @@ VENDOR_SALES_FALLBACK_MESSAGE = (
 # Vendor sales data settles with a few days of lag; the current (incomplete)
 # reporting period is never requested.
 VENDOR_REPORT_LAG_DAYS = 4
+
+
+def _requires_sourcing_view(error: AmazonAPIError) -> bool:
+    detail = "distributorView parameter contains an invalid value. Valid values are SOURCING"
+    return getattr(error, "error_code", None) == "REPORT_FATAL" and str(error).rstrip(". ").endswith(detail)
 
 
 def vendor_inventory_week(today: date) -> tuple[date, date]:
@@ -470,6 +475,7 @@ class DataExtractionService:
                 "attributed_sales_14d": stmt.excluded.attributed_sales_14d,
                 "attributed_sales_30d": stmt.excluded.attributed_sales_30d,
                 "attributed_orders": stmt.excluded.attributed_orders,
+                "attributed_orders_14d": stmt.excluded.attributed_orders_14d,
                 "attributed_units_ordered_1d": stmt.excluded.attributed_units_ordered_1d,
                 "attributed_units_ordered_7d": stmt.excluded.attributed_units_ordered_7d,
                 "attributed_units_ordered_14d": stmt.excluded.attributed_units_ordered_14d,
@@ -698,6 +704,8 @@ class DataExtractionService:
         """Insert or update a sales record using ON CONFLICT DO UPDATE."""
         stmt = pg_insert(SalesData).values(**values)
         columns = ("currency", "shipped_revenue", "shipped_units", "shipped_cogs")
+        if "asin_report_at" in values:
+            columns += ("asin_report_at",)
         # SOURCING provides no order or traffic metrics. Preserve previous
         # values on conflict; a new row's unknown ordered fields are NULL.
         if values.get("ordered_product_sales", 0) is not None:
@@ -706,11 +714,85 @@ class DataExtractionService:
                 "ordered_product_sales_b2b", "total_order_items", "browser_sessions",
                 "mobile_sessions", "page_views",
             )
+        updates = {name: stmt.excluded[name] for name in columns}
+        if values["asin"] == DAILY_TOTAL_ASIN and "asin_report_at" not in values:
+            # A change in Amazon's later aggregate re-queues this day for a new
+            # child report while keeping the previous report ahead of order estimates.
+            updates["asin_report_at"] = case(
+                (SalesData.asin_report_at.is_not(None) & (
+                    SalesData.units_ordered.is_distinct_from(stmt.excluded.units_ordered)
+                    | SalesData.ordered_product_sales.is_distinct_from(stmt.excluded.ordered_product_sales)
+                ), func.least(SalesData.asin_report_at, SalesData.date)),
+                else_=SalesData.asin_report_at,
+            )
         stmt = stmt.on_conflict_do_update(
             constraint="uq_sales_data_account_date_asin",
-            set_={name: stmt.excluded[name] for name in columns},
+            set_=updates,
         )
         await self.db.execute(stmt)
+
+    @staticmethod
+    def _check_seller_day(report, day):
+        """Only replace the day's ASINs when all rows reconcile with Amazon's own total."""
+        try:
+            aggregate, = report["by_date"]
+            if aggregate["date"] != day.isoformat():
+                raise ValueError
+            summary = aggregate["salesByDate"]
+            units = 0
+            revenue = Decimal(0)
+            currency = summary["orderedProductSales"]["currencyCode"]
+            seen = set()
+            for entry in report["by_asin"]:
+                asin = entry["childAsin"]
+                sales = entry["salesByAsin"]
+                money = sales["orderedProductSales"]
+                if (not asin or asin == DAILY_TOTAL_ASIN or asin in seen or
+                        money["currencyCode"] != currency or type(sales["unitsOrdered"]) is not int):
+                    raise ValueError
+                seen.add(asin)
+                units += sales["unitsOrdered"]
+                revenue += Decimal(str(money["amount"]))
+            if units != summary["unitsOrdered"] or revenue != Decimal(str(summary["orderedProductSales"]["amount"])):
+                raise ValueError
+        except (KeyError, TypeError, ValueError, InvalidOperation) as exc:
+            raise AmazonAPIError(f"Incomplete child-ASIN Sales and Traffic report for {day}",
+                                 error_code="INCOMPLETE_SELLER_ASIN_REPORT") from exc
+
+    async def _lock_seller_asin_sync(self, account_id):
+        # Coordinate the separate workers which can replace these same daily rows.
+        await self.db.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:id, 0))"),
+                              {"id": f"seller-asin:{account_id}"})
+
+    async def store_seller_asin_period(self, account_id, start_date, end_date, captured_at, report) -> bool:
+        from app.models.sales_data import SellerAsinPeriod
+
+        # Amazon returns one CHILD row for the requested interval, independent
+        # of its by-date publication lag. Store it without inventing sales dates.
+        metrics = {}
+        for row in report.get("by_asin", []):
+            try:
+                asin = row["childAsin"]
+                sales = row["salesByAsin"]
+                revenue = Decimal(str(sales["orderedProductSales"]["amount"]))
+                units, orders = sales["unitsOrdered"], sales["totalOrderItems"]
+                if (not asin or asin == DAILY_TOTAL_ASIN or asin in metrics or not revenue.is_finite()
+                        or type(units) is not int or type(orders) is not int):
+                    raise ValueError
+                metrics[asin] = {"units": units, "revenue": str(revenue), "orders": orders}
+            except (TypeError, KeyError, ValueError, InvalidOperation):
+                logger.warning("Incomplete seller ASIN period for %s %s..%s", account_id, start_date, end_date)
+                return False
+        if not metrics:
+            return False
+        stmt = pg_insert(SellerAsinPeriod).values(account_id=account_id, start_date=start_date,
+                    end_date=end_date, captured_at=captured_at, metrics=metrics)
+        await self.db.execute(stmt.on_conflict_do_update(
+            index_elements=["account_id", "start_date", "end_date"],
+            set_={"metrics": stmt.excluded.metrics, "captured_at": stmt.excluded.captured_at},
+            where=SellerAsinPeriod.captured_at <= stmt.excluded.captured_at,
+        ))
+        return True
 
     async def sync_sales_data(
         self,
@@ -726,9 +808,20 @@ class DataExtractionService:
             end_date = date.today()
 
         client = self._create_sp_api_client(account, organization)
+        captured_at = datetime.now(timezone.utc)
         report = client.get_sales_report(start_date, end_date)
 
         count = 0
+        single_day = start_date == end_date
+        if not single_day:
+            await self.store_seller_asin_period(account.id, start_date, end_date, captured_at, report)
+        if single_day:
+            self._check_seller_day(report, start_date)
+            await self._lock_seller_asin_sync(account.id)
+            await self.db.execute(delete(SalesData).where(
+                SalesData.account_id == account.id, SalesData.date == start_date,
+                SalesData.asin != DAILY_TOTAL_ASIN,
+            ))
 
         # --- Daily aggregate rows (salesAndTrafficByDate) ---
         for entry in report.get("by_date", []):
@@ -756,6 +849,7 @@ class DataExtractionService:
                 "mobile_sessions": traffic_by_date.get("mobileAppSessions", 0),
                 "page_views": traffic_by_date.get("pageViews", 0),
                 "currency": ordered_sales.get("currencyCode", "EUR"),
+                **({"asin_report_at": datetime.now(timezone.utc)} if single_day else {}),
             })
             count += 1
 
@@ -764,9 +858,8 @@ class DataExtractionService:
         # WHOLE requested window, so it can only be attributed to a date when the
         # window is a single day. Storing a 30-day window under end_date is what
         # made per-ASIN sums explode (~42x for a trailing-30-day nightly refresh).
-        # The daily per-ASIN series comes from orders instead — see
-        # rebuild_asin_sales_from_orders.
-        for entry in (report.get("by_asin", []) if start_date == end_date else []):
+        # Orders supply provisional detail until the daily report arrives.
+        for entry in (report.get("by_asin", []) if single_day else []):
             asin = entry.get("childAsin") or entry.get("parentAsin")
             if not asin:
                 continue
@@ -807,8 +900,7 @@ class DataExtractionService:
             try:
                 return client.get_vendor_sales_report(start, end)
             except AmazonAPIError as exc:
-                detail = "distributorView parameter contains an invalid value. Valid values are SOURCING"
-                if getattr(exc, "error_code", None) != "REPORT_FATAL" or not str(exc).rstrip(". ").endswith(detail):
+                if not _requires_sourcing_view(exc):
                     raise
                 self._sourcing_only_sales_accounts.add(account.id)
                 logger.info("Amazon permits only SOURCING sales reports for %s", account.account_name)
@@ -1556,6 +1648,7 @@ class DataExtractionService:
         if account.account_type == AccountType.VENDOR:
             return 0
 
+        await self._lock_seller_asin_sync(account.id)
         params: Dict[str, Any] = {"acc": str(account.id), "sentinel": DAILY_TOTAL_ASIN}
         sales_window = ""
         orders_window = ""
@@ -1570,7 +1663,11 @@ class DataExtractionService:
 
         await self.db.execute(
             text(
-                "DELETE FROM sales_data WHERE account_id = :acc AND asin <> :sentinel"
+                """DELETE FROM sales_data AS s WHERE s.account_id = :acc AND s.asin <> :sentinel
+                   AND NOT EXISTS (
+                       SELECT 1 FROM sales_data d WHERE d.account_id = s.account_id AND d.date = s.date
+                         AND d.asin = :sentinel AND d.asin_report_at IS NOT NULL
+                   )"""
                 + sales_window
             ),
             params,
@@ -1595,6 +1692,11 @@ class DataExtractionService:
                  WHERE o.account_id = :acc
                    AND i.asin IS NOT NULL
                    AND o.order_status NOT IN ('Canceled', 'Cancelled')
+                   AND NOT EXISTS (
+                       SELECT 1 FROM sales_data d WHERE d.account_id = o.account_id
+                         AND d.date = (o.purchase_date AT TIME ZONE 'UTC')::date
+                         AND d.asin = :sentinel AND d.asin_report_at IS NOT NULL
+                   )
                 """
                 + orders_window
                 + """
@@ -1874,49 +1976,46 @@ class DataExtractionService:
         )
         await self.db.execute(stmt)
 
+    def _inventory_summary_fallback(self, client, account):
+        try:
+            rows = client.get_inventory_summaries()
+        except AmazonAPIError as exc:
+            # FBA can reject a marketplace even while the seller is fulfilling
+            # orders there. Only quantities explicitly reported for MFN count.
+            if str(exc.error_code) != "400" or f"is not registered in marketplace: {account.marketplace_id}" not in str(exc):
+                raise
+            merchant_stock = [
+                {**row, "fulfillment_channel": "MFN"}
+                for row in client.fetch_merchant_listings()
+                if str(row.get("fulfillment_channel") or "").upper() in {"DEFAULT", "MFN"}
+                and str(row.get("quantity")).isdecimal()
+            ]
+            if not merchant_stock:
+                raise
+            return merchant_stock
+        return [
+            normalized for row in rows
+            if (normalized := self._normalize_inventory_summary_item(row))
+        ]
+
     async def sync_inventory(self, account: AmazonAccount, organization=None) -> int:
-        """Sync inventory data from the FBA inventory report."""
+        """Sync available stock from Amazon's inventory or seller listings reports."""
         client = self._create_sp_api_client(account, organization)
         try:
             items = client.fetch_inventory_report()
         except AmazonAPIError as exc:
             if exc.error_code not in {"INVENTORY_REPORT_FATAL", "INVENTORY_REPORT_CANCELLED"}:
                 raise
-
-            logger.warning(
-                "Inventory report failed for %s (%s). Falling back to inventory summaries.",
-                account.account_name,
-                exc.error_code,
-            )
-            summary_items = [
-                normalized
-                for raw_item in client.get_inventory_summaries()
-                if (normalized := self._normalize_inventory_summary_item(raw_item))
-            ]
-            if not summary_items:
+            items = self._inventory_summary_fallback(client, account)
+            if not items:
                 raise AmazonAPIError(
-                    (
-                        f"Inventory sync failed for {account.account_name}: Amazon did not return "
-                        f"inventory data for marketplace {account.marketplace_country}. "
-                        f"{exc.message} The inventory summaries API returned 0 items."
-                    ),
+                    f"Inventory sync failed for {account.account_name}: {exc.message}. "
+                    "The inventory summaries API returned 0 items.",
                     error_code="INVENTORY_NOT_AVAILABLE",
                 ) from exc
-            items = summary_items
         else:
             if not items:
-                summary_items = [
-                    normalized
-                    for raw_item in client.get_inventory_summaries()
-                    if (normalized := self._normalize_inventory_summary_item(raw_item))
-                ]
-                if summary_items:
-                    logger.info(
-                        "Inventory report returned no rows for %s; using %d rows from inventory summaries.",
-                        account.account_name,
-                        len(summary_items),
-                    )
-                    items = summary_items
+                items = self._inventory_summary_fallback(client, account)
 
         snapshot_date = date.today()
         # The current schema stores one row per (account, date, asin), so
@@ -1996,7 +2095,12 @@ class DataExtractionService:
         """
         client = self._create_sp_api_client(account, organization)
         week_start, week_end = vendor_inventory_week(date.today())
-        payload = client.get_vendor_inventory_report(week_start, week_end)
+        try:
+            payload = client.get_vendor_inventory_report(week_start, week_end)
+        except AmazonAPIError as exc:
+            if not _requires_sourcing_view(exc):
+                raise
+            payload = client.get_vendor_inventory_report(week_start, week_end, distributor_view="SOURCING")
         rows = payload.get("inventoryByAsin") or []
 
         count = 0
@@ -2031,6 +2135,24 @@ class DataExtractionService:
 
     # ---- Products ----
 
+    @staticmethod
+    def _catalog_listing(rows, existing_sku=None):
+        """One displayed price and SKU must come from the same merchant listing."""
+        return min(rows, key=lambda row: (
+            str(row.get("status") or "").casefold() not in ("active", "attivo"),
+            row.get("sku") != existing_sku,
+            row.get("sku") or "",
+        ), default={})
+
+    @staticmethod
+    def _listing_price(listing):
+        raw = listing.get("price")
+        try:
+            price = Decimal(str(raw).strip().replace(",", "."))
+        except InvalidOperation:
+            return None
+        return price if price.is_finite() and price > 0 else None
+
     async def sync_products(self, account: AmazonAccount, organization=None) -> int:
         """Sync product catalog from SP-API CatalogItems + Products API."""
         # Gather distinct ASINs from sales and inventory data
@@ -2057,12 +2179,12 @@ class DataExtractionService:
         # Seller accounts: enumerate the full listings catalog so that ASINs
         # with no recent sales/inventory still become Product rows. Vendor
         # accounts have no merchant listings, so skip enumeration cleanly.
-        listings_by_asin: Dict[str, Dict[str, Any]] = {}
+        listings_by_asin: Dict[str, List[Dict[str, Any]]] = {}
         if not client.is_vendor:
             for listing in client.fetch_merchant_listings():
                 asin = listing.get("asin")
-                if asin and asin not in listings_by_asin:
-                    listings_by_asin[asin] = listing
+                if asin:
+                    listings_by_asin.setdefault(asin, []).append(listing)
 
         all_asins = local_asins | set(listings_by_asin)
         if not all_asins:
@@ -2092,9 +2214,6 @@ class DataExtractionService:
 
             for asin in batch:
                 catalog_data = client.get_catalog_item_details(asin)
-                # get_competitive_pricing internally handles vendor accounts by
-                # falling back to catalog payload pricing, so we don't skip here.
-                competitive_price = client.get_competitive_pricing(asin)
 
                 # Parse catalog data
                 title = None
@@ -2133,13 +2252,19 @@ class DataExtractionService:
                     )
                 )).scalar_one_or_none()
 
+                listing = self._catalog_listing(listings_by_asin.get(asin, []), existing.sku if existing else None)
+                price = client.get_competitive_pricing(asin) if client.is_vendor else self._listing_price(listing)
+                status = str(listing.get("status") or "").strip().lower()
                 if existing:
                     existing.title = title or existing.title
                     existing.brand = brand or existing.brand
                     existing.category = category or existing.category
-                    existing.current_price = competitive_price if competitive_price is not None else existing.current_price
+                    if listing or price is not None:
+                        existing.current_price = price
+                    existing.sku = listing.get("sku") or existing.sku
                     existing.current_bsr = bsr if bsr is not None else existing.current_bsr
-                    existing.is_active = True
+                    if status:
+                        existing.is_active = status in ("active", "attivo")
                     product_record = existing
                 else:
                     product_record = Product(
@@ -2148,11 +2273,12 @@ class DataExtractionService:
                         title=title,
                         brand=brand,
                         category=category,
-                        current_price=competitive_price,
+                        current_price=price,
+                        sku=listing.get("sku"),
                         current_bsr=bsr,
                         review_count=None,
                         rating=None,
-                        is_active=True,
+                        is_active=not status or status in ("active", "attivo"),
                     )
                     self.db.add(product_record)
                     await self.db.flush()
@@ -2209,7 +2335,7 @@ class DataExtractionService:
     async def _sync_listing_only_products(
         self,
         account: AmazonAccount,
-        listings_by_asin: Dict[str, Dict[str, Any]],
+        listings_by_asin: Dict[str, List[Dict[str, Any]]],
         asins: List[str],
     ) -> int:
         """Upsert Product rows for ASINs that only appear in the listings report.
@@ -2219,12 +2345,6 @@ class DataExtractionService:
         is_active reflects the listing status (Active vs Inactive/Incomplete)."""
         count = 0
         for asin in asins:
-            listing = listings_by_asin.get(asin) or {}
-            sku = listing.get("sku")
-            title = listing.get("title")
-            price = self._parse_decimal(listing.get("price"))
-            is_active = str(listing.get("status") or "").strip().lower() == "active"
-
             existing = (await self.db.execute(
                 select(Product).where(
                     Product.account_id == account.id,
@@ -2232,11 +2352,15 @@ class DataExtractionService:
                 )
             )).scalar_one_or_none()
 
+            listing = self._catalog_listing(listings_by_asin[asin], existing.sku if existing else None)
+            sku = listing.get("sku")
+            title = listing.get("title")
+            price = self._listing_price(listing)
+            is_active = str(listing.get("status") or "").strip().lower() in ("active", "attivo")
             if existing:
                 existing.title = existing.title or title
-                existing.sku = existing.sku or sku
-                if price is not None:
-                    existing.current_price = price
+                existing.sku = sku or existing.sku
+                existing.current_price = price
                 existing.is_active = is_active
             else:
                 self.db.add(
@@ -2346,6 +2470,24 @@ class DataExtractionService:
                         return nested_rows
         return []
 
+    def _advertising_rows(self, report_type, payload, account):
+        rows = self._extract_report_rows(payload)
+        if report_type.startswith("sp_") and getattr(account, "account_type", None) == "vendor":
+            # Validate the entire source before restating any historical row.
+            for row in rows:
+                try:
+                    sales = Decimal(str(row["sales14d"]))
+                    units = Decimal(str(row["unitsSoldClicks14d"]))
+                    orders = Decimal(str(row["purchases14d"]))
+                    if not all(value.is_finite() for value in (sales, units, orders)):
+                        raise ValueError
+                    if units != int(units) or orders != int(orders):
+                        raise ValueError
+                except (KeyError, TypeError, ValueError, InvalidOperation) as exc:
+                    raise AmazonAPIError(f"{report_type} returned incomplete 14-day conversions",
+                                         error_code="INCOMPLETE_ADS_REPORT") from exc
+        return rows
+
     def _extract_report_date(self, row: dict[str, Any]) -> date | None:
         """Normalize report row date fields to a date."""
         value = row.get("date") or row.get("reportDate") or row.get("startDate")
@@ -2402,6 +2544,9 @@ class DataExtractionService:
                 "attributed_sales_7d": stmt.excluded.attributed_sales_7d,
                 "attributed_units_ordered_7d": stmt.excluded.attributed_units_ordered_7d,
                 "attributed_orders": stmt.excluded.attributed_orders,
+                "attributed_sales_14d": stmt.excluded.attributed_sales_14d,
+                "attributed_units_ordered_14d": stmt.excluded.attributed_units_ordered_14d,
+                "attributed_orders_14d": stmt.excluded.attributed_orders_14d,
                 "ctr": stmt.excluded.ctr,
                 "cpc": stmt.excluded.cpc,
                 "acos": stmt.excluded.acos,
@@ -2475,7 +2620,7 @@ class DataExtractionService:
         campaign_type = ADS_CAMPAIGN_TYPES[report_type.split("_", 1)[0]]
 
         metric_count = 0
-        for row in self._extract_report_rows(report_payload):
+        for row in self._advertising_rows(report_type, report_payload, account):
             external_campaign_id = self._normalize_campaign_id(row)
             if not external_campaign_id:
                 continue
@@ -2532,6 +2677,7 @@ class DataExtractionService:
                     "attributed_units_ordered_7d": units_7d,
                     "attributed_units_ordered_14d": units_14d,
                     "attributed_units_ordered_30d": units_30d,
+                    "attributed_orders_14d": self._int_value(row["purchases14d"]) if row.get("purchases14d") not in (None, "") else None,
                     "attributed_orders": self._int_value(purchases) if purchases not in ("", None) else None,
                     "ctr": ctr,
                     "cpc": cpc,
@@ -2563,7 +2709,7 @@ class DataExtractionService:
         sales_field = "sales7d" if product == "sp" else "sales"
         units_field = "unitsSoldClicks7d" if product == "sp" else "unitsSold"
         grouped: dict[tuple, dict[str, Any]] = {}
-        rows = self._extract_report_rows(report_payload)
+        rows = self._advertising_rows(report_type, report_payload, account)
         if product != "sp":
             if not isinstance(report_payload, list):
                 raise AmazonAPIError(f"{report_type} did not return the expected list of daily rows",
@@ -2627,7 +2773,17 @@ class DataExtractionService:
                 "impressions": 0, "clicks": 0, "cost": Decimal(0),
                 "attributed_sales_7d": Decimal(0), "attributed_units_ordered_7d": 0,
                 "attributed_orders": 0,
+                "attributed_sales_14d": Decimal(0), "attributed_units_ordered_14d": 0, "attributed_orders_14d": 0,
             })
+            for name, field, parse in (
+                ("attributed_sales_14d", "sales14d", self._decimal),
+                ("attributed_units_ordered_14d", "unitsSoldClicks14d", self._int_value),
+                ("attributed_orders_14d", "purchases14d", self._int_value),
+            ):
+                if row.get(field) in (None, ""):
+                    metrics[name] = None
+                elif metrics[name] is not None:
+                    metrics[name] += parse(row[field])
             metrics["impressions"] += self._int_value(row.get("impressions"))
             metrics["clicks"] += self._int_value(row.get("clicks"))
             metrics["cost"] += self._decimal(row.get("cost"))
@@ -2661,7 +2817,8 @@ class DataExtractionService:
                     index_elements=["campaign_id", "date", "keyword", "match_type"],
                     set_={name: stmt.excluded[name] for name in (
                         "impressions", "clicks", "cost", "attributed_sales_7d",
-                        "attributed_units_ordered_7d", "attributed_orders",
+                        "attributed_units_ordered_7d", "attributed_orders", "attributed_sales_14d",
+                        "attributed_units_ordered_14d", "attributed_orders_14d",
                     )},
                 ))
         else:
@@ -2685,7 +2842,7 @@ class DataExtractionService:
         end_date: Optional[date] = None,
     ) -> int:
         """Sync advertising campaigns and metrics (SP, SB, SD + ASIN-level)
-        over [start_date, end_date], defaulting to the trailing 7 days."""
+        over [start_date, end_date], refreshing the trailing reporting window for late conversions."""
         if not account.advertising_refresh_token_encrypted:
             logger.info(
                 "Skipping advertising sync for %s: missing refresh token",
@@ -2708,7 +2865,7 @@ class DataExtractionService:
         if end_date is None:
             end_date = date.today()
         if start_date is None:
-            start_date = end_date - timedelta(days=6)
+            start_date = end_date - timedelta(days=ADS_REPORT_MAX_WINDOW_DAYS - 1)
 
         report_types = [report for reports in ADS_REPORTS_BY_PRODUCT.values() for report in reports]
         try:

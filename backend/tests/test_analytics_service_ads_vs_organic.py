@@ -61,7 +61,7 @@ advertising_module.AdvertisingMetrics = _TableProxy(
     "advertising_metrics",
     "campaign_id",
     "date",
-    "attributed_sales_7d",
+    "attributed_sales_7d", "attributed_sales_14d",
     "cost",
     "clicks",
     "impressions",
@@ -73,7 +73,7 @@ advertising_module.AdvertisingMetricsByAsin = _TableProxy(
     "asin",
     "date",
     "cost",
-    "attributed_sales_7d",
+    "attributed_sales_7d", "attributed_sales_14d",
 )
 sys.modules["app.models.advertising"] = advertising_module
 

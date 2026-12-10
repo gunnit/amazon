@@ -28,6 +28,8 @@ import json
 import logging
 import threading
 import time
+from functools import lru_cache
+from uuid import UUID
 from typing import Any, Dict, List, Optional
 
 import httpx
@@ -94,12 +96,17 @@ class Helium10Client:
         client_id: Optional[str] = None,
         refresh_token: Optional[str] = None,
         token_url: str = DEFAULT_TOKEN_URL,
+        persist_refresh_token: bool = False,
+        grant_id: Optional[str] = None,
     ):
         self.base_url = base_url
         self.api_key = api_key
         self.timeout = timeout
         self.client_id = client_id
         self.refresh_token = refresh_token
+        self._configured_refresh_token = refresh_token
+        self._persist_refresh_token = persist_refresh_token
+        self._grant_id = grant_id
         self.token_url = token_url
         self._access_token: Optional[str] = None
         self._access_expires_at = 0.0
@@ -117,15 +124,15 @@ class Helium10Client:
 
     @property
     def _can_refresh(self) -> bool:
-        return bool(self.client_id and self.refresh_token)
+        return bool(self.client_id and (self.refresh_token or self._grant_id))
 
-    def _refresh_access_token(self) -> None:
+    def _exchange_refresh_token(self, refresh_token: str) -> dict:
         """Swap the refresh token for a fresh access token (public client, no secret)."""
         response = httpx.post(
             self.token_url,
             data={
                 "grant_type": "refresh_token",
-                "refresh_token": self.refresh_token,
+                "refresh_token": refresh_token,
                 "client_id": self.client_id,
                 "resource": DEFAULT_MCP_URL,
             },
@@ -139,14 +146,20 @@ class Helium10Client:
                 f"Helium 10 token renewal failed ({response.status_code}); reconnect with "
                 f"scripts/connect_helium10.py. Disabled for {AUTH_FAILURE_BACKOFF_SECONDS // 60} minutes"
             )
-        payload = response.json()
+        return response.json()
+
+    def _refresh_access_token(self) -> None:
+        if self._persist_refresh_token:
+            from app.core.helium10_grants import renew_grant
+
+            payload = renew_grant(self.client_id, self._configured_refresh_token, self._exchange_refresh_token, self._grant_id)
+        else:
+            payload = self._exchange_refresh_token(self.refresh_token)
         self._access_token = payload["access_token"]
         self._access_expires_at = time.time() + float(payload.get("expires_in") or 600)
         rotated = payload.get("refresh_token")
-        if rotated and rotated != self.refresh_token:
-            # Kept in memory only; the env value must be updated before a restart.
+        if rotated:
             self.refresh_token = rotated
-            logger.warning("Helium 10 rotated the refresh token; update HELIUM10_REFRESH_TOKEN")
 
     def _bearer(self) -> str:
         if self._can_refresh:
@@ -392,8 +405,23 @@ def get_client() -> Optional[Helium10Client]:
                     client_id=settings.HELIUM10_CLIENT_ID,
                     refresh_token=settings.HELIUM10_REFRESH_TOKEN,
                     token_url=settings.HELIUM10_TOKEN_URL or DEFAULT_TOKEN_URL,
+                    persist_refresh_token=True,
                 )
     return _client
+
+
+@lru_cache(maxsize=64)
+def _organization_client(client_id: str, grant_id: str) -> Helium10Client:
+    return Helium10Client(DEFAULT_MCP_URL, client_id=client_id, grant_id=grant_id, persist_refresh_token=True)
+
+
+def get_brand_client(organization_id: UUID) -> Optional[Helium10Client]:
+    from app.core.helium10_grants import connection_for
+
+    grant = connection_for(organization_id)
+    if grant is not None:
+        return _organization_client(grant.client_id, grant.grant_id)
+    return get_client()
 
 
 # -- extraction / fill ----------------------------------------------------

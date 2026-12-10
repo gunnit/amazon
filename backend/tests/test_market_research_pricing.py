@@ -68,6 +68,18 @@ def test_get_competitive_pricing_falls_back_to_catalog_price(monkeypatch):
     assert client.get_competitive_pricing("B0TEST1234") == Decimal("24.50")
 
 
+@pytest.mark.parametrize("price, expected", [
+    ({"marketplace_id": "A1TEST23MARKET4", "currency": "EUR"}, None),
+    ({"marketplace_id": "A1TEST23MARKET4", "schedule": [
+        {"start_at": "2026-10-01", "value_with_tax": "12,75"},
+    ]}, Decimal("12.75")),
+])
+def test_catalog_identifiers_and_dates_are_never_prices(price, expected):
+    assert _make_client()._extract_catalog_price_amount(
+        {"attributes": {"our_price": [price]}}
+    ) == expected
+
+
 def test_search_catalog_by_keyword_populates_price_from_catalog_attributes(monkeypatch):
     client = _make_client()
     call_args = {}

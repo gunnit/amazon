@@ -59,6 +59,7 @@ VALID_COLUMNS = {
     "spTargeting": {
         "date", "campaignId", "adGroupId", "keywordId", "keyword", "matchType",
         "impressions", "clicks", "cost", "sales7d", "purchases7d", "unitsSoldClicks7d",
+        "sales14d", "purchases14d", "unitsSoldClicks14d",
     },
     "spSearchTerm": {
         "date", "campaignName", "campaignId", "adGroupName", "adGroupId",

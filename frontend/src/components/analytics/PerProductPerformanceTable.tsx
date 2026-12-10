@@ -21,6 +21,7 @@ import {
   TableRow,
 } from '@/components/ui/table'
 import { analyticsApi } from '@/services/api'
+import { SellerReportCoverage } from './SellerReportCoverage'
 import { formatCurrency, formatDecimal } from '@/lib/utils'
 import { useTranslation } from '@/i18n'
 import type { PerProductSortKey } from '@/types'
@@ -72,6 +73,7 @@ export function PerProductPerformanceTable({ dateRange, accountIds, enabled }: P
   const total = query.data?.total ?? 0
   const catalogTotal = query.data?.catalog_total ?? 0
   const items = query.data?.items ?? []
+  const showEstimates = Boolean(query.data?.exact_seller_accounts || query.data?.reported_seller_days)
   const showOrders = items.some((item) => item.total_orders != null)
   const showBsr = items.some((item) => item.current_bsr != null)
   const showRating = items.some((item) => item.rating != null)
@@ -105,6 +107,7 @@ export function PerProductPerformanceTable({ dateRange, accountIds, enabled }: P
       <CardHeader>
         <CardTitle>{t('analytics.perProduct.title')}</CardTitle>
         <CardDescription>{t('analytics.perProduct.desc')}</CardDescription>
+        <SellerReportCoverage data={query.data} />
         {!search && catalogTotal > 0 && (
           <p className="text-xs text-muted-foreground">
             {t('analytics.perProduct.periodScope', { sold: total, catalog: catalogTotal })}
@@ -256,9 +259,17 @@ export function PerProductPerformanceTable({ dateRange, accountIds, enabled }: P
                   <TableCell className="font-mono text-xs">{item.sku ?? '—'}</TableCell>
                   <TableCell className="text-right tabular-nums">
                     {item.total_units.toLocaleString()}
+                    {showEstimates && item.estimated_units != null && item.estimated_units > 0 &&
+                      <div className="text-xs text-muted-foreground">{t('analytics.perProduct.orderEstimate', {
+                        amount: item.estimated_units.toLocaleString(),
+                      })}</div>}
                   </TableCell>
                   <TableCell className="text-right tabular-nums">
                     {formatCurrency(Number(item.total_revenue))}
+                    {showEstimates && Boolean(Number(item.estimated_revenue)) &&
+                      <div className="text-xs text-muted-foreground">{t('analytics.perProduct.orderEstimate', {
+                        amount: formatCurrency(Number(item.estimated_revenue)),
+                      })}</div>}
                   </TableCell>
                   {showOrders && <TableCell className="text-right tabular-nums">
                     {item.total_orders?.toLocaleString() ?? '-'}
@@ -267,7 +278,7 @@ export function PerProductPerformanceTable({ dateRange, accountIds, enabled }: P
                     {item.ad_spend ? formatCurrency(item.ad_spend) : '—'}
                   </TableCell>
                   <TableCell className="text-right tabular-nums">
-                    {item.ad_spend > 0 && item.ad_sales <= 0 ? (
+                    {item.ad_spend > 0 && item.ad_sales != null && item.ad_sales <= 0 ? (
                       <span className="text-destructive">{t('reports.acosNoSales')}</span>
                     ) : item.acos != null ? (
                       `${formatDecimal(item.acos, 1)}%`
@@ -276,7 +287,7 @@ export function PerProductPerformanceTable({ dateRange, accountIds, enabled }: P
                     )}
                   </TableCell>
                   <TableCell className="text-right tabular-nums">
-                    {item.ad_spend > 0 && item.ad_sales <= 0 ? (
+                    {item.ad_spend > 0 && item.ad_sales != null && item.ad_sales <= 0 ? (
                       <span className="text-destructive">{t('reports.acosNoSales')}</span>
                     ) : item.roas != null ? (
                       formatDecimal(item.roas)

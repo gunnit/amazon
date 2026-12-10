@@ -7,6 +7,8 @@ import asyncio
 from datetime import date
 from pathlib import Path
 import sys
+from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
 
@@ -174,11 +176,12 @@ def test_markets_endpoint_lists_and_caches(monkeypatch):
     from app.core import helium10
 
     client = FakeClient()
-    monkeypatch.setattr(helium10, "get_client", lambda: client)
-    monkeypatch.setattr(api, "_markets_cache", {"at": 0.0, "markets": None})
+    monkeypatch.setattr(helium10, "get_brand_client", lambda org_id: client)
+    monkeypatch.setattr(api, "_markets_cache", {})
 
-    first = asyncio.run(api.list_helium10_markets(current_user=None, organization=None))
-    second = asyncio.run(api.list_helium10_markets(current_user=None, organization=None))
+    organization = SimpleNamespace(id=uuid4())
+    first = asyncio.run(api.list_helium10_markets(current_user=None, organization=organization))
+    second = asyncio.run(api.list_helium10_markets(current_user=None, organization=organization))
 
     assert first == second
     assert first["connected"] is True
@@ -192,8 +195,8 @@ def test_markets_endpoint_when_not_connected(monkeypatch):
     from app.api.v1 import brand_analysis as api
     from app.core import helium10
 
-    monkeypatch.setattr(helium10, "get_client", lambda: None)
-    result = asyncio.run(api.list_helium10_markets(current_user=None, organization=None))
+    monkeypatch.setattr(helium10, "get_brand_client", lambda org_id: None)
+    result = asyncio.run(api.list_helium10_markets(current_user=None, organization=SimpleNamespace(id=uuid4())))
     assert result == {"connected": False, "markets": [], "error": None}
 
 

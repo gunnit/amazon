@@ -166,7 +166,7 @@ async def test_sync_advertising_tolerates_partial_failures_and_defaults_window(m
 
     assert count == 3
     today = date.today()
-    assert requested[0][1] == (today - timedelta(days=6), today)
+    assert requested[0][1] == (today - timedelta(days=30), today)
     assert {"sb_keyword_targeting", "sd_advertised_product"}.issubset({r[0] for r in requested})
 
 
@@ -193,12 +193,14 @@ async def test_brands_keywords_and_display_products_import_and_restate_from_nati
         conn.exec_driver_sql(
             "CREATE TABLE advertising_metrics_by_asin (id INTEGER PRIMARY KEY, campaign_id TEXT, account_id TEXT, "
             "date TEXT, asin TEXT, impressions INT, clicks INT, cost NUMERIC, attributed_sales_7d NUMERIC, "
+            "attributed_sales_14d NUMERIC, attributed_units_ordered_14d INT, attributed_orders_14d INT, "
             "attributed_units_ordered_7d INT, attributed_orders INT, ctr NUMERIC, cpc NUMERIC, acos NUMERIC, "
             "roas NUMERIC, created_at TEXT, UNIQUE (campaign_id, asin, date))"
         )
         conn.exec_driver_sql(
             "CREATE TABLE advertising_keyword_metrics (campaign_id TEXT, date TEXT, keyword TEXT, match_type TEXT, "
             "impressions INT, clicks INT, cost NUMERIC, attributed_sales_7d NUMERIC, "
+            "attributed_sales_14d NUMERIC, attributed_units_ordered_14d INT, attributed_orders_14d INT, "
             "attributed_units_ordered_7d INT, attributed_orders INT, PRIMARY KEY (campaign_id,date,keyword,match_type))"
         )
         @asynccontextmanager

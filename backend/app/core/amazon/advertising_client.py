@@ -160,6 +160,7 @@ _SP_CAMPAIGN_CONFIG = AdvertisingReportConfig(
         "sales14d",
         "sales30d",
         "purchases7d",
+        "purchases14d",
         "unitsSoldClicks1d",
         "unitsSoldClicks7d",
         "unitsSoldClicks14d",
@@ -224,9 +225,9 @@ DEFAULT_REPORT_CONFIGS: dict[str, AdvertisingReportConfig] = {
             "impressions",
             "clicks",
             "cost",
-            "sales7d",
-            "purchases7d",
-            "unitsSoldClicks7d",
+            "sales7d", "sales14d",
+            "purchases7d", "purchases14d",
+            "unitsSoldClicks7d", "unitsSoldClicks14d",
         ],
     ),
     "sp_keyword_targeting": AdvertisingReportConfig(
@@ -236,6 +237,7 @@ DEFAULT_REPORT_CONFIGS: dict[str, AdvertisingReportConfig] = {
         columns=[
             "date", "campaignId", "adGroupId", "keywordId", "keyword", "matchType",
             "impressions", "clicks", "cost", "sales7d", "purchases7d", "unitsSoldClicks7d",
+            "sales14d", "purchases14d", "unitsSoldClicks14d",
         ],
         filters=[{"field": "keywordType", "values": ["BROAD", "PHRASE", "EXACT"]}],
     ),

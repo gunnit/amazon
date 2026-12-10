@@ -156,3 +156,56 @@ async def test_sync_vendor_inventory_maps_report_rows(monkeypatch):
     assert second["asin"] == "B002VEND"
     assert second["afn_fulfillable_quantity"] == 0
     assert second["afn_total_quantity"] == 0
+
+
+@pytest.mark.asyncio
+async def test_inventory_retries_the_view_allowed_by_vendor_central(monkeypatch):
+    service = DATA_EXTRACTION_MODULE.DataExtractionService(FakeDb())
+    views = []
+
+    def report(start, end, distributor_view="MANUFACTURING"):
+        views.append(distributor_view)
+        if distributor_view == "MANUFACTURING":
+            error = DATA_EXTRACTION_MODULE.AmazonAPIError(
+                "Report ended with status FATAL. Reason: Error in report request: "
+                "distributorView parameter contains an invalid value. Valid values are SOURCING"
+            )
+            error.error_code = "REPORT_FATAL"
+            raise error
+        return {"inventoryByAsin": []}
+
+    client = SimpleNamespace(get_vendor_inventory_report=report)
+    monkeypatch.setattr(service, "_create_sp_api_client", lambda *args: client)
+    await service.sync_vendor_inventory(SimpleNamespace(id=uuid4(), account_name="Vendor IT"))
+    assert views == ["MANUFACTURING", "SOURCING"]
+
+@pytest.mark.asyncio
+async def test_non_fba_seller_uses_merchant_stock_when_amazon_rejects_inventory_summaries(monkeypatch):
+    service = DATA_EXTRACTION_MODULE.DataExtractionService(FakeDb())
+    account = SimpleNamespace(id=uuid4(), account_name="Seller IT", marketplace_country="IT", marketplace_id="IT-MP")
+    rejected = DATA_EXTRACTION_MODULE.AmazonAPIError("Merchant: A123 is not registered in marketplace: IT-MP")
+    rejected.error_code = "400"
+
+    def unregistered():
+        raise rejected
+
+    client = SimpleNamespace(
+        fetch_inventory_report=lambda: [],
+        get_inventory_summaries=unregistered,
+        fetch_merchant_listings=lambda: [
+            {"asin": "SELLER", "sku": "A", "quantity": "11", "fulfillment_channel": "DEFAULT"},
+            {"asin": "SELLER", "sku": "B", "quantity": "3", "fulfillment_channel": "DEFAULT"},
+            {"asin": "ZERO", "sku": "C", "quantity": "0", "fulfillment_channel": "DEFAULT"},
+            {"asin": "UNKNOWN", "quantity": "", "fulfillment_channel": "DEFAULT"},
+            {"asin": "AMAZON", "quantity": "30", "fulfillment_channel": "AMAZON_EU"},
+        ],
+    )
+    monkeypatch.setattr(service, "_create_sp_api_client", lambda *args: client)
+    saved = {}
+
+    async def upsert(values):
+        saved[values["asin"]] = (values["mfn_fulfillable_quantity"], values["afn_fulfillable_quantity"])
+
+    monkeypatch.setattr(service, "_upsert_inventory_record", upsert)
+    assert await service.sync_inventory(account) == 2
+    assert saved == {"SELLER": (14, 0), "ZERO": (0, 0)}

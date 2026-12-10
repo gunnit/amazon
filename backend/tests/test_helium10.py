@@ -216,6 +216,40 @@ def test_rotated_refresh_token_is_kept(monkeypatch):
     assert client.refresh_token == "refresh-1"
 
 
+def test_service_restart_recovers_rotated_grant_and_new_authorization_replaces_it(monkeypatch, tmp_path):
+    from importlib import import_module
+    import sqlite3
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+    from cryptography.fernet import Fernet
+    from sqlalchemy import create_engine
+
+    path = tmp_path / "grants.sqlite"
+    database_url = f"sqlite:///{path.as_posix()}"
+    migration = import_module("app.db.migrations.versions.038_helium10_refresh_grants")
+    engine = create_engine(database_url)
+    with engine.begin() as connection, Operations.context(MigrationContext.configure(connection)):
+        migration.upgrade()
+    engine.dispose()
+    key = Fernet.generate_key()
+    monkeypatch.setattr(settings, "DATABASE_URL", database_url)
+    monkeypatch.setattr(settings, "ENCRYPTION_KEY", key.decode())
+    monkeypatch.setattr(settings, "HELIUM10_CLIENT_ID", "client-test")
+    monkeypatch.setattr(settings, "HELIUM10_REFRESH_TOKEN", "first-grant")
+    fake = _FakeHttp(rotate=True)
+    monkeypatch.setattr(helium10.httpx, "post", fake.post)
+
+    for seed in ("first-grant", "first-grant", "new-authorization"):
+        monkeypatch.setattr(settings, "HELIUM10_REFRESH_TOKEN", seed)
+        monkeypatch.setattr(helium10, "_client", None)
+        helium10.get_client().list_markets()
+
+    assert [call["refresh_token"] for call in fake.token_calls] == ["first-grant", "refresh-1", "new-authorization"]
+    with sqlite3.connect(path) as db:
+        ciphertexts = db.execute("SELECT token_encrypted FROM helium10_refresh_grants").fetchall()
+    assert {Fernet(key).decrypt(token.encode()).decode() for token, in ciphertexts} == {"refresh-2", "refresh-3"}
+
+
 def test_get_client_prefers_refresh_credentials(monkeypatch):
     monkeypatch.setattr(helium10, "_client", None)
     monkeypatch.setattr(settings, "HELIUM10_API_KEY", None)

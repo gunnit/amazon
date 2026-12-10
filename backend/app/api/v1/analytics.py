@@ -7,7 +7,8 @@ import logging
 import re
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.concurrency import run_in_threadpool
-from sqlalchemy import Date, and_, case, cast, func, select, text
+from sqlalchemy import Date, Integer, Numeric, String, and_, case, cast, column, func, literal, select, text, true
+from sqlalchemy.dialects.postgresql import JSONB
 
 from app.api.deps import CurrentOrganization, CurrentSuperuser, CurrentUser, DbSession
 from app.config import settings
@@ -18,6 +19,7 @@ from app.models.sales_data import SalesData
 from app.services.data_extraction import DAILY_TOTAL_ASIN
 from app.models.advertising import AdvertisingCampaign, AdvertisingMetrics, AdvertisingMetricsByAsin
 from app.models.product import Product
+from app.services.ads_attribution import complete_sum, console_sales
 from app.services.analytics_service import AnalyticsService
 from app.services.ai_analysis_service import ProductTrendInsightsAnalysisService
 from app.services.product_trends_service import ProductTrendsService, build_rule_based_insights
@@ -371,7 +373,7 @@ async def _get_advertising_period_metrics(
     query = (
         select(
             func.sum(AdvertisingMetrics.cost).label("spend"),
-            func.sum(AdvertisingMetrics.attributed_sales_7d).label("ad_sales"),
+            func.sum(console_sales(AdvertisingMetrics)).label("ad_sales"),
             func.sum(AdvertisingMetrics.impressions).label("impressions"),
             func.sum(AdvertisingMetrics.clicks).label("clicks"),
         )
@@ -1259,14 +1261,14 @@ async def get_top_performers(
         ).all()
         title_map = {row.asin: row.title for row in product_rows if row.title}
 
-    ad_metrics_by_asin: dict[str, dict[str, float]] = {}
+    ad_metrics_by_asin: dict[str, dict[str, float | None]] = {}
     if asins:
         ad_rows = (
             await db.execute(
                 select(
                     AdvertisingMetricsByAsin.asin,
                     func.sum(AdvertisingMetricsByAsin.cost).label("ad_spend"),
-                    func.sum(AdvertisingMetricsByAsin.attributed_sales_7d).label("ad_sales"),
+                    complete_sum(console_sales(AdvertisingMetricsByAsin)).label("ad_sales"),
                 )
                 .where(
                     AdvertisingMetricsByAsin.account_id.in_(accounts_query),
@@ -1279,12 +1281,12 @@ async def get_top_performers(
         ).all()
         for row in ad_rows:
             ad_spend = float(row.ad_spend or 0)
-            ad_sales = float(row.ad_sales or 0)
+            ad_sales = float(row.ad_sales) if row.ad_sales is not None else None
             ad_metrics_by_asin[row.asin] = {
                 "ad_spend": ad_spend,
-                "ad_sales": ad_sales,
-                "acos": (ad_spend / ad_sales * 100) if ad_sales > 0 else None,
-                "roas": (ad_sales / ad_spend) if ad_spend > 0 else None,
+                "ad_sales": round(ad_sales, 2) if ad_sales is not None else None,
+                "acos": (ad_spend / ad_sales * 100) if ad_sales and ad_sales > 0 else None,
+                "roas": (ad_sales / ad_spend) if ad_spend > 0 and ad_sales is not None else None,
             }
 
     by_revenue = [
@@ -1300,7 +1302,7 @@ async def get_top_performers(
             bsr_change=None,
             revenue_share=(float(row.total_revenue or 0) / total_revenue * 100) if total_revenue > 0 else 0,
             ad_spend=round(ad_metrics_by_asin.get(row.asin, {}).get("ad_spend", 0.0), 2),
-            ad_sales=round(ad_metrics_by_asin.get(row.asin, {}).get("ad_sales", 0.0), 2),
+            ad_sales=ad_metrics_by_asin.get(row.asin, {}).get("ad_sales", 0.0),
             acos=(
                 round(ad_metrics_by_asin[row.asin]["acos"], 1)
                 if row.asin in ad_metrics_by_asin and ad_metrics_by_asin[row.asin]["acos"] is not None
@@ -1355,6 +1357,7 @@ async def get_per_product_performance(
     which powers the per-product analytics page.
     """
     from app.models.amazon_account import AccountType
+    from app.models.sales_data import SellerAsinPeriod
 
     await _validate_account_ids(db, organization.id, account_ids)
     asin = _normalize_optional_asin(asin)
@@ -1367,34 +1370,82 @@ async def get_per_product_performance(
     sort_col = _PER_PRODUCT_SORT_COLUMNS.get(sort_by, "total_revenue")
     sort_desc = sort_dir.lower() != "asc"
 
-    # Sales aggregates per ASIN.
-    sales_subq = (
-        select(
-            SalesData.asin.label("asin"),
-            func.sum(display_units_expr()).label("total_units"),
-            func.sum(display_revenue_expr()).label("total_revenue"),
-            case(
-                (func.bool_and(AmazonAccount.account_type == AccountType.SELLER), func.sum(SalesData.total_order_items)),
-                else_=None,
-            ).label("total_orders"),
-        )
+    # Orders provide provisional seller figures before Amazon publishes the
+    # child-ASIN report. Keep these out of published totals as coverage arrives.
+    seller_ids = accounts_query.where(AmazonAccount.account_type == AccountType.SELLER)
+    seller_count = await db.scalar(select(func.count()).select_from(seller_ids.subquery()))
+    requested_days = max(0, (end_date - start_date).days + 1)
+    daily_coverage = select(SalesData.account_id, func.count().label("days"),
+                            func.min(SalesData.asin_report_at).label("oldest")).where(
+        SalesData.account_id.in_(seller_ids), SalesData.date.between(start_date, end_date),
+        SalesData.asin == DAILY_TOTAL_ASIN, SalesData.asin_report_at.is_not(None),
+    ).group_by(SalesData.account_id).subquery()
+    exact_periods = select(SellerAsinPeriod).outerjoin(
+        daily_coverage, daily_coverage.c.account_id == SellerAsinPeriod.account_id,
+    ).where(
+        SellerAsinPeriod.account_id.in_(seller_ids),
+        SellerAsinPeriod.start_date == start_date, SellerAsinPeriod.end_date == end_date,
+        (func.coalesce(daily_coverage.c.days, 0) < requested_days)
+        | (daily_coverage.c.oldest <= SellerAsinPeriod.captured_at),
+    ).cte("exact_seller_periods")
+    exact_count, snapshot_time = (await db.execute(select(
+        func.count(), func.min(exact_periods.c.captured_at),
+    ).select_from(exact_periods))).one()
+    exact_accounts = select(exact_periods.c.account_id)
+    published_days = select(SalesData.account_id, SalesData.date).where(
+        SalesData.account_id.in_(seller_ids), SalesData.date.between(start_date, end_date),
+        SalesData.account_id.not_in(exact_accounts),
+        SalesData.asin == DAILY_TOTAL_ASIN, SalesData.asin_report_at.is_not(None),
+    ).subquery()
+    reported_days, last_report_date = (await db.execute(
+        select(func.count(), func.max(published_days.c.date)).select_from(published_days)
+    )).one()
+    reported = (AmazonAccount.account_type == AccountType.VENDOR) | published_days.c.date.is_not(None)
+
+    daily = (
+        select(SalesData.asin, display_units_expr().label("units"), display_revenue_expr().label("revenue"),
+               SalesData.total_order_items.label("orders"), reported.label("reported"),
+               (AmazonAccount.account_type == AccountType.SELLER).label("seller"))
         .join(AmazonAccount, AmazonAccount.id == SalesData.account_id)
+        .outerjoin(published_days, and_(published_days.c.account_id == SalesData.account_id,
+                                       published_days.c.date == SalesData.date))
         .where(
             SalesData.account_id.in_(accounts_query),
+            SalesData.account_id.not_in(exact_accounts),
             SalesData.asin != DAILY_TOTAL_ASIN,
             SalesData.date >= start_date,
             SalesData.date <= end_date,
             *([SalesData.asin == asin] if asin else []),
         )
-        .group_by(SalesData.asin)
-        .subquery()
     )
+    products = func.jsonb_each(exact_periods.c.metrics).table_valued(
+        column("key", String), column("value", JSONB)
+    ).alias("report_products")
+    period = select(
+        products.c.key, products.c.value["units"].astext.cast(Integer),
+        products.c.value["revenue"].astext.cast(Numeric), products.c.value["orders"].astext.cast(Integer),
+        literal(True), literal(True),
+    ).select_from(exact_periods.join(products, true()))
+    if asin:
+        period = period.where(products.c.key == asin)
+    retail = daily.union_all(period).subquery()
+
+    def primary_sum(metric):
+        return func.sum(metric).filter(retail.c.reported) if reported_days or exact_count else func.sum(metric)
+
+    sales_subq = select(
+        retail.c.asin, primary_sum(retail.c.units).label("total_units"),
+        primary_sum(retail.c.revenue).label("total_revenue"),
+        func.sum(retail.c.units).filter(~retail.c.reported).label("estimated_units"),
+        func.sum(retail.c.revenue).filter(~retail.c.reported).label("estimated_revenue"),
+        case((func.bool_and(retail.c.seller), primary_sum(retail.c.orders)), else_=None).label("total_orders"),
+    ).group_by(retail.c.asin).subquery()
 
     ad_subq = (
         select(
             AdvertisingMetricsByAsin.asin.label("asin"),
             func.sum(AdvertisingMetricsByAsin.cost).label("ad_spend"),
-            func.sum(AdvertisingMetricsByAsin.attributed_sales_7d).label("ad_sales"),
+            complete_sum(console_sales(AdvertisingMetricsByAsin)).label("ad_sales"),
         )
         .where(
             AdvertisingMetricsByAsin.account_id.in_(accounts_query),
@@ -1480,7 +1531,7 @@ async def get_per_product_performance(
     )
 
     ad_spend_col = func.coalesce(ad_subq.c.ad_spend, 0).label("ad_spend")
-    ad_sales_col = func.coalesce(ad_subq.c.ad_sales, 0).label("ad_sales")
+    ad_sales_col = case((ad_subq.c.asin.is_(None), 0), else_=ad_subq.c.ad_sales).label("ad_sales")
     acos_col = case(
         (ad_sales_col > 0, ad_spend_col / ad_sales_col * 100.0),
         else_=None,
@@ -1496,6 +1547,8 @@ async def get_per_product_performance(
             sales_subq.c.total_units,
             sales_subq.c.total_revenue,
             sales_subq.c.total_orders,
+            sales_subq.c.estimated_units,
+            sales_subq.c.estimated_revenue,
             product_subq.c.title,
             product_subq.c.sku,
             product_subq.c.current_bsr,
@@ -1586,6 +1639,8 @@ async def get_per_product_performance(
             total_units=int(row.total_units or 0),
             total_revenue=Decimal(row.total_revenue or 0),
             total_orders=int(row.total_orders) if row.total_orders is not None else None,
+            estimated_units=int(row.estimated_units or 0),
+            estimated_revenue=Decimal(row.estimated_revenue or 0),
             avg_price=None,
             current_bsr=row.current_bsr,
             bsr_change=None,
@@ -1595,7 +1650,7 @@ async def get_per_product_performance(
                 else 0
             ),
             ad_spend=round(float(row.ad_spend or 0), 2),
-            ad_sales=round(float(row.ad_sales or 0), 2),
+            ad_sales=round(float(row.ad_sales), 2) if row.ad_sales is not None else None,
             acos=round(float(row.acos), 1) if row.acos is not None else None,
             roas=round(float(row.roas), 2) if row.roas is not None else None,
             rating=float(row.rating) if row.rating is not None else None,
@@ -1607,7 +1662,10 @@ async def get_per_product_performance(
         for row in rows
     ]
     return PaginatedProductPerformance(
-        items=items, total=total, offset=offset, limit=limit, catalog_total=catalog_total
+        items=items, total=total, offset=offset, limit=limit, catalog_total=catalog_total,
+        reported_seller_days=reported_days, last_seller_report_date=last_report_date,
+        expected_seller_days=(seller_count - exact_count) * requested_days,
+        exact_seller_accounts=exact_count, seller_snapshot_at=snapshot_time,
     )
 
 
@@ -1916,7 +1974,7 @@ async def get_advertising_insights(
     overall_query = (
         select(
             func.sum(AdvertisingMetrics.cost).label("spend"),
-            func.sum(AdvertisingMetrics.attributed_sales_7d).label("sales"),
+            func.sum(console_sales(AdvertisingMetrics)).label("sales"),
             func.sum(AdvertisingMetrics.impressions).label("impressions"),
             func.sum(AdvertisingMetrics.clicks).label("clicks"),
         )
@@ -1947,7 +2005,7 @@ async def get_advertising_insights(
             AdvertisingCampaign.campaign_type.label("campaign_type"),
             AdvertisingCampaign.state.label("state"),
             func.sum(AdvertisingMetrics.cost).label("spend"),
-            func.sum(AdvertisingMetrics.attributed_sales_7d).label("sales"),
+            func.sum(console_sales(AdvertisingMetrics)).label("sales"),
             func.sum(AdvertisingMetrics.impressions).label("impressions"),
             func.sum(AdvertisingMetrics.clicks).label("clicks"),
         )
