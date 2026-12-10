@@ -1,6 +1,7 @@
 """Verify daily Seller Central reports survive subsequent order refreshes."""
 import os
 from datetime import date
+from decimal import Decimal
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -63,12 +64,18 @@ async def test_daily_report_replaces_estimates_and_survives_order_refresh():
             # account-level daily section. Consume the requested range directly.
             report["by_asin"] = [{"childAsin": "B0TEST0001", "salesByAsin": {
                 "unitsOrdered": 43, "totalOrderItems": 23,
-                "orderedProductSales": {"amount": 860, "currencyCode": "EUR"},
+                "orderedProductSales": {"amount": "1100.00", "currencyCode": "EUR"},
             }}]
+            report["by_asin"].append({"childAsin": "B0UNSOLD01", "salesByAsin": {
+                "unitsOrdered": 0, "totalOrderItems": 0,
+                "orderedProductSales": {"amount": 0, "currencyCode": "EUR"},
+            }})
             await service.sync_sales_data(account, None, day, next_day)
             page = await get_per_product_performance(None, org, db, day, next_day, [account.id],
                                                      0, 50, "revenue", "desc", None, None)
             assert (page.items[0].total_units, page.items[0].estimated_units) == (43, 0)
+            assert page.items[0].avg_price == Decimal("25.58")
+            assert page.items[1].avg_price is None
             assert page.exact_seller_accounts == 1
             for report_day, count in [(day, 41), (next_day, 4)]:
                 sales = {"unitsOrdered": count, "totalOrderItems": count,
