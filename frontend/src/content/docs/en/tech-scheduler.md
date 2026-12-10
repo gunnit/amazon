@@ -1,13 +1,14 @@
 # Scheduled jobs
 > Generated from the source by `backend/scripts/gen_tech_docs.py`. Re-run it after changing the code; do not edit this page by hand.
 
-The API process runs its own scheduler, so there is no Celery worker in production. 21 jobs are registered in `app/main.py`.
+The API process runs its own scheduler, so there is no Celery worker in production. 22 jobs are registered in `app/main.py`.
 
 ## Job table
 
 | Job id | Entrypoint | Trigger |
 | --- | --- | --- |
 | `daily-account-sync` | `run_daily_sync_all` | `CronTrigger(hour=settings.INPROCESS_SYNC_HOUR_UTC, minute=settings.INPROCESS_SYNC_MINUTE_UTC)` |
+| `advertising-report-recovery` | `run_pending_advertising_reports` | `IntervalTrigger(minutes=15)` |
 | `recent-seller-sales-refresh` | `run_recent_seller_sales_sync_all` | `CronTrigger(hour=settings.INPROCESS_SALES_REFRESH_HOURS_UTC, minute=settings.INPROCESS_SALES_REFRESH_MINUTE_UTC)` |
 | `scheduled-report-scan` | `run_scheduled_report_scan` | `IntervalTrigger(minutes=settings.SCHEDULED_REPORT_SCAN_INTERVAL_MINUTES)` |
 | `backfill-recovery-sweep` | `run_backfill_recovery_sweep` | `IntervalTrigger(hours=1)` |

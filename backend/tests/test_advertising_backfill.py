@@ -42,10 +42,26 @@ def _account(**overrides):
     return SimpleNamespace(**base)
 
 
+def _stub_receipt_storage(service):
+    """Keep these format/parser tests isolated; PostgreSQL exercises the real receipt lifecycle."""
+    async def request(client, profile_id, account, report_type, start_date, end_date):
+        report_id = client.request_report(profile_id=profile_id, report_type=report_type, date_range=(start_date, end_date))
+        return SimpleNamespace(report_type=report_type, report_id=report_id, profile_id=profile_id,
+                               start_date=start_date, end_date=end_date, status="pending")
+
+    async def lock(receipt, _account):
+        return receipt
+
+    service._request_advertising_receipt = request
+    service._lock_advertising_receipt = lock
+    service._newer_advertising_days = AsyncMock(return_value=set())
+
+
 def _prepare(service, monkeypatch, client=None):
     """Stub the client factory, campaign upsert, and campaign-id map."""
     if client is None:
         client = SimpleNamespace(list_campaigns=lambda _p: [], close=lambda: None)
+    _stub_receipt_storage(service)
     monkeypatch.setattr(
         service, "_create_advertising_api_client", lambda *_a, **_k: (client, "profile-1")
     )
@@ -152,12 +168,12 @@ async def test_sync_advertising_tolerates_partial_failures_and_defaults_window(m
     client = SimpleNamespace(
         list_campaigns=lambda _p: [],
         request_report=request_report,
-        download_report=lambda **_: [],
+        download_report_if_ready=lambda **_: [],
         close=lambda: None,
     )
     _prepare(service, monkeypatch, client=client)
 
-    async def fake_process_campaign(_rt, _rows, _account, _map):
+    async def fake_process_campaign(_rt, _rows, _account, _map, **kwargs):
         return 3
 
     monkeypatch.setattr(service, "_process_campaign_report", fake_process_campaign)
@@ -184,7 +200,7 @@ async def test_brands_keywords_and_display_products_import_and_restate_from_nati
     }
     client = SimpleNamespace(
         request_report=lambda **kwargs: kwargs["report_type"],
-        download_report=lambda **kwargs: reports[kwargs["report_id"]],
+        download_report_if_ready=lambda **kwargs: reports[kwargs["report_id"]],
     )
     account = _account()
     with create_engine("sqlite://").begin() as conn:
@@ -215,8 +231,9 @@ async def test_brands_keywords_and_display_products_import_and_restate_from_nati
             return key
 
         service = DataExtractionService(SimpleNamespace(
-            execute=AsyncMock(side_effect=conn.execute), begin_nested=nested, get_bind=lambda: conn,
+            execute=AsyncMock(side_effect=conn.execute), flush=AsyncMock(), begin_nested=nested, get_bind=lambda: conn,
         ))
+        _stub_receipt_storage(service)
         service._upsert_advertising_campaign = AsyncMock(side_effect=make_campaign)
         campaigns = {}
         args = (client, "profile", account, campaigns, day, day, list(reports))

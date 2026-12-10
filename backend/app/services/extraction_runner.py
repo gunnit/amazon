@@ -1143,6 +1143,37 @@ async def _with_account(account_id: UUID, session_factory, runner) -> int:
             return 0
 
 
+async def list_pending_advertising_account_ids(db: AsyncSession) -> List[UUID]:
+    from app.config import settings
+    from app.models.advertising import AdvertisingReportRequest
+
+    profile = func.coalesce(func.nullif(AmazonAccount.advertising_profile_id, ""), settings.AMAZON_ADS_PROFILE_ID)
+    pending = select(AdvertisingReportRequest.id).where(
+        AdvertisingReportRequest.account_id == AmazonAccount.id,
+        AdvertisingReportRequest.profile_id == profile,
+        AdvertisingReportRequest.status == "pending",
+    ).exists()
+    return list(await db.scalars(select(AmazonAccount.id).where(
+        AmazonAccount.is_active.is_(True),
+        AmazonAccount.advertising_refresh_token_encrypted != "",
+        pending,
+    )))
+
+
+def run_pending_advertising_reports() -> dict:
+    """Collect delayed reports from Amazon for active accounts with outstanding requests."""
+
+    async def resume(db, account):
+        service = DataExtractionService(db)
+        organization = await service._load_organization(account)
+        return await service.resume_advertising_reports(account, organization)
+
+    async def resume_one(account_id, session_factory):
+        return await _with_account(account_id, session_factory, resume)
+
+    return _run_per_account_job("Advertising report recovery", resume_one, list_pending_advertising_account_ids)
+
+
 async def _sync_economics_one(account_id: UUID, session_factory) -> int:
     from app.services.economics_service import EconomicsService
 

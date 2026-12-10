@@ -3,11 +3,33 @@ from __future__ import annotations
 import uuid
 from datetime import datetime, date
 from decimal import Decimal
-from sqlalchemy import String, Integer, ForeignKey, DateTime, Date, Numeric, UniqueConstraint
+from sqlalchemy import String, Integer, ForeignKey, DateTime, Date, Index, Numeric, UniqueConstraint, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.dialects.postgresql import UUID
 
 from app.db.base import Base
+
+
+class AdvertisingReportRequest(Base):
+    """Amazon report receipt retained through processing and later overlapping revisions."""
+    __tablename__ = "advertising_report_requests"
+    __table_args__ = (
+        UniqueConstraint("account_id", "profile_id", "report_id", name="uq_ads_request_provider_id"),
+        Index("ix_ads_requests_resume", "status", "account_id", "last_checked_at"),
+        Index("ix_ads_requests_window", "account_id", "profile_id", "report_type", "start_date", "end_date"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    account_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("amazon_accounts.id", ondelete="CASCADE"))
+    profile_id: Mapped[str] = mapped_column(String(100))
+    report_type: Mapped[str] = mapped_column(String(80))
+    start_date: Mapped[date] = mapped_column(Date)
+    end_date: Mapped[date] = mapped_column(Date)
+    report_id: Mapped[str] = mapped_column(String(128))
+    requested_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    status: Mapped[str] = mapped_column(String(12), server_default="pending")
+    last_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_error_code: Mapped[str | None] = mapped_column(String(80))
 
 
 class AdvertisingCampaign(Base):
