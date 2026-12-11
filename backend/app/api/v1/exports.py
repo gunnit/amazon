@@ -959,24 +959,19 @@ async def export_to_powerpoint(
                 )
 
     # Inventory — latest snapshot in scope, otherwise an empty-state line.
-    inventory_rows: list = []
-    snapshot_date = None
-    if scoped_account_ids:
-        snapshot_date = await export_service._latest_snapshot_date(scoped_account_ids)
-        if snapshot_date is not None:
-            inventory_rows = await export_service._inventory_snapshot_rows(
-                scoped_account_ids, snapshot_date, language
-            )
-    inventory_sorted = sorted(inventory_rows, key=lambda r: r["total_available"])[:15]
+    inventory_rows = await export_service._inventory_snapshot_rows(scoped_account_ids, None, language)
+    snapshot_dates = ", ".join(sorted({row["snapshot_date"].isoformat() for row in inventory_rows}))
+    inventory_sorted = sorted((row for row in inventory_rows if row["total_available"] is not None),
+                              key=lambda row: row["total_available"])[:15]
     # The snapshot is always the latest one, never the report period, and the
     # table is the 15 lowest-availability ASINs — say both instead of implying
     # the period's stock and a complete list.
     inventory_subtitle = (
         L(
-            f"Snapshot as of {snapshot_date.isoformat()} · 15 lowest-availability ASINs · {scope_label}",
-            f"Snapshot al {snapshot_date.isoformat()} · 15 ASIN con minore disponibilità · {scope_label}",
+            f"Snapshot dates {snapshot_dates} · 15 lowest reported quantities · {scope_label}",
+            f"Date snapshot {snapshot_dates} · 15 quantità disponibili più basse dichiarate · {scope_label}",
         )
-        if snapshot_date is not None
+        if snapshot_dates
         else scope_subtitle
     )
     builder.section_slide(
@@ -994,14 +989,14 @@ async def export_to_powerpoint(
                 r["asin"],
                 (r["title"] or r["asin"])[:36],
                 format_int_eu(r["total_available"]),
-                format_int_eu(r["inbound_total"]),
+                format_int_eu(r["inbound_total"]) if r["inbound_total"] is not None else "—",
                 r["stock_status"],
             )
             for r in inventory_sorted
         ],
         empty_message=L(
-            "No inventory snapshot available for the selected scope.",
-            "Nessuno snapshot inventario disponibile per l'ambito selezionato.",
+            "No reported available stock for the selected scope.",
+            "Disponibilità non dichiarata per l'ambito selezionato.",
         ),
         right_align_from=2,
     )

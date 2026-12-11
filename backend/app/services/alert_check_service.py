@@ -215,6 +215,7 @@ async def _resolve_missing_alerts(db, rule, event_kinds, hold_keys):
 async def _evaluate_low_stock(db, rule):
     from app.models.amazon_account import AmazonAccount
     from app.models.inventory import InventoryData
+    from app.services.inventory_metrics import available_inventory_expr, latest_inventory_dates
 
     threshold = int(rule.conditions.get("threshold", 10))
     recovery_buffer = max(int(rule.conditions.get("recovery_buffer", 2)), 0)
@@ -223,31 +224,27 @@ async def _evaluate_low_stock(db, rule):
     if not account_ids:
         return 0
 
-    latest_date_q = select(func.max(InventoryData.snapshot_date)).where(
-        InventoryData.account_id.in_(account_ids)
-    )
-    result = await db.execute(latest_date_q)
-    latest_date = result.scalar_one_or_none()
-    if not latest_date:
-        return 0
-
-    query = select(InventoryData, AmazonAccount.account_name).join(
+    latest = latest_inventory_dates(account_ids)
+    query = select(InventoryData, AmazonAccount.account_name, available_inventory_expr()).join(
         AmazonAccount, AmazonAccount.id == InventoryData.account_id
-    ).where(
-        InventoryData.snapshot_date == latest_date,
-        InventoryData.account_id.in_(account_ids),
-    )
+    ).join(latest, and_(latest.c.account_id == InventoryData.account_id,
+                        latest.c.snapshot_date == InventoryData.snapshot_date))
     if rule.applies_to_asins:
         query = query.where(InventoryData.asin.in_(rule.applies_to_asins))
 
     result = await db.execute(query)
     items = result.all()
+    if not items:
+        return 0
 
     created_count = 0
     hold_keys = set()
-    for item, account_name in items:
-        quantity = int(item.afn_fulfillable_quantity or 0)
+    for item, account_name, quantity in items:
         dedup_key = _build_dedup_key("low_stock", account_id=item.account_id, asin=item.asin)
+        if quantity is None:
+            # An unknown reading cannot confirm either a new incident or recovery.
+            hold_keys.add(dedup_key)
+            continue
         if quantity < threshold + recovery_buffer:
             hold_keys.add(dedup_key)
         if quantity >= threshold:
@@ -270,7 +267,7 @@ async def _evaluate_low_stock(db, rule):
                 "threshold": threshold,
                 "recovery_buffer": recovery_buffer,
                 "units": quantity,
-                "snapshot_date": latest_date,
+                "snapshot_date": item.snapshot_date,
                 "recommended_action": "Rifornisci o verifica le spedizioni in entrata prima che il prodotto vada esaurito.",
             },
         )

@@ -2166,7 +2166,7 @@ function AdsVsOrganicTab({
 // ── Inventario: reports inventory ─────────────────────────────────────────────
 
 function InventarioTab({ active, accountIds }: TabProps) {
-  const { t } = useTranslation()
+  const { t, language } = useTranslation()
   const { reportsLowStockOnly } = useFilterStore()
 
   const { data: inventoryData = [], isLoading: inventoryLoading } = useQuery<InventoryReportItem[]>({
@@ -2188,6 +2188,14 @@ function InventarioTab({ active, accountIds }: TabProps) {
     accountIds.length > 0
       ? inventoryAccounts.filter((account) => accountIds.includes(account.id))
       : inventoryAccounts
+  const inventoryAccountMap = new Map(scopedInventoryAccounts.map((account) => [account.id, account]))
+  const stockAmount = (primary: number | null, secondary: number | null, type?: string, unverified?: boolean) => {
+    if (unverified) return t('reports.stockUnverified')
+    if (primary == null) return t('comparison.valueNotAvailable')
+    if (type === 'vendor') return formatNumber(primary)
+    if (type === 'seller' && secondary != null) return formatNumber(primary + secondary)
+    return t('comparison.valueNotAvailable')
+  }
   const inventoryErrorAccounts = scopedInventoryAccounts.filter(
     (account) =>
       account.sync_error_message &&
@@ -2237,23 +2245,32 @@ function InventarioTab({ active, accountIds }: TabProps) {
                 <tr className="border-b">
                   <th className="text-left py-3 px-4 font-medium">{t('reports.asin')}</th>
                   <th className="text-left py-3 px-4 font-medium">{t('reports.product')}</th>
+                  {scopedInventoryAccounts.length > 1 && <th className="text-left py-3 px-4 font-medium">{t('accounts.accountName')}</th>}
+                  <th className="text-left py-3 px-4 font-medium">{t('reports.date')}</th>
                   <th className="text-right py-3 px-4 font-medium">{t('reports.onHand')}</th>
                   <th className="text-right py-3 px-4 font-medium">{t('reports.inbound')}</th>
                 </tr>
               </thead>
               <tbody>
-                {inventoryData.map((item) => (
-                  <tr key={`${item.snapshot_date}-${item.asin}`} className="border-b last:border-0">
-                    <td className="py-3 px-4 font-mono text-sm">{item.asin}</td>
-                    <td className="py-3 px-4">{item.title || item.sku || '-'}</td>
-                    <td className="py-3 px-4 text-right">
-                      {formatNumber(item.afn_fulfillable_quantity + item.mfn_fulfillable_quantity)}
-                    </td>
-                    <td className="py-3 px-4 text-right">
-                      {formatNumber(item.afn_inbound_working_quantity + item.afn_inbound_shipped_quantity)}
-                    </td>
-                  </tr>
-                ))}
+                {inventoryData.map((item) => {
+                  const account = inventoryAccountMap.get(item.account_id)
+                  return (
+                    <tr key={item.id} className="border-b last:border-0">
+                      <td className="py-3 px-4 font-mono text-sm">{item.asin}</td>
+                      <td className="py-3 px-4">{item.title || item.sku || '-'}</td>
+                      {scopedInventoryAccounts.length > 1 && <td className="py-3 px-4">{account?.account_name ?? '—'}</td>}
+                      <td className="py-3 px-4">{formatPeriodLabel(item.snapshot_date, 'day', language)}</td>
+                      <td className="py-3 px-4 text-right">
+                        {stockAmount(item.afn_fulfillable_quantity, item.mfn_fulfillable_quantity, account?.account_type,
+                          item.unverified_fields?.includes('afn_fulfillable_quantity'))}
+                      </td>
+                      <td className="py-3 px-4 text-right">
+                        {stockAmount(item.afn_inbound_working_quantity, item.afn_inbound_shipped_quantity, account?.account_type,
+                          item.unverified_fields?.includes('afn_inbound_working_quantity'))}
+                      </td>
+                    </tr>
+                  )
+                })}
               </tbody>
             </table>
           </div>

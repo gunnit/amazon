@@ -616,6 +616,7 @@ const it: Record<string, string> = {
   'progress.failed': 'Non riuscito',
   'progress.generationFailed': 'Generazione non riuscita',
   'reports.onHand': 'Disponibile',
+  'reports.stockUnverified': 'Non verificato',
   'reports.inbound': 'In arrivo',
   'reports.noLowStock': 'Nessun articolo a scorta bassa trovato',
   'reports.noInventory': "Collega un account e sincronizza per visualizzare i dati dell'inventario",

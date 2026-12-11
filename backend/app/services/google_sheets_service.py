@@ -19,6 +19,7 @@ from app.config import settings
 from app.core.security import decrypt_value, encrypt_value
 from app.models.advertising import AdvertisingCampaign, AdvertisingMetrics
 from app.models.amazon_account import AccountType, AmazonAccount
+from app.services.inventory_metrics import inventory_quantity, latest_inventory_dates
 from app.models.forecast import Forecast
 from app.models.google_sheets import (
     GoogleSheetsConnection,
@@ -121,7 +122,9 @@ def _quote_sheet_title(sheet_title: str) -> str:
     return "'" + sheet_title.replace("'", "''") + "'"
 
 
-def _status_from_total(total_quantity: int) -> str:
+def _status_from_total(total_quantity: int | None) -> str:
+    if total_quantity is None:
+        return "Not reported"
     if total_quantity <= 0:
         return "Out of Stock"
     if total_quantity < LOW_STOCK_THRESHOLD:
@@ -1148,61 +1151,58 @@ class GoogleSheetsService:
         account_id_query,
         end_date: date,
     ) -> dict[str, Any]:
-        snapshot_result = await self.db.execute(
-            select(func.max(InventoryData.snapshot_date)).where(
-                InventoryData.account_id.in_(account_id_query),
-                InventoryData.snapshot_date <= end_date,
+        snapshots = latest_inventory_dates(account_id_query, as_of=end_date)
+        rows = []
+        result = await self.db.execute(
+            select(
+                InventoryData.snapshot_date,
+                InventoryData.asin,
+                InventoryData.sku,
+                Product.title,
+                AmazonAccount.account_type,
+                AmazonAccount.account_name,
+                InventoryData.afn_fulfillable_quantity,
+                InventoryData.afn_inbound_working_quantity,
+                InventoryData.afn_inbound_shipped_quantity,
+                InventoryData.afn_reserved_quantity,
+                InventoryData.afn_total_quantity,
+                InventoryData.mfn_fulfillable_quantity,
             )
+            .select_from(InventoryData)
+            .join(AmazonAccount, AmazonAccount.id == InventoryData.account_id)
+            .join(snapshots, and_(snapshots.c.account_id == InventoryData.account_id,
+                                  snapshots.c.snapshot_date == InventoryData.snapshot_date))
+            .outerjoin(
+                Product,
+                and_(
+                    Product.account_id == InventoryData.account_id,
+                    Product.asin == InventoryData.asin,
+                ),
+            )
+            .order_by(InventoryData.asin)
         )
-        snapshot_date = snapshot_result.scalar_one_or_none()
-        rows: list[dict[str, Any]] = []
-        if snapshot_date:
-            result = await self.db.execute(
-                select(
-                    InventoryData.snapshot_date,
-                    InventoryData.asin,
-                    InventoryData.sku,
-                    func.max(Product.title).label("title"),
-                    InventoryData.afn_fulfillable_quantity,
-                    InventoryData.afn_inbound_working_quantity,
-                    InventoryData.afn_inbound_shipped_quantity,
-                    InventoryData.afn_reserved_quantity,
-                    InventoryData.afn_total_quantity,
-                    InventoryData.mfn_fulfillable_quantity,
-                )
-                .select_from(InventoryData)
-                .outerjoin(
-                    Product,
-                    and_(
-                        Product.account_id == InventoryData.account_id,
-                        Product.asin == InventoryData.asin,
-                    ),
-                )
-                .where(
-                    InventoryData.account_id.in_(account_id_query),
-                    InventoryData.snapshot_date == snapshot_date,
-                )
-                .order_by(InventoryData.asin)
+        for row in result.all():
+            inbound = inventory_quantity(row.account_type, row.afn_inbound_working_quantity, row.afn_inbound_shipped_quantity)
+            total = inventory_quantity(row.account_type, row.afn_total_quantity, row.mfn_fulfillable_quantity)
+            available = inventory_quantity(row.account_type, row.afn_fulfillable_quantity, row.mfn_fulfillable_quantity)
+            rows.append(
+                {
+                    "Snapshot Date": row.snapshot_date,
+                    "Account": row.account_name,
+                    "ASIN": row.asin,
+                    "SKU": row.sku or "",
+                    "Title": row.title or "",
+                    "FBA Qty": row.afn_fulfillable_quantity,
+                    "Inbound": inbound,
+                    "Reserved": row.afn_reserved_quantity,
+                    "Total": total,
+                    "MFN Qty": row.mfn_fulfillable_quantity,
+                    "Status": _status_from_total(available),
+                }
             )
-            for row in result.all():
-                inbound = int(row.afn_inbound_working_quantity or 0) + int(row.afn_inbound_shipped_quantity or 0)
-                total = int(row.afn_total_quantity or 0) + int(row.mfn_fulfillable_quantity or 0)
-                rows.append(
-                    {
-                        "Snapshot Date": row.snapshot_date,
-                        "ASIN": row.asin,
-                        "SKU": row.sku or "",
-                        "Title": row.title or "",
-                        "FBA Qty": int(row.afn_fulfillable_quantity or 0),
-                        "Inbound": inbound,
-                        "Reserved": int(row.afn_reserved_quantity or 0),
-                        "Total": total,
-                        "MFN Qty": int(row.mfn_fulfillable_quantity or 0),
-                        "Status": _status_from_total(total),
-                    }
-                )
         headers = [
             "Snapshot Date",
+            "Account",
             "ASIN",
             "SKU",
             "Title",

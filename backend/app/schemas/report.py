@@ -54,12 +54,13 @@ class InventoryDataResponse(BaseModel):
     title: Optional[str] = None
     sku: Optional[str]
     fnsku: Optional[str]
-    afn_fulfillable_quantity: int
-    afn_inbound_working_quantity: int
-    afn_inbound_shipped_quantity: int
-    afn_reserved_quantity: int
-    afn_total_quantity: int
-    mfn_fulfillable_quantity: int
+    afn_fulfillable_quantity: int | None
+    afn_inbound_working_quantity: int | None
+    afn_inbound_shipped_quantity: int | None
+    afn_reserved_quantity: int | None
+    afn_total_quantity: int | None
+    mfn_fulfillable_quantity: int | None
+    unverified_fields: list[str] = Field(default_factory=list)
 
     class Config:
         from_attributes = True
