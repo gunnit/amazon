@@ -160,14 +160,17 @@ async def return_period_metrics(db, account_ids, start_date, end_date, *, asin=N
 
     # Aggregate order lines and Retail observations at the same account/day grain.
     # This prevents a Seller with order items from displacing other accounts' units.
+    # Vendor sell-through units are always SOURCING. MANUFACTURING returns
+    # have a different distributor population, even when both counts are zero.
+    comparable_days = {key for key in verified if source_sets[key] <= {"seller_returns", "vendor_sourcing"}}
     return await _add_unit_denominators(db, result, accounts, selected, scope, brand, category,
-                                        start_date, end_date, expected_days, verified, known_asins,
-                                        {key for key, (total, _) in account_totals.items() if total == 0},
+                                        start_date, end_date, expected_days, comparable_days, known_asins,
+                                        {key for key, pair in account_totals.items() if pair == (0, "vendor_sourcing")},
                                         {r[2] for r in event_rows if r[2]})
 
 
 async def _add_unit_denominators(db, result, accounts, selected, scope, brand, category,
-                                 start_date, end_date, expected_days, verified, known_asins, zero_days, event_asins):
+                                 start_date, end_date, expected_days, comparable_days, known_asins, zero_days, event_asins):
     product_scope = scope if selected is not None else event_asins
     seller_ids = [aid for aid, a in accounts.items() if a.account_type == AccountType.SELLER]
     order_day = cast(func.timezone("UTC", Order.purchase_date), Date)
@@ -237,14 +240,17 @@ async def _add_unit_denominators(db, result, accounts, selected, scope, brand, c
             result.daily_units[day] = result.daily_units.get(day, 0) + count
     result.total_units = sum(result.daily_units.values())
     result.denominator_sources = sorted(bases)
-    if result.coverage == "full" and verified <= unit_keys and result.total_units:
+    if result.coverage == "full" and len(comparable_days & unit_keys) == len(accounts) * expected_days and result.total_units:
         result.return_rate = round(100 * result.total_returns / result.total_units, 4)
     for day in result.daily_returns:
-        if all((aid, day) in verified and (aid, day) in unit_keys for aid in accounts):
+        if all((aid, day) in comparable_days and (aid, day) in unit_keys for aid in accounts):
             result.rate_days.add(day)
     if expected_days:
         measured_days = Counter()
         for key, products in exact_asin_units.items():
-            measured_days.update(products if key in zero_days else products.intersection(known_asins.get(key, {})))
+            if key in zero_days:
+                measured_days.update(products)
+            else:
+                measured_days.update(p for p in products if known_asins.get(key, {}).get(p) == "vendor_sourcing")
         result.rate_asins = {product for product, count in measured_days.items() if count == len(accounts) * expected_days}
     return result

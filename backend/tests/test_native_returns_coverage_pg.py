@@ -99,11 +99,11 @@ async def test_valid_return_zero_stays_separate_from_unreported_asin_and_stale_a
     await db.flush()
     report = await analyze(scope, [vendor])
     assert report.summary.total_returns == 0 and report.summary.coverage == "full"
-    assert report.summary.return_rate == 0 and report.summary.sources == ["vendor_manufacturing"]
+    assert report.summary.return_rate is None and report.summary.sources == ["vendor_manufacturing"]
     assert report.top_asins_by_returns == [] and report.reason_breakdown == []
     by_asin = await analyze(scope, [vendor], "ITEM")
     assert by_asin.summary.total_returns == 0 and by_asin.summary.coverage == "full"
-    assert by_asin.summary.sources == ["vendor_manufacturing"] and by_asin.summary.return_rate == 0
+    assert by_asin.summary.sources == ["vendor_manufacturing"] and by_asin.summary.return_rate is None
     no_units = await analyze(scope, [vendor], "UNLISTED")
     assert no_units.summary.total_returns == 0 and no_units.summary.return_rate is None
     db.add(receipt("newdetail", stamp + timedelta(hours=2), {}, {str(DAY): ["ITEM"]}))
@@ -154,3 +154,24 @@ async def test_asin_rate_includes_a_second_day_with_confirmed_account_zero(scope
     response = await get_returns_analysis(None, org, db, vendor.id, None, DAY, day2, None, 10, "en")
     assert response.summary.return_rate == 10.0
     assert response.top_asins_by_returns[0].return_rate == 10.0
+
+async def test_manufacturing_returns_never_use_a_sourcing_shipped_denominator(scope):
+    from app.models.vendor_sales_report import VendorSalesReportRequest as Receipt
+
+    db, _, accounts = scope
+    vendor, _, other_vendor = accounts
+    for account, view, quantity in [(vendor, "MANUFACTURING", 4), (other_vendor, "SOURCING", 0)]:
+        db.add(Receipt(account_id=account.id, marketplace_id=account.marketplace_id, report_id=view,
+                       report_period="DAY", distributor_view=view, sourcing_only=view == "SOURCING",
+                       start_date=DAY, end_date=DAY, status="completed", applied_dates=[str(DAY)],
+                       applied_return_totals={str(DAY): quantity}, applied_returns={str(DAY): ["ITEM"]}))
+    db.add_all([SalesData(account_id=other_vendor.id, date=DAY, asin="ITEM", shipped_units=15),
+                SalesData(account_id=other_vendor.id, date=DAY, asin="__DAILY_TOTAL__", shipped_units=15)])
+    await db.flush()
+    mixed = await analyze(scope, [vendor, other_vendor])
+    assert mixed.summary.coverage == "full" and mixed.summary.total_returns == 4
+    assert mixed.summary.total_ordered_units == 50 and mixed.summary.return_rate is None
+    assert set(mixed.summary.sources) == {"vendor_manufacturing", "vendor_sourcing"}
+    assert mixed.return_rate_over_time[0].return_rate is None and mixed.top_asins_by_returns[0].return_rate is None
+    sourcing = await analyze(scope, [other_vendor], "ITEM")
+    assert sourcing.summary.return_rate == 0.0 and sourcing.summary.return_rate_available
