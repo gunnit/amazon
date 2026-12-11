@@ -77,6 +77,14 @@ async def test_daily_report_replaces_estimates_and_survives_order_refresh():
             assert page.items[0].avg_price == Decimal("25.58")
             assert page.items[1].avg_price is None
             assert page.exact_seller_accounts == 1
+            from app.services.export_service import ExportService
+            exports = ExportService(db)
+            products = await exports._sales_product_rows([account.id], day, next_day)
+            assert {p["asin"]: (p["units"], p["revenue"], p["orders"]) for p in products} == {
+                "B0TEST0001": (43, 1100, 23), "B0UNSOLD01": (0, 0, 0),
+            }
+            categories = await exports._sales_category_rows([account.id], day, next_day)
+            assert [(r["units"], r["revenue"], r["orders"]) for r in categories] == [(43, 1100, 23)]
             for report_day, count in [(day, 41), (next_day, 4)]:
                 sales = {"unitsOrdered": count, "totalOrderItems": count,
                          "orderedProductSales": {"amount": 20 * count, "currencyCode": "EUR"}}
@@ -148,6 +156,7 @@ async def test_performance_currency_scope_and_top_rankings():
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(not os.getenv("TEST_DATABASE_URL"), reason="requires PostgreSQL")
+@pytest.mark.usefixtures("immediate_vendor_documents")
 async def test_two_vendor_views_replace_only_valid_source_days():
     from datetime import timedelta
 

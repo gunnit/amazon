@@ -1,0 +1,199 @@
+"""Durable delivery of official Vendor Sales documents."""
+import asyncio
+from datetime import datetime, timedelta, timezone
+
+from sqlalchemy import or_, select, update
+
+from app.config import settings
+from app.core.exceptions import AmazonAPIError
+from app.models.amazon_account import AccountType, AmazonAccount
+from app.models.vendor_sales_report import VendorSalesReportRequest as Receipt
+from app.services.data_extraction import _requires_sourcing_view
+
+
+def _now():
+    return datetime.now(timezone.utc)
+
+
+def _error_code(error):
+    if _requires_sourcing_view(error):
+        return "VENDOR_SOURCING_ONLY"
+    if "requested marketplaceid did not match the marketplace associated with the selling partner account" in str(error).casefold():
+        return "VENDOR_MARKETPLACE_MISMATCH"
+    code = str(error.error_code or "")
+    if code.casefold().replace("_", "") in {"404", "notfound", "resourcenotfound", "resourcenotfoundexception"}:
+        return "REPORT_NOT_FOUND"
+    return code or "VENDOR_REPORT_UNAVAILABLE"
+
+
+class VendorSalesReceipts:
+    def __init__(self, service):
+        self.service = service
+        self.db = service.db
+
+    async def _lock_market(self, account, marketplace):
+        # Serialize submissions and imports per account. Do not retain this lock while polling Amazon.
+        actual = (await self.db.execute(select(AmazonAccount.marketplace_id, AmazonAccount.sp_api_refresh_token_encrypted).where(
+            AmazonAccount.id == account.id, AmazonAccount.is_active.is_(True),
+            AmazonAccount.account_type == AccountType.VENDOR,
+        ).with_for_update())).one_or_none()
+        if (not actual or actual.marketplace_id != marketplace or not actual.sp_api_refresh_token_encrypted
+                or actual.sp_api_refresh_token_encrypted != account.sp_api_refresh_token_encrypted):
+            await self.db.commit()
+            raise AmazonAPIError("Vendor account or marketplace changed", error_code="VENDOR_MARKETPLACE_MISMATCH")
+
+    async def _register(self, client, account, start, end, view, sourcing_only=False, *, only_if_missing=False):
+        if client.marketplace.marketplace_id != account.marketplace_id:
+            raise AmazonAPIError("SP-API client marketplace differs from the Vendor account", error_code="VENDOR_MARKETPLACE_MISMATCH")
+        await self._lock_market(account, account.marketplace_id)
+        now = _now()
+        scope = (Receipt.account_id == account.id, Receipt.marketplace_id == account.marketplace_id,
+                 Receipt.start_date == start, Receipt.end_date == end, Receipt.report_period == "DAY",
+                 Receipt.distributor_view == view)
+        query = select(Receipt).where(*scope)
+        if not only_if_missing:
+            today = now.replace(hour=0, minute=0, second=0, microsecond=0)
+            query = query.where(or_(
+                Receipt.status == "pending",
+                (Receipt.requested_at >= today) & (
+                    ((Receipt.status == "completed") & Receipt.last_error_code.is_(None)) |
+                    ((Receipt.status == "failed") & (Receipt.last_error_code == "VENDOR_SOURCING_ONLY"))
+                ),
+            ))
+        existing = (await self.db.scalars(query.order_by(Receipt.requested_at.desc(), Receipt.id.desc()).limit(1))).first()
+        if existing is None:
+            try:
+                rid = client.request_vendor_sales_report(start, end, view)
+            except Exception:
+                await self.db.commit()  # release the account lock before handling the provider response
+                raise
+            existing = Receipt(account_id=account.id, marketplace_id=account.marketplace_id, start_date=start,
+                               end_date=end, distributor_view=view, report_period="DAY", report_id=rid,
+                               requested_at=now, sourcing_only=sourcing_only)
+            self.db.add(existing)
+        elif sourcing_only and existing.status == "pending":
+            existing.sourcing_only = True
+        await self.db.commit()
+        return existing
+
+    async def _mark_error(self, receipt_id, lease, code, terminal=False):
+        values = {"last_error_code": code, "last_checked_at": _now()}
+        if terminal:
+            values["status"] = "failed"
+        await self.db.execute(update(Receipt).where(Receipt.id == receipt_id, Receipt.status == "pending",
+                                                    Receipt.poll_lease_until == lease).values(**values))
+        await self.db.commit()
+
+    async def _read(self, client, receipt):
+        if client.marketplace.marketplace_id != receipt.marketplace_id:
+            raise AmazonAPIError("SP-API client marketplace differs from the Vendor request", error_code="VENDOR_MARKETPLACE_MISMATCH")
+        if receipt.status == "failed":
+            raise AmazonAPIError("Vendor Sales request previously failed", error_code=receipt.last_error_code)
+        now = _now()
+        lease = now + timedelta(minutes=5)
+        if receipt.status == "pending":
+            claimed = await self.db.scalar(update(Receipt).where(
+                Receipt.id == receipt.id, Receipt.status == "pending",
+                or_(Receipt.poll_lease_until.is_(None), Receipt.poll_lease_until <= now),
+            ).values(last_checked_at=now, poll_lease_until=lease).returning(Receipt.id)
+              .execution_options(synchronize_session=False))
+            await self.db.commit()
+            if claimed is None:
+                return None
+        try:
+            result = client.check_vendor_sales_report(receipt.report_id, receipt.start_date, receipt.end_date,
+                                                     receipt.distributor_view)
+        except AmazonAPIError as exc:
+            code = _error_code(exc)
+            await self._mark_error(receipt.id, lease, code, terminal=code in {
+                "VENDOR_SOURCING_ONLY", "VENDOR_MARKETPLACE_MISMATCH", "REPORT_FATAL", "REPORT_CANCELLED",
+                "REPORT_SCOPE_MISMATCH", "REPORT_STATUS_INVALID", "REPORT_DOCUMENT_INVALID", "REPORT_NOT_FOUND",
+            })
+            raise AmazonAPIError("Vendor Sales report unavailable", error_code=code) from exc
+        finally:
+            await self.db.execute(update(Receipt).where(Receipt.id == receipt.id, Receipt.poll_lease_until == lease)
+                                  .values(poll_lease_until=None).execution_options(synchronize_session=False))
+            await self.db.commit()
+        return (receipt, *result) if result is not None else None
+
+    async def load(self, client, account, start, end, view, wait, sourcing_only):
+        receipt = await self._register(client, account, start, end, view, sourcing_only)
+        # Persist the companion request even if MANUFACTURING outlasts this pass.
+        if view == "MANUFACTURING" and receipt.status != "failed":
+            await self._register(client, account, start, end, "SOURCING")
+        attempts = settings.SP_API_REPORT_POLL_MAX_ATTEMPTS if wait else 1
+        for attempt in range(attempts):
+            if attempt:
+                await asyncio.sleep(settings.SP_API_REPORT_POLL_INTERVAL_SECONDS)
+            result = await self._read(client, receipt)
+            if result is not None:
+                return result
+        raise AmazonAPIError("Vendor Sales request queued for recovery", error_code="VENDOR_REPORT_PENDING")
+
+    async def lock_snapshot(self, account, receipt, created):
+        expected = (receipt.report_id, receipt.report_period, receipt.start_date, receipt.end_date, receipt.distributor_view)
+        await self._lock_market(account, receipt.marketplace_id)
+        current = (await self.db.scalars(select(Receipt).where(Receipt.id == receipt.id,
+            Receipt.account_id == account.id, Receipt.marketplace_id == account.marketplace_id
+        ).with_for_update().execution_options(populate_existing=True))).one()
+        scope = (current.report_id, current.report_period, current.start_date, current.end_date, current.distributor_view)
+        if scope != expected:
+            raise AmazonAPIError("Vendor Sales request scope changed during download", error_code="REPORT_SCOPE_MISMATCH")
+        if current.status != "pending":
+            return None, set(), set()
+        current.requested_at = created
+        newer = (await self.db.execute(select(Receipt.distributor_view, Receipt.applied_dates, Receipt.applied_returns).where(
+            Receipt.account_id == current.account_id, Receipt.marketplace_id == current.marketplace_id,
+            Receipt.report_period == current.report_period,
+            Receipt.status == "completed", Receipt.id != current.id, Receipt.requested_at >= created,
+            Receipt.start_date <= current.end_date, Receipt.end_date >= current.start_date,
+        ))).all()
+        protected_days = {day for view, days, _ in newer if view == current.distributor_view for day in days}
+        protected_returns = {(day, asin) for _, _, returns in newer for day, asins in returns.items() for asin in asins}
+        return current, protected_days, protected_returns
+
+    async def _sourcing_policy(self, receipt):
+        if receipt.distributor_view != "SOURCING" or receipt.sourcing_only:
+            return receipt.sourcing_only
+        manufacturing = (await self.db.scalars(select(Receipt).where(
+            Receipt.account_id == receipt.account_id, Receipt.marketplace_id == receipt.marketplace_id,
+            Receipt.distributor_view == "MANUFACTURING", Receipt.report_period == receipt.report_period,
+            Receipt.start_date == receipt.start_date, Receipt.end_date == receipt.end_date,
+        ).order_by(Receipt.requested_at.desc(), Receipt.id.desc()).limit(1))).first()
+        if manufacturing is not None and manufacturing.status == "pending":
+            # The original document's terminal result determines which view owns return counts.
+            return None
+        return manufacturing is not None and manufacturing.last_error_code == "VENDOR_SOURCING_ONLY"
+
+    async def resume(self, account, organization, limit):
+        query = select(Receipt).where(
+            Receipt.account_id == account.id, Receipt.marketplace_id == account.marketplace_id,
+            Receipt.report_period == "DAY", Receipt.status == "pending",
+            or_(Receipt.poll_lease_until.is_(None), Receipt.poll_lease_until <= _now()),
+        ).order_by(Receipt.last_checked_at.nullsfirst(), Receipt.requested_at, Receipt.id).limit(limit)
+        pending = list((await self.db.scalars(query)).all())
+        if not pending:
+            return 0
+        # Credential failures also yield their place in the recovery queue.
+        await self.db.execute(update(Receipt).where(Receipt.id.in_([r.id for r in pending]), Receipt.status == "pending")
+                              .values(last_checked_at=_now()))
+        await self.db.commit()
+        client = self.service._create_sp_api_client(account, organization)
+        count = 0
+        for receipt in pending:
+            try:
+                if receipt.distributor_view == "MANUFACTURING":
+                    await self._register(client, account, receipt.start_date, receipt.end_date, "SOURCING",
+                                         only_if_missing=True)
+                sourcing_only = await self._sourcing_policy(receipt)
+                if sourcing_only is None:
+                    continue
+                result = await self._read(client, receipt)
+                if result is None:
+                    continue
+                inserted, _ = await self.service._store_vendor_sales_documents(
+                    account, receipt.start_date, receipt.end_date, {receipt.distributor_view: result}, sourcing_only)
+                count += inserted
+            except AmazonAPIError:
+                continue
+        return count

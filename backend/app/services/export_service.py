@@ -10,7 +10,7 @@ from decimal import Decimal
 from typing import Any, Literal, Optional
 from uuid import UUID
 
-from sqlalchemy import Date, and_, cast, func, select
+from sqlalchemy import Date, and_, case, cast, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.advertising import AdvertisingCampaign, AdvertisingMetrics
@@ -18,10 +18,11 @@ from app.models.amazon_account import AmazonAccount
 from app.models.inventory import InventoryData
 from app.models.product import Product
 from app.models.sales_data import SalesData
-from app.services.ads_attribution import console_sales, console_units
+from app.services.ads_attribution import complete_sum, console_sales, console_units
 from app.services.catalog_service import _marketplace_currency
 from app.services.data_extraction import DAILY_TOTAL_ASIN
-from app.services.sales_metrics import display_revenue_expr, display_units_expr
+from app.services.sales_metrics import display_revenue_expr, display_units_expr, total_order_items_expr
+from app.services.seller_product_reports import export_product_source
 
 Language = Literal["en", "it"]
 ReportType = Literal["sales", "inventory", "advertising"]
@@ -141,13 +142,24 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "sheet_campaign_performance": "Campaign Performance",
         "sheet_campaign_rollup": "Campaign Rollup",
         "data_sources": "Data Sources",
-        "note_per_asin_totals": "Per-ASIN figures (Product/Category sheets) come from Amazon's by-ASIN report and may differ from the account-level daily total shown above.",
+        "note_per_asin_totals": "Account totals use the reported account-days. ASIN figures use the source indicated on each row and may cover a different period.",
         "no_data_available": "No data available for the selected period.",
         "revenue_confirmed": "Revenue (confirmed sales)",
-        "revenue_by_asin": "Estimated revenue (by ASIN)",
+        "revenue_by_asin": "Revenue by ASIN",
         "skus": "SKUs",
         "source_note_title": "Note on data source",
-        "note_revenue_source": "This sheet shows estimated revenue from Amazon's by-ASIN report. The total can differ from the confirmed-sales total in the Sales Report sheet, which is based on Amazon's daily settled figures.",
+        "note_revenue_source": "The Source column identifies the Amazon report or provisional order data for each row.",
+        "data_source": "Source",
+        "account_days_unit": "reported / expected account-days",
+        "daily_report": "Amazon daily account report",
+        "product_estimate": "Product estimate (daily account report unavailable)",
+        "unreported": "No daily report",
+        "seller_period": "Amazon ASIN period report",
+        "seller_daily": "Amazon daily ASIN report",
+        "seller_provisional": "Seller orders (provisional)",
+        "vendor_shipped": "Vendor shipped sales",
+        "vendor_ordered": "Vendor ordered sales",
+        "combined_reports": "Multiple Amazon reports",
     },
     "it": {
         "section": "Sezione",
@@ -260,13 +272,24 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "sheet_campaign_performance": "Performance Campagne",
         "sheet_campaign_rollup": "Riepilogo Campagne",
         "data_sources": "Fonti Dati",
-        "note_per_asin_totals": "I valori per ASIN (fogli Prodotti/Categoria) provengono dal report per-ASIN di Amazon e possono differire dal totale giornaliero a livello account riportato sopra.",
+        "note_per_asin_totals": "I totali account includono i giorni-account pubblicati. I valori per ASIN usano la fonte indicata per riga e possono coprire un periodo diverso.",
         "no_data_available": "Nessun dato disponibile per il periodo selezionato.",
         "revenue_confirmed": "Fatturato (vendite confermate)",
-        "revenue_by_asin": "Fatturato stimato (per ASIN)",
+        "revenue_by_asin": "Fatturato per ASIN",
         "skus": "SKU",
         "source_note_title": "Nota sulla fonte dei dati",
-        "note_revenue_source": "Questo foglio mostra il fatturato stimato dal report per ASIN di Amazon. Il totale può differire dal fatturato da vendite confermate del foglio Report Vendite, basato sui dati giornalieri liquidati da Amazon.",
+        "note_revenue_source": "La colonna Fonte indica il report Amazon o i dati provvisori degli ordini per ogni riga.",
+        "data_source": "Fonte",
+        "account_days_unit": "giorni-account pubblicati / previsti",
+        "daily_report": "Report giornaliero account Amazon",
+        "product_estimate": "Stima per prodotto (report giornaliero account assente)",
+        "unreported": "Nessun report giornaliero",
+        "seller_period": "Report Amazon per ASIN del periodo",
+        "seller_daily": "Report giornaliero Amazon per ASIN",
+        "seller_provisional": "Ordini Seller (provvisori)",
+        "vendor_shipped": "Vendite spedite Vendor",
+        "vendor_ordered": "Vendite ordinate Vendor",
+        "combined_reports": "Più report Amazon",
     },
 }
 
@@ -709,6 +732,17 @@ class ExportService:
                 )
             )
 
+        def coverage(summary):
+            return f"{summary['reported_account_days']}/{summary['expected_account_days']}"
+
+        summary_rows.append(self._metric_row(
+            lang, "metadata", "report_coverage", coverage(current_summary),
+            coverage(previous_summary) if previous_summary else "", unit_key="account_days_unit",
+        ))
+        for rows in (trend_rows, product_rows, category_rows):
+            for row in rows:
+                row["data_source"] = self._text(lang, row["data_source"])
+
         current_money = current_summary["by_currency"]
         previous_money = previous_summary["by_currency"] if previous_summary else {}
         for currency in sorted(current_money.keys() | previous_money.keys()):
@@ -721,10 +755,10 @@ class ExportService:
         summary_rows.extend([
             self._metric_row(lang, "performance", "units", current_summary["units"],
                              previous_summary["units"] if previous_summary else "",
-                             _percent_change(float(current_summary["units"]), float(previous_summary["units"])) if previous_summary else None, "units_unit"),
+                             _percent_change(current_summary["units"], previous_summary["units"]) if previous_summary else None, "units_unit"),
             self._metric_row(lang, "performance", "orders", current_summary["orders"],
                              previous_summary["orders"] if previous_summary else "",
-                             _percent_change(float(current_summary["orders"]), float(previous_summary["orders"])) if previous_summary else None, "orders_unit"),
+                             _percent_change(current_summary["orders"], previous_summary["orders"]) if previous_summary else None, "orders_unit"),
             self._metric_row(lang, "performance", "units_per_order", current_summary["units_per_order"],
                              previous_summary["units_per_order"] if previous_summary else "",
                              _percent_change(current_summary["units_per_order"], previous_summary["units_per_order"]) if previous_summary else None, "units_unit"),
@@ -738,9 +772,9 @@ class ExportService:
         )
 
         summary_columns = ["section", "metric", "current_value", "previous_value", "change_percent", "unit", "notes"]
-        trend_columns = ["report_date", "revenue", "units", "orders", "average_order_value", "average_selling_price", "units_per_order", "currency"]
-        product_columns = ["account_name", "asin", "skus", "title", "brand", "category", "units", "revenue", "orders", "average_selling_price", "revenue_share", "currency"]
-        category_columns = ["category", "revenue", "units", "orders", "average_order_value", "average_selling_price", "revenue_share", "currency"]
+        trend_columns = ["report_date", "revenue", "units", "orders", "average_order_value", "average_selling_price", "units_per_order", "currency", "data_source"]
+        product_columns = ["account_name", "asin", "skus", "title", "brand", "category", "units", "revenue", "orders", "average_selling_price", "revenue_share", "currency", "data_source"]
+        category_columns = ["category", "revenue", "units", "orders", "average_order_value", "average_selling_price", "revenue_share", "currency", "data_source"]
 
         return {
             "summary_rows": summary_rows,
@@ -1301,24 +1335,18 @@ class ExportService:
 
     async def _sales_summary(self, account_ids: list[UUID], start_date: date, end_date: date) -> dict[str, Any]:
         """Aggregate summary sales metrics from daily total rows."""
+        expected_days = len(set(account_ids)) * max(0, (end_date - start_date).days + 1)
         if not account_ids:
-            return {
-                "by_currency": {},
-                "revenue": None,
-                "units": 0,
-                "orders": 0,
-                "average_order_value": 0.0,
-                "average_selling_price": 0.0,
-                "units_per_order": 0.0,
-                "active_asins": 0,
-            }
+            return dict(by_currency={}, revenue=None, units=None, orders=None, average_order_value=None,
+                        average_selling_price=None, units_per_order=None, active_asins=0,
+                        reported_account_days=0, expected_account_days=expected_days)
 
         totals_query = (
             select(
-                SalesData.currency,
+                SalesData.currency, func.count().label("reported_days"),
                 func.sum(display_revenue_expr()).label("revenue"),
                 func.sum(display_units_expr()).label("units"),
-                func.sum(SalesData.total_order_items).label("orders"),
+                total_order_items_expr().label("orders"),
             )
             .where(
                 SalesData.account_id.in_(account_ids),
@@ -1331,18 +1359,8 @@ class ExportService:
 
         # "Active" must mean sold, not merely present: a catalogued ASIN with zero
         # units all period is not an active ASIN.
-        sold_asins_subq = (
-            select(SalesData.asin)
-            .where(
-                SalesData.account_id.in_(account_ids),
-                SalesData.asin != DAILY_TOTAL_ASIN,
-                SalesData.date >= start_date,
-                SalesData.date <= end_date,
-            )
-            .group_by(SalesData.asin)
-            .having(func.sum(display_units_expr()) > 0)
-            .subquery()
-        )
+        source = (await export_product_source(self.db, account_ids, start_date, end_date)).c
+        sold_asins_subq = select(source.asin).group_by(source.asin).having(func.sum(source.units) > 0).subquery()
         active_asins = (
             await self.db.execute(select(func.count()).select_from(sold_asins_subq))
         ).scalar() or 0
@@ -1353,12 +1371,12 @@ class ExportService:
                 revenue = _as_float(row.revenue)
                 by_currency[row.currency] = {
                     "revenue": _round(revenue),
-                    "average_order_value": _round(_safe_divide(revenue, _as_int(row.orders))),
+                    "average_order_value": _round(revenue / row.orders) if row.orders else None,
                     "average_selling_price": _round(_safe_divide(revenue, _as_int(row.units))),
                 }
         native = next(iter(by_currency.values())) if len(totals) == len(by_currency) == 1 else {}
-        units = sum(_as_int(row.units) for row in totals)
-        orders = sum(_as_int(row.orders) for row in totals)
+        units = sum(_as_int(row.units) for row in totals) if totals else None
+        orders = sum(row.orders for row in totals) if totals and all(row.orders is not None for row in totals) else None
         return {
             "by_currency": by_currency,
             "revenue": native.get("revenue"),
@@ -1366,8 +1384,10 @@ class ExportService:
             "orders": orders,
             "average_order_value": native.get("average_order_value"),
             "average_selling_price": native.get("average_selling_price"),
-            "units_per_order": _round(_safe_divide(units, orders)),
+            "units_per_order": _round(units / orders) if orders else None,
             "active_asins": int(active_asins),
+            "reported_account_days": sum(row.reported_days for row in totals),
+            "expected_account_days": expected_days,
         }
 
     async def _sales_trend_rows(
@@ -1394,51 +1414,46 @@ class ExportService:
                 if use_sentinel
                 else SalesData.asin != DAILY_TOTAL_ASIN
             )
+            if not use_sentinel:
+                marker = SalesData.__table__.alias("account_day")
+                present = select(1).select_from(marker).where(
+                    marker.c.account_id == SalesData.account_id, marker.c.date == SalesData.date,
+                    marker.c.asin == DAILY_TOTAL_ASIN,
+                ).exists()
+                asin_filter = and_(asin_filter, ~present)
             return (
                 select(
                     period_expr.label("report_date"),
                     func.sum(display_revenue_expr()).label("revenue"),
                     func.sum(display_units_expr()).label("units"),
-                    func.sum(SalesData.total_order_items).label("orders"),
+                    total_order_items_expr().label("orders"),
                     SalesData.currency,
                 )
-                .where(
-                    SalesData.account_id.in_(account_ids),
-                    asin_filter,
-                    SalesData.date >= start_date,
-                    SalesData.date <= end_date,
-                )
+                .where(SalesData.account_id.in_(account_ids), asin_filter, SalesData.date.between(start_date, end_date))
                 .group_by(period_expr, SalesData.currency)
-                .order_by(period_expr, SalesData.currency)
             )
 
-        rows = (await self.db.execute(_build_query(True))).all()
-        # Some accounts never received the __DAILY_TOTAL__ sentinel row. Fall back
-        # to summing real per-ASIN rows so the trend still charts.
-        if not rows:
-            rows = (await self.db.execute(_build_query(False))).all()
-
-        by_period = {(row.report_date, row.currency): row for row in rows}
-        currencies = sorted({row.currency for row in rows if row.currency})
-        output: list[dict[str, Any]] = []
+        by_period = defaultdict(list)
+        currencies = set()
+        for sentinel, source in ((True, "daily_report"), (False, "product_estimate")):
+            for row in (await self.db.execute(_build_query(sentinel))).all():
+                by_period[row.report_date, row.currency].append((source, row))
+                currencies.add(row.currency)
+        output = []
         for bucket in _trend_period_buckets(start_date, end_date, group_by):
-            for currency in currencies:
-                row = by_period.get((bucket, currency))
-                revenue = _as_float(row.revenue) if row is not None else 0.0
-                units = _as_int(row.units) if row is not None else 0
-                orders = _as_int(row.orders) if row is not None else 0
-                output.append(
-                    {
-                        "report_date": bucket,
-                        "revenue": _round(revenue),
-                        "units": units,
-                        "orders": orders,
-                        "average_order_value": _round(_safe_divide(revenue, orders)),
-                        "average_selling_price": _round(_safe_divide(revenue, units)),
-                        "units_per_order": _round(_safe_divide(units, orders)),
+            for currency in sorted(currencies or {None}, key=lambda value: value or ""):
+                for source, row in by_period.get((bucket, currency), [("unreported", None)]):
+                    revenue = _as_float(row.revenue) if row is not None else None
+                    units = _as_int(row.units) if row is not None else None
+                    orders = row.orders if row is not None else None
+                    output.append({
+                        "report_date": bucket, "data_source": source, "revenue": _round(revenue) if row else None,
+                        "units": units, "orders": orders,
+                        "average_order_value": _round(revenue / orders) if orders else None,
+                        "average_selling_price": _round(revenue / units) if units else None,
+                        "units_per_order": _round(units / orders) if orders else None,
                         "currency": currency,
-                    }
-                )
+                    })
         return output
 
     async def _sales_product_rows(
@@ -1451,45 +1466,40 @@ class ExportService:
         if not account_ids:
             return []
 
-        sku_expr = func.coalesce(SalesData.sku, Product.sku)
+        source = await export_product_source(self.db, account_ids, start_date, end_date)
+        sales = source.c
+        sku_expr = func.coalesce(sales.sku, Product.sku)
         query = (
             select(
-                SalesData.account_id,
+                sales.account_id,
                 AmazonAccount.account_name.label("account_name"),
-                SalesData.asin.label("asin"),
+                sales.asin,
                 sku_expr.label("sku"),
                 Product.title.label("title"),
                 Product.brand.label("brand"),
                 func.coalesce(Product.category, "Uncategorized").label("category"),
-                func.sum(display_units_expr()).label("units"),
-                func.sum(display_revenue_expr()).label("revenue"),
-                func.sum(SalesData.total_order_items).label("orders"),
-                SalesData.currency,
+                func.sum(sales.units).label("units"),
+                func.sum(sales.revenue).label("revenue"),
+                complete_sum(sales.orders).label("orders"),
+                sales.currency,
+                case((func.min(sales.data_source) == func.max(sales.data_source), func.min(sales.data_source)),
+                     else_="combined_reports").label("data_source"),
             )
-            .select_from(SalesData)
-            .join(AmazonAccount, AmazonAccount.id == SalesData.account_id)
+            .select_from(source)
+            .join(AmazonAccount, AmazonAccount.id == sales.account_id)
             .outerjoin(
                 Product,
-                and_(
-                    Product.account_id == SalesData.account_id,
-                    Product.asin == SalesData.asin,
-                ),
-            )
-            .where(
-                SalesData.account_id.in_(account_ids),
-                SalesData.asin != DAILY_TOTAL_ASIN,
-                SalesData.date >= start_date,
-                SalesData.date <= end_date,
+                and_(Product.account_id == sales.account_id, Product.asin == sales.asin),
             )
             .group_by(
-                SalesData.account_id, SalesData.currency, AmazonAccount.account_name,
-                SalesData.asin,
+                sales.account_id, sales.currency, AmazonAccount.account_name, sales.asin,
+                sales.data_source == "seller_provisional",
                 sku_expr,
                 Product.title,
                 Product.brand,
                 Product.category,
             )
-            .order_by(func.sum(display_revenue_expr()).desc(), SalesData.asin)
+            .order_by(func.sum(sales.revenue).desc(), sales.asin)
         )
 
         rows = (await self.db.execute(query)).all()
@@ -1499,13 +1509,14 @@ class ExportService:
         # client never counts a product twice, and list its SKUs in one column.
         grouped = {}
         for row in rows:
-            key = (row.account_id, row.asin, row.currency)
+            key = (row.account_id, row.asin, row.currency, row.data_source == "seller_provisional")
             entry = grouped.get(key)
             if entry is None:
                 entry = {
                     "account_name": row.account_name,
                     "asin": row.asin,
                     "skus": set(),
+                    "data_source": row.data_source,
                     "title": row.title or "",
                     "brand": row.brand or "",
                     "category": row.category or "Uncategorized",
@@ -1515,17 +1526,19 @@ class ExportService:
                     "currency": row.currency,
                 }
                 grouped[key] = entry
+            if entry["data_source"] != row.data_source:
+                entry["data_source"] = "combined_reports"
             if row.sku:
                 entry["skus"].add(row.sku)
             entry["units"] += _as_int(row.units)
             entry["revenue"] += _as_float(row.revenue)
-            entry["orders"] += _as_int(row.orders)
+            entry["orders"] = entry["orders"] + row.orders if entry["orders"] is not None and row.orders is not None else None
             if not entry["title"] and row.title:
                 entry["title"] = row.title
 
         by_currency = defaultdict(float)
         for entry in grouped.values():
-            by_currency[entry["currency"]] += entry["revenue"]
+            by_currency[entry["currency"], entry["data_source"] == "seller_provisional"] += entry["revenue"]
         merged = sorted(
             grouped.values(),
             key=lambda e: (e["currency"] or "", -e["revenue"], e["asin"]),
@@ -1539,6 +1552,7 @@ class ExportService:
                     "account_name": entry["account_name"],
                     "asin": entry["asin"],
                     "skus": ", ".join(sorted(entry["skus"])),
+                    "data_source": entry["data_source"],
                     "title": entry["title"],
                     "brand": entry["brand"],
                     "category": entry["category"],
@@ -1546,7 +1560,7 @@ class ExportService:
                     "revenue": _round(revenue),
                     "orders": entry["orders"],
                     "average_selling_price": _round(_safe_divide(revenue, units)),
-                    "revenue_share": _round(_safe_divide(revenue * 100, by_currency[entry["currency"]])),
+                    "revenue_share": _round(_safe_divide(revenue * 100, by_currency[entry["currency"], entry["data_source"] == "seller_provisional"])),
                     "currency": entry["currency"],
                 }
             )
@@ -1562,51 +1576,47 @@ class ExportService:
         if not account_ids:
             return []
 
+        source = await export_product_source(self.db, account_ids, start_date, end_date)
+        sales = source.c
         category_expr = func.coalesce(Product.category, "Uncategorized")
         query = (
             select(
                 category_expr.label("category"),
-                func.sum(display_units_expr()).label("units"),
-                func.sum(display_revenue_expr()).label("revenue"),
-                func.sum(SalesData.total_order_items).label("orders"),
-                SalesData.currency,
+                func.sum(sales.units).label("units"),
+                func.sum(sales.revenue).label("revenue"),
+                complete_sum(sales.orders).label("orders"),
+                sales.currency,
+                case((func.min(sales.data_source) == func.max(sales.data_source), func.min(sales.data_source)),
+                     else_="combined_reports").label("data_source"),
             )
-            .select_from(SalesData)
+            .select_from(source)
             .outerjoin(
                 Product,
-                and_(
-                    Product.account_id == SalesData.account_id,
-                    Product.asin == SalesData.asin,
-                ),
+                and_(Product.account_id == sales.account_id, Product.asin == sales.asin),
             )
-            .where(
-                SalesData.account_id.in_(account_ids),
-                SalesData.asin != DAILY_TOTAL_ASIN,
-                SalesData.date >= start_date,
-                SalesData.date <= end_date,
-            )
-            .group_by(category_expr, SalesData.currency)
-            .order_by(SalesData.currency, func.sum(display_revenue_expr()).desc())
+            .group_by(category_expr, sales.currency, sales.data_source == "seller_provisional")
+            .order_by(sales.currency, func.sum(sales.revenue).desc())
         )
 
         rows = (await self.db.execute(query)).all()
         by_currency = defaultdict(float)
         for row in rows:
-            by_currency[row.currency] += _as_float(row.revenue)
+            by_currency[row.currency, row.data_source == "seller_provisional"] += _as_float(row.revenue)
         output: list[dict[str, Any]] = []
         for row in rows:
             revenue = _as_float(row.revenue)
             units = _as_int(row.units)
-            orders = _as_int(row.orders)
+            orders = row.orders
             output.append(
                 {
                     "category": row.category or "Uncategorized",
                     "revenue": _round(revenue),
                     "units": units,
                     "orders": orders,
-                    "average_order_value": _round(_safe_divide(revenue, orders)),
+                    "data_source": row.data_source,
+                    "average_order_value": _round(revenue / orders) if orders else None,
                     "average_selling_price": _round(_safe_divide(revenue, units)),
-                    "revenue_share": _round(_safe_divide(revenue * 100, by_currency[row.currency])),
+                    "revenue_share": _round(_safe_divide(revenue * 100, by_currency[row.currency, row.data_source == "seller_provisional"])),
                     "currency": row.currency,
                 }
             )

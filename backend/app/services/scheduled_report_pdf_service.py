@@ -4,9 +4,10 @@ from __future__ import annotations
 import io
 from datetime import datetime
 from typing import Any, Dict, List
+from xml.sax.saxutils import escape
 
 from reportlab.lib import colors
-from reportlab.lib.pagesizes import A4
+from reportlab.lib.pagesizes import A4, landscape
 from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
 from reportlab.lib.units import cm
 from reportlab.platypus import PageBreak, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
@@ -37,6 +38,8 @@ class ScheduledOperationalPdfBuilder:
         self.subtitle = subtitle
         self.generated_at = generated_at
         self.sections = sections
+        self.page_size = landscape(A4)
+        self.table_width = self.page_size[0] - 3 * cm - 12  # Margins and frame padding.
         base = getSampleStyleSheet()
         self.styles = {
             "title": ParagraphStyle(
@@ -77,13 +80,27 @@ class ScheduledOperationalPdfBuilder:
             ),
         }
 
+    def _table(self, columns, headers, rows, *, summary):
+        # Wrap every cell, including user-supplied titles and long source labels.
+        weights = {"title": 2.8, "notes": 3.2, "data_source": 1.8, "report_date": 1.4,
+                   "average_selling_price": 1.25, "average_order_value": 1.25,
+                   "account_name": 1.5, "current_value": 1.6, "previous_value": 1.6}
+        widths = [weights.get(column, 1) for column in columns]
+        scale = self.table_width / sum(widths)
+        base = ParagraphStyle("cell", fontName="Helvetica", fontSize=7.5, leading=9)
+        heading = ParagraphStyle("column", parent=base, fontName="Helvetica-Bold",
+                                 textColor=colors.white if summary else colors.HexColor("#2C3E50"))
+        cells = [[Paragraph(escape(str(value)), heading) for value in headers]]
+        cells.extend([Paragraph(escape(value), base) for value in row] for row in rows)
+        return Table(cells, colWidths=[w * scale for w in widths], repeatRows=1)
+
     def _summary_table(self, section: Dict[str, Any]) -> Table:
         headers = section["summary_headers"]
         rows = [
             [_stringify(row.get(column)) for column in section["summary_columns"]]
             for row in section["summary_rows"]
         ]
-        table = Table([headers, *rows], repeatRows=1)
+        table = self._table(section["summary_columns"], headers, rows, summary=True)
         table.setStyle(
             TableStyle(
                 [
@@ -107,7 +124,7 @@ class ScheduledOperationalPdfBuilder:
     def _sheet_table(self, sheet: Dict[str, Any]) -> Table:
         headers = sheet["headers"]
         rows = [[_stringify(row.get(column)) for column in sheet["columns"]] for row in sheet["rows"]]
-        table = Table([headers, *rows], repeatRows=1)
+        table = self._table(sheet["columns"], headers, rows, summary=False)
         table.setStyle(
             TableStyle(
                 [
@@ -132,7 +149,7 @@ class ScheduledOperationalPdfBuilder:
         buffer = io.BytesIO()
         doc = SimpleDocTemplate(
             buffer,
-            pagesize=A4,
+            pagesize=self.page_size,
             leftMargin=1.5 * cm,
             rightMargin=1.5 * cm,
             topMargin=1.5 * cm,

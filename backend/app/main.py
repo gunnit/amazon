@@ -52,6 +52,7 @@ async def lifespan(app: FastAPI):
                 run_daily_sync_all,
                 run_market_snapshot_all,
                 run_pending_advertising_reports,
+                run_pending_vendor_sales_reports,
                 run_recent_orders_sync_all,
                 run_recent_seller_sales_sync_all,
                 run_sales_gap_repair_all,
@@ -89,6 +90,14 @@ async def lifespan(app: FastAPI):
                 run_pending_advertising_reports,
                 IntervalTrigger(minutes=15),
                 id="advertising-report-recovery",
+                max_instances=1,
+                coalesce=True,
+                misfire_grace_time=600,
+            )
+            scheduler.add_job(
+                run_pending_vendor_sales_reports,
+                IntervalTrigger(minutes=15),
+                id="vendor-sales-report-recovery",
                 max_instances=1,
                 coalesce=True,
                 misfire_grace_time=600,

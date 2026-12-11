@@ -18,7 +18,7 @@ from app.models.sales_data import SalesData
 from app.schemas.exports import ForecastExportCreate, ForecastExportJobResponse
 from app.services.data_extraction import DAILY_TOTAL_ASIN
 from app.services.ads_attribution import console_sales
-from app.services.export_service import ExportService
+from app.services.export_service import ExportService, TRANSLATIONS
 from app.services.forecast_export_service import (
     ForecastExportService,
     build_forecast_excel_filename,
@@ -314,7 +314,7 @@ class _PowerPointBuilder:
             else str(r["report_date"])
             for r in trend_rows
         ]
-        chart_data.add_series(value_caption, [float(r["revenue"]) for r in trend_rows])
+        chart_data.add_series(value_caption, [float(r["revenue"]) if r["revenue"] is not None else None for r in trend_rows])
         gframe = slide.shapes.add_chart(
             XL_CHART_TYPE.COLUMN_CLUSTERED,
             Inches(0.5), Inches(1.7), Inches(9), Inches(4.8),
@@ -657,36 +657,12 @@ async def export_to_excel(
     ads_rows: List[Dict] = []
 
     if include_sales:
-        sales_query = (
-            select(SalesData)
-            .where(
-                SalesData.account_id.in_(accounts_query),
-                SalesData.asin != DAILY_TOTAL_ASIN,
-                SalesData.date >= start_date,
-                SalesData.date <= end_date,
-            )
-            .order_by(SalesData.date.desc())
-        )
-        result = await db.execute(sales_query)
-        for sale in result.scalars().all():
-            # Same rule as app/services/sales_metrics.py: only NULL falls back.
-            display_units = (
-                sale.shipped_units if sale.shipped_units is not None else sale.units_ordered
-            )
-            display_revenue = (
-                sale.shipped_revenue
-                if sale.shipped_revenue is not None
-                else sale.ordered_product_sales
-            )
-            sales_rows.append({
-                "date": sale.date.isoformat(),
-                "asin": sale.asin,
-                "sku": sale.sku or "",
-                "units_ordered": display_units,
-                "revenue": float(display_revenue),
-                "orders": sale.total_order_items,
-                "currency": sale.currency,
-            })
+        from app.services.google_sheets_service import GoogleSheetsService
+
+        sales_sheet = await GoogleSheetsService(db)._collect_sales_sheet(accounts_query, start_date, end_date)
+        sales_rows = sales_sheet["rows"]
+        scoped_ids = list((await db.scalars(accounts_query)).all())
+        sales_summary = await ExportService(db)._sales_summary(scoped_ids, start_date, end_date)
 
     if include_advertising:
         from app.services.catalog_service import _marketplace_currency
@@ -727,11 +703,14 @@ async def export_to_excel(
     # Summary / KPI sheet
     summary_rows: List[Dict] = []
     if include_sales:
-        summary_rows.append({"metric": "Units Ordered", "current_value": sum(r["units_ordered"] or 0 for r in sales_rows)})
-        for currency in sorted({r["currency"] for r in sales_rows if r["currency"]}):
-            revenue = sum(r["revenue"] for r in sales_rows if r["currency"] == currency)
-            summary_rows.append({"metric": f"Revenue ({currency})", "current_value": round(revenue, 2)})
-        summary_rows.append({"metric": "Orders", "current_value": sum(r["orders"] or 0 for r in sales_rows)})
+        summary_rows.append({"metric": "Units Ordered", "current_value": sales_summary["units"]})
+        for currency, metrics in sorted(sales_summary["by_currency"].items()):
+            summary_rows.append({"metric": f"Revenue ({currency})", "current_value": metrics["revenue"]})
+        summary_rows.append({"metric": "Orders", "current_value": sales_summary["orders"]})
+        summary_rows.append({
+            "metric": "Report coverage (account-days)",
+            "current_value": f"{sales_summary['reported_account_days']}/{sales_summary['expected_account_days']}",
+        })
     if include_advertising:
         summary_rows.append({"metric": "Ad Impressions", "current_value": sum(r["impressions"] or 0 for r in ads_rows)})
         summary_rows.append({"metric": "Ad Clicks", "current_value": sum(r["clicks"] or 0 for r in ads_rows)})
@@ -765,8 +744,8 @@ async def export_to_excel(
         renderer.write_data_sheet(
             ws_sales,
             sales_rows,
-            ["date", "asin", "sku", "units_ordered", "revenue", "orders", "currency"],
-            ["Date", "ASIN", "SKU", "Units Ordered", "Revenue", "Orders", "Currency"],
+            ["Date", "ASIN", "SKU", "Units", "Revenue", "Orders", "Currency", "Source"],
+            ["Date", "ASIN", "SKU", "Units Ordered", "Revenue", "Orders", "Currency", "Source"],
         )
 
     if include_advertising:
@@ -826,8 +805,7 @@ async def export_to_powerpoint(
 
     native_summary = summary["by_currency"]
 
-    # Vendor "orders" is sales_data.total_order_items — ordered items, not order
-    # count — so the seller-only labels (orders, AOV) are wrong for a vendor deck.
+    # Vendor sales reports do not publish an order count.
     account_types = {getattr(a.account_type, "value", a.account_type) for a in scoped_accounts}
     vendor_only = bool(account_types) and account_types == {"vendor"}
 
@@ -839,6 +817,7 @@ async def export_to_powerpoint(
     def native_kpi(key: str) -> str:
         return " / ".join(
             format_money_eu(metrics[key], currency) for currency, metrics in sorted(native_summary.items())
+            if metrics.get(key) is not None
         ) or "—"
 
     scope_label = (
@@ -871,21 +850,20 @@ async def export_to_powerpoint(
         footer=L("Generated by Inthezon", "Generato da Inthezon"),
     )
 
+    units_label = format_int_eu(summary["units"]) if summary["units"] is not None else "—"
+    coverage = f"{summary['reported_account_days']}/{summary['expected_account_days']}"
     builder.executive_summary(
         title=L("Executive Summary", "Sintesi Esecutiva"),
         lines=[
+            L(f"Daily account reports cover {coverage} account-days.", f"Report giornalieri pubblicati per {coverage} giorni-account."),
             L(
                 f"Confirmed revenue of {native_kpi('revenue')} over the selected period.",
                 f"Fatturato confermato di {native_kpi('revenue')} nel periodo selezionato.",
             ),
-            L(
-                f"{format_int_eu(summary['units'])} units sold across "
-                f"{format_int_eu(summary['orders'])} "
-                f"{'ordered items' if vendor_only else 'orders'}.",
-                f"{format_int_eu(summary['units'])} unità vendute su "
-                f"{format_int_eu(summary['orders'])} "
-                f"{'articoli ordinati' if vendor_only else 'ordini'}.",
-            ),
+            (L(f"{units_label} units sold across {format_int_eu(summary['orders'])} orders.",
+               f"{units_label} unità vendute su {format_int_eu(summary['orders'])} ordini.")
+             if summary["orders"] is not None else
+             L(f"{units_label} units sold.", f"{units_label} unità vendute.")),
             L(
                 f"{format_int_eu(summary['active_asins'])} "
                 f"{'active ASIN' if summary['active_asins'] == 1 else 'active ASINs'} "
@@ -905,20 +883,15 @@ async def export_to_powerpoint(
         f"{L('Scope', 'Ambito')}: {scope_label}",
         kpis=[
             (L("Total Revenue", "Fatturato Totale"), native_kpi("revenue")),
-            (L("Units Sold", "Unità Vendute"), format_int_eu(summary["units"])),
-            (
-                L("Ordered Items", "Articoli Ordinati")
-                if vendor_only
-                else L("Total Orders", "Ordini Totali"),
-                format_int_eu(summary["orders"]),
-            ),
+            (L("Units Sold", "Unità Vendute"), units_label),
             (L("Avg. Selling Price", "Prezzo Medio Vendita"), native_kpi("average_selling_price")),
             (L("Active ASINs", "ASIN Attivi"), format_int_eu(summary["active_asins"])),
         ]
         + (
             []
-            if vendor_only
+            if summary["orders"] is None
             else [
+                (L("Total Orders", "Ordini Totali"), format_int_eu(summary["orders"])),
                 (
                     L("Avg. Order Value", "Valore Medio Ordine"),
                     native_kpi("average_order_value"),
@@ -928,18 +901,25 @@ async def export_to_powerpoint(
     )
 
     for currency in sorted({row["currency"] for row in trend_rows if row["currency"]}):
-        builder.trend_slide(
-            title=L("Revenue Trend", "Andamento Fatturato"),
-            trend_rows=[row for row in trend_rows if row["currency"] == currency],
-            value_caption=f"{L('Revenue', 'Fatturato')} ({currency})",
-            subtitle=f"{scope_subtitle} · {currency}",
-        )
+        native_rows = [row for row in trend_rows if row["currency"] == currency]
+        dates = sorted({row["report_date"] for row in native_rows})
+        for source in sorted({row["data_source"] for row in native_rows} - {"unreported"}):
+            observations = {row["report_date"]: row for row in native_rows if row["data_source"] == source}
+            builder.trend_slide(
+                title=L("Revenue Trend", "Andamento Fatturato"),
+                trend_rows=[observations.get(day, {"report_date": day, "revenue": None}) for day in dates],
+                value_caption=f"{L('Revenue', 'Fatturato')} ({currency})",
+                subtitle=f"{scope_subtitle} · {currency} · {TRANSLATIONS[language][source]}",
+            )
 
     # Top products — paginated across two slides (top ~20 ASINs).
     for currency in sorted({row["currency"] for row in product_rows if row["currency"]}):
         native_products = [row for row in product_rows if row["currency"] == currency]
         total = native_summary.get(currency, {}).get("revenue", 0)
-        if total > 0 and sum(row["revenue"] for row in native_products) > total * 1.05:
+        reported = [row for row in native_products if row["data_source"] != "seller_provisional"]
+        if reported:
+            native_products = reported
+        if not reported and total > 0 and sum(row["revenue"] for row in native_products) > total * 1.05:
             builder.bullets_slide(
                 title=f"{L('Top Products', 'Prodotti Principali')} · {currency}",
                 subtitle=scope_subtitle,
@@ -961,10 +941,8 @@ async def export_to_powerpoint(
             page_size = 10
             for page in range(0, min(len(native_products), 20), page_size):
                 chunk = native_products[page:page + page_size]
-                note = L(
-                    f"Estimated revenue from Amazon's by-ASIN report ({page + 1}–{page + len(chunk)}).",
-                    f"Fatturato stimato dal report per ASIN di Amazon ({page + 1}–{page + len(chunk)}).",
-                )
+                sources = ", ".join(sorted({TRANSLATIONS[language][row["data_source"]] for row in chunk}))
+                note = f"{sources} ({page + 1}–{page + len(chunk)})."
                 builder.top_products_slide(
                     title=f"{L('Top Products', 'Prodotti Principali')} · {currency}",
                     note=note,
