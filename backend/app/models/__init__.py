@@ -4,6 +4,7 @@ from app.models.amazon_account import AmazonAccount
 from app.models.helium10 import Helium10RefreshGrant
 from app.models.sales_data import SalesData
 from app.models.vendor_sales_report import VendorSalesReportRequest
+from app.models.vendor_reconnect import VendorReconnectCandidate
 from app.models.inventory import InventoryData
 from app.models.advertising import AdvertisingCampaign, AdvertisingMetrics
 from app.models.order import Order, OrderItem

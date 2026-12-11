@@ -524,8 +524,11 @@ class DataExtractionService:
 
     async def sync_account(self, account_id: UUID) -> Dict[str, Any]:
         """Sync all data for an account."""
+        from app.models.amazon_account import AccountType
+
         result = await self.db.execute(
             select(AmazonAccount).where(AmazonAccount.id == account_id)
+            .with_for_update().execution_options(populate_existing=True)
         )
         account = result.scalar_one_or_none()
 
@@ -563,7 +566,11 @@ class DataExtractionService:
             account.sync_error_message = None
             account.sync_error_code = None
             account.sync_error_kind = None
-            await self.db.flush()
+            if account.account_type == AccountType.VENDOR:
+                # Publish the claim before constructing the client and release the lock during Amazon I/O.
+                await self.db.commit()
+            else:
+                await self.db.flush()
 
             # Load org for credential resolution
             organization = await self._load_organization(account)
@@ -595,8 +602,6 @@ class DataExtractionService:
 
             if sp_api_available:
                 # Sync different data types based on account type
-                from app.models.amazon_account import AccountType
-
                 # Resolve the merchant token for seller accounts (needed for the
                 # Listings write API). Best-effort: never abort the sync on failure.
                 if account.account_type != AccountType.VENDOR and not account.seller_id:
@@ -632,11 +637,13 @@ class DataExtractionService:
                         warning_messages.append("Amazon did not supply all requested Vendor Retail sales dates.")
                         warning_codes.append("VENDOR_SALES_INCOMPLETE")
                     await self._touch_sync(account)
+                    await self.db.commit()
                     inventory_count = await _run_optional_step(
                         "Inventory",
                         lambda: self.sync_vendor_inventory(account, organization),
                     )
                     await self._touch_sync(account)
+                    await self.db.commit()
                     orders_count = 0
                     returns_count = 0
                     advertising_count = await _run_optional_step(
@@ -1870,6 +1877,10 @@ class DataExtractionService:
                 raise
             payload = client.get_vendor_inventory_report(week_start, week_end, distributor_view="SOURCING")
         rows = payload.get("inventoryByAsin") or []
+        if rows:
+            from app.services.vendor_sales_receipts import lock_current_vendor_grant
+
+            await lock_current_vendor_grant(self.db, account, account.marketplace_id)
 
         records = []
         for row in rows:

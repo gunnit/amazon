@@ -5,6 +5,7 @@ import sys
 import types
 from types import SimpleNamespace
 from uuid import uuid4
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -143,10 +144,13 @@ async def test_sync_vendor_inventory_maps_report_rows(monkeypatch):
     )
     monkeypatch.setattr(service, "_create_sp_api_client", lambda _acc, _org=None: fake_client)
     monkeypatch.setattr(service, "_upsert_inventory_record", fake_upsert)
+    grant_check = AsyncMock()
+    monkeypatch.setitem(sys.modules, "app.services.vendor_sales_receipts", SimpleNamespace(lock_current_vendor_grant=grant_check))
 
-    account = SimpleNamespace(id=uuid4(), account_name="Dialcos")
+    account = SimpleNamespace(id=uuid4(), account_name="Example Vendor", marketplace_id="market")
     count = await service.sync_vendor_inventory(account, SimpleNamespace(id=uuid4()))
 
+    grant_check.assert_awaited_once_with(db, account, account.marketplace_id)
     assert count == 3
     assert db.flushes == 1
     start, end = windows[0]
