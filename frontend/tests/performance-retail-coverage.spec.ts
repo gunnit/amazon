@@ -53,6 +53,15 @@ test('Vendor overview explains missing marketplace access and leaves unavailable
   await expect(page.getByText(/Amazon ha negato.*FR/)).toBeVisible()
 })
 
+test('per-product advertising explains the advertised ASIN and attribution windows', async ({ page }) => {
+  await openOverview(page, [row(start, 1, 20)], [])
+  await page.getByRole('tab', { name: 'Per ASIN', exact: true }).click()
+  await expect(page.getByText(/ASIN pubblicizzato.*Sponsored Products e Sponsored Display/)).toBeVisible()
+  await page.getByText('Finestre di attribuzione Ads', { exact: true }).click()
+  await expect(page.getByText(/7 giorni.*Seller.*14.*Vendor/)).toBeVisible()
+  await expect(page.getByText(/Sponsored Display.*visualizzazione/)).toBeVisible()
+})
+
 test('a linked account can be changed and Vendor sales support weekly and daily totals', async ({ page }) => {
   await openOverview(page, [row(start, 3, 17), row(start, 4, 29, 'GBP')], [], '&account_id=' + accountId)
   const revenue = page.getByText('Fatturato nei report disponibili', { exact: true }).locator('..')

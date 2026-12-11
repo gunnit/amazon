@@ -242,20 +242,13 @@ def test_quarterly_scope_asins_use_the_shared_trimmed_predicate():
 
 
 @pytest.mark.asyncio
-async def test_returns_count_scoped_path_joins_products():
+async def test_returns_count_scopes_asins_by_account_and_product():
     db = _EmptyDb()
-    db.execute_result = None
-
-    async def execute(statement):
-        db.statements.append(statement)
-        return SimpleNamespace(scalar=lambda: 0)
-
-    db.execute = execute
-    await analytics._get_returns_period_count(
+    await analytics._get_returns_period_metrics(
         db, select(1), date(2026, 7, 1), date(2026, 9, 30), category="Toys", brand="TESTBRAND"
     )
-    sql = _sql(db.statements[0])
-    assert "JOIN products" in sql
+    sql = next(_sql(statement) for statement in db.statements if "FROM products" in str(statement))
+    assert "products.account_id" in sql
     assert "lower(trim(products.brand)) = 'testbrand'" in sql
     assert "trim(products.category) = 'Toys'" in sql
 

@@ -63,8 +63,12 @@ class HourlyOrdersData(BaseModel):
 
 class ReturnsSummary(BaseModel):
     """High-level summary for returns analytics."""
-    total_returns: int
-    total_ordered_units: int = 0
+    total_returns: int | None
+    coverage: Literal["full", "partial", "none"] = "none"
+    missing_marketplaces: list[str] = Field(default_factory=list)
+    sources: list[str] = Field(default_factory=list)
+    denominator_sources: list[str] = Field(default_factory=list)
+    total_ordered_units: int | None = None
     return_rate: Optional[float] = None
     return_rate_available: bool = False
     top_reason: Optional[str] = None
@@ -123,6 +127,10 @@ class ComparisonMetric(BaseModel):
     format: str = "number"
     is_available: bool = True
     unavailable_reason: Optional[str] = None
+    current_coverage: Literal["full", "partial", "none"] | None = None
+    previous_coverage: Literal["full", "partial", "none"] | None = None
+    current_missing_marketplaces: list[str] = Field(default_factory=list)
+    previous_missing_marketplaces: list[str] = Field(default_factory=list)
 
 
 class ComparisonDailyPoint(BaseModel):

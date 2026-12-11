@@ -15,7 +15,7 @@ from app.models.returns_data import ReturnData
 from app.models.sales_data import SalesData, SellerAsinPeriod
 from app.models.user import Organization, OrganizationMember, User, UserRole
 from app.models.vendor_reconnect import VendorReconnectCandidate as Candidate
-from app.models.vendor_sales_report import VendorSalesReportRequest
+from app.models.vendor_sales_report import RETURN_EVIDENCE_STATUSES, VendorSalesReportRequest
 
 
 def token_fingerprint(ciphertext):
@@ -193,7 +193,7 @@ async def has_retail_history(db, account_id):
         exists().where(
             VendorSalesReportRequest.account_id == account_id,
             VendorSalesReportRequest.retired_by_candidate_id.is_(None),
-            VendorSalesReportRequest.status == "completed",
+            VendorSalesReportRequest.status.in_(("completed", *RETURN_EVIDENCE_STATUSES)),
         )
     )
     return any((await db.execute(select(*queries))).one())

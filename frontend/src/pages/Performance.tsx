@@ -77,6 +77,7 @@ import ProductTrendBadge from '@/components/analytics/ProductTrendBadge'
 import ProductTrendSparkline from '@/components/analytics/ProductTrendSparkline'
 import TrendInsightsCard from '@/components/analytics/TrendInsightsCard'
 import { PerProductPerformanceTable } from '@/components/analytics/PerProductPerformanceTable'
+import { ReturnsCoverageNote } from '@/components/analytics/ReturnsCoverageNote'
 import type {
   AdsConnectionState,
   AdsVsOrganicAsinBreakdownItem,
@@ -1444,8 +1445,9 @@ function ResiTab({ active, dateRange, accountIds }: TabProps) {
   const { t, language } = useTranslation()
 
   const { data: returnsAnalytics, isLoading: returnsLoading } = useQuery<ReturnsAnalyticsResponse>({
-    queryKey: ['returns-analysis', dateRange, accountIds],
+    queryKey: ['returns-analysis', dateRange, accountIds, language],
     queryFn: () => analyticsApi.getReturnsAnalysis({
+      language,
       date_from: dateRange.start,
       date_to: dateRange.end,
       account_ids: accountIds.length > 0 ? accountIds : undefined,
@@ -1493,7 +1495,8 @@ function ResiTab({ active, dateRange, accountIds }: TabProps) {
         <div className="rounded-lg border p-4">
           <p className="text-sm text-muted-foreground">{t('analytics.returns.totalReturns')}</p>
           <p className="mt-2 text-2xl font-bold">
-            {formatNumber(returnsAnalytics?.summary.total_returns || 0)}
+            {returnsAnalytics?.summary.total_returns == null
+              ? t('comparison.valueNotAvailable') : formatNumber(returnsAnalytics.summary.total_returns)}
           </p>
         </div>
         <div className="rounded-lg border p-4">
@@ -1528,11 +1531,7 @@ function ResiTab({ active, dateRange, accountIds }: TabProps) {
         </div>
       </div>
 
-      <div className="rounded-lg border bg-muted/30 px-4 py-3 text-sm text-muted-foreground">
-        {returnsAnalytics?.summary.return_rate_available
-          ? t('analytics.returns.rateAvailable')
-          : t('analytics.returns.rateUnavailable')}
-      </div>
+      <ReturnsCoverageNote summary={returnsAnalytics?.summary} />
 
       <div className="grid gap-4 xl:grid-cols-2">
         <Card>

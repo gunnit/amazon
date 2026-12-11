@@ -7,7 +7,7 @@ import logging
 import re
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.concurrency import run_in_threadpool
-from sqlalchemy import Date, and_, case, cast, func, literal, select, text
+from sqlalchemy import Date, and_, case, cast, func, literal, select, text, tuple_
 
 from app.api.deps import CurrentOrganization, CurrentSuperuser, CurrentUser, DbSession
 from app.config import settings
@@ -325,44 +325,19 @@ async def _get_sales_daily_revenue(
     }
 
 
-async def _get_returns_period_count(
+async def _get_returns_period_metrics(
     db: DbSession,
     accounts_query,
     start_date: date,
     end_date: date,
     category: Optional[str] = None,
     brand: Optional[str] = None,
-) -> int:
-    """Count return records for a comparison period."""
-    if has_product_scope(brand, category):
-        query = (
-            select(func.count(ReturnData.id))
-            .select_from(ReturnData)
-            .join(
-                Product,
-                and_(
-                    Product.account_id == ReturnData.account_id,
-                    Product.asin == ReturnData.asin,
-                ),
-            )
-            .where(
-                ReturnData.account_id.in_(accounts_query),
-                ReturnData.return_date >= start_date,
-                ReturnData.return_date <= end_date,
-                *product_scope_conditions(brand, category),
-            )
-        )
-    else:
-        query = (
-            select(func.count(ReturnData.id))
-            .where(
-                ReturnData.account_id.in_(accounts_query),
-                ReturnData.return_date >= start_date,
-                ReturnData.return_date <= end_date,
-            )
-        )
+):
+    from app.services.return_metrics import return_period_metrics
 
-    return int((await db.execute(query)).scalar() or 0)
+    return await return_period_metrics(db, accounts_query, start_date, end_date,
+                                       brand=brand, category=category, include_denominator=False)
+
 
 
 async def _get_advertising_period_metrics(
@@ -497,8 +472,8 @@ async def _build_period_comparison(
     accounts_query = _accounts_query(organization_id, account_ids)
     current_sales = await _get_sales_period_metrics(db, accounts_query, period_1_start, period_1_end, category, brand)
     previous_sales = await _get_sales_period_metrics(db, accounts_query, period_2_start, period_2_end, category, brand)
-    current_returns = await _get_returns_period_count(db, accounts_query, period_1_start, period_1_end, category, brand)
-    previous_returns = await _get_returns_period_count(db, accounts_query, period_2_start, period_2_end, category, brand)
+    current_returns = await _get_returns_period_metrics(db, accounts_query, period_1_start, period_1_end, category, brand)
+    previous_returns = await _get_returns_period_metrics(db, accounts_query, period_2_start, period_2_end, category, brand)
     current_daily_revenue = await _get_sales_daily_revenue(
         db, accounts_query, period_1_start, period_1_end, category, brand
     )
@@ -538,6 +513,17 @@ async def _build_period_comparison(
         for day_offset in range(series_length)
     ]
 
+    return_metric = _build_comparison_metric(
+        "returns", "Returns", "number", current_returns.total_returns, previous_returns.total_returns,
+    )
+    return_metric.current_coverage = current_returns.coverage
+    return_metric.previous_coverage = previous_returns.coverage
+    return_metric.current_missing_marketplaces = current_returns.missing_marketplaces
+    return_metric.previous_missing_marketplaces = previous_returns.missing_marketplaces
+    if current_returns.coverage != "full" or previous_returns.coverage != "full":
+        return_metric.change_percent = None
+        return_metric.trend = "stable"
+
     metrics = [
         _build_comparison_metric(
             "revenue",
@@ -561,13 +547,7 @@ async def _build_period_comparison(
             current_sales["orders"],
             previous_sales["orders"],
         ),
-        _build_comparison_metric(
-            "returns",
-            "Returns",
-            "number",
-            float(current_returns),
-            float(previous_returns),
-        ),
+        return_metric,
     ]
 
     if has_product_scope(brand, category):
@@ -643,6 +623,14 @@ async def get_dashboard_kpis(
     scoped = has_product_scope(brand, category)
     sales_current = await _get_sales_period_metrics(db, accounts_query, start_date, end_date, category, brand)
     sales_previous = await _get_sales_period_metrics(db, accounts_query, prev_start, prev_end, category, brand)
+    from app.services.return_metrics import return_period_metrics
+
+    returns_current = await return_period_metrics(
+        db, accounts_query, start_date, end_date, brand=brand, category=category, rate_only=True,
+    )
+    returns_previous = await return_period_metrics(
+        db, accounts_query, prev_start, prev_end, brand=brand, category=category, rate_only=True,
+    )
     ads_current = await _get_advertising_period_metrics(db, accounts_query, start_date, end_date)
     ads_previous = await _get_advertising_period_metrics(db, accounts_query, prev_start, prev_end)
     ads_data_from, ads_data_until = await _get_ads_coverage(db, accounts_query)
@@ -758,12 +746,9 @@ async def get_dashboard_kpis(
         total_units=_metric_value_from_comparison(units_metric),
         total_orders=_metric_value_from_comparison(orders_metric),
         average_order_value=_metric_value_from_comparison(aov_metric),
-        return_rate=MetricValue(
-            value=0,
-            trend="stable",
-            is_available=False,
-            unavailable_reason=MISSING_DATA_SOURCE,
-        ),
+        return_rate=_metric_value_from_comparison(_build_comparison_metric(
+            "return_rate", "Return Rate", "percent", returns_current.return_rate, returns_previous.return_rate,
+        )),
         total_ad_spend=_metric_value_from_comparison(ad_spend_metric),
         roas=_metric_value_from_comparison(roas_metric),
         acos=_metric_value_from_comparison(acos_metric),
@@ -929,17 +914,14 @@ async def get_returns_analysis(
     reason_expr = func.coalesce(func.nullif(ReturnData.reason, ""), unknown_label)
     disposition_expr = func.coalesce(func.nullif(ReturnData.disposition, ""), unknown_label)
 
-    returns_trend_rows = (
-        await db.execute(
-            select(
-                ReturnData.return_date.label("period_date"),
-                func.sum(ReturnData.quantity).label("returned_units"),
-            )
-            .where(*returns_filters)
-            .group_by(ReturnData.return_date)
-            .order_by(ReturnData.return_date)
-        )
-    ).all()
+    from app.services.return_metrics import return_period_metrics
+
+    metrics = await return_period_metrics(db, accounts_query, date_from, date_to, asin=asin)
+    if metrics.superseded_events:
+        returns_filters.append(~tuple_(
+            ReturnData.account_id, ReturnData.return_date, func.coalesce(ReturnData.asin, ""),
+            func.coalesce(ReturnData.distributor_view, ""),
+        ).in_(metrics.superseded_events))
 
     reason_rows = (
         await db.execute(
@@ -970,151 +952,26 @@ async def get_returns_analysis(
         )
     ).all()
 
-    total_returns = sum(int(row.quantity or 0) for row in reason_rows)
+    recorded_returns = sum(int(row.quantity or 0) for row in reason_rows)
     unique_asins = len(returns_asin_rows)
-
-    order_filters = [Order.account_id.in_(accounts_query)]
-    order_start, order_end = _order_datetime_bounds(date_from, date_to)
-    if order_start:
-        order_filters.append(Order.purchase_date >= order_start)
-    if order_end:
-        order_filters.append(Order.purchase_date < order_end)
-    if asin:
-        order_filters.append(OrderItem.asin == asin)
-
-    ordered_units_total = int(
-        (
-            await db.execute(
-                select(func.sum(OrderItem.quantity))
-                .select_from(OrderItem)
-                .join(Order, Order.id == OrderItem.order_id)
-                .where(*order_filters)
-            )
-        ).scalar()
-        or 0
-    )
-
-    sales_filters = [
-        SalesData.account_id.in_(accounts_query),
-        SalesData.asin != DAILY_TOTAL_ASIN,
-    ]
-    if date_from:
-        sales_filters.append(SalesData.date >= date_from)
-    if date_to:
-        sales_filters.append(SalesData.date <= date_to)
-    if asin:
-        sales_filters.append(SalesData.asin == asin)
-
-    # Vendor accounts have no Order/OrderItem rows; their sold units live in
-    # sales_data. Fall back to that denominator whenever the order-based source
-    # yields nothing for the scope, preferring shipped units (returns are
-    # measured against what shipped).
-    use_sales_denominator = ordered_units_total == 0
-    if use_sales_denominator:
-        ordered_units_total = int(
-            (
-                await db.execute(
-                    select(func.sum(display_units_expr())).where(*sales_filters)
-                )
-            ).scalar()
-            or 0
-        )
-
-    return_rate_available = ordered_units_total > 0
-
-    if use_sales_denominator:
-        ordered_trend_rows = (
-            await db.execute(
-                select(
-                    SalesData.date.label("period_date"),
-                    func.sum(display_units_expr()).label("ordered_units"),
-                )
-                .where(*sales_filters)
-                .group_by(SalesData.date)
-                .order_by(SalesData.date)
-            )
-        ).all()
-    else:
-        order_day_expr = cast(func.date_trunc("day", Order.purchase_date), Date)
-        ordered_trend_rows = (
-            await db.execute(
-                select(
-                    order_day_expr.label("period_date"),
-                    func.sum(OrderItem.quantity).label("ordered_units"),
-                )
-                .select_from(OrderItem)
-                .join(Order, Order.id == OrderItem.order_id)
-                .where(*order_filters)
-                .group_by(order_day_expr)
-                .order_by(order_day_expr)
-            )
-        ).all()
-    ordered_units_by_date = {
-        row.period_date: int(row.ordered_units or 0)
-        for row in ordered_trend_rows
-    }
-
     return_rate_over_time = [
         ReturnsTrendPoint(
-            date=row.period_date,
-            returned_units=int(row.returned_units or 0),
-            ordered_units=ordered_units_by_date.get(row.period_date),
-            return_rate=_return_rate_percent(
-                int(row.returned_units or 0),
-                ordered_units_by_date.get(row.period_date),
-            ),
-        )
-        for row in returns_trend_rows
+            date=day, returned_units=units, ordered_units=metrics.daily_units.get(day),
+            return_rate=_return_rate_percent(units, metrics.daily_units.get(day))
+            if day in metrics.rate_days else None,
+        ) for day, units in sorted(metrics.daily_returns.items())
     ]
-
-    return_asins = [row.asin for row in returns_asin_rows if row.asin]
-    ordered_units_by_asin: dict[str, int] = {}
-    if return_asins:
-        if use_sales_denominator:
-            ordered_asin_rows = (
-                await db.execute(
-                    select(
-                        SalesData.asin,
-                        func.sum(display_units_expr()).label("ordered_units"),
-                    )
-                    .where(*sales_filters, SalesData.asin.in_(return_asins))
-                    .group_by(SalesData.asin)
-                )
-            ).all()
-        else:
-            ordered_asin_rows = (
-                await db.execute(
-                    select(
-                        OrderItem.asin,
-                        func.sum(OrderItem.quantity).label("ordered_units"),
-                    )
-                    .select_from(OrderItem)
-                    .join(Order, Order.id == OrderItem.order_id)
-                    .where(
-                        *order_filters,
-                        OrderItem.asin.is_not(None),
-                        OrderItem.asin != "",
-                        OrderItem.asin.in_(return_asins),
-                    )
-                    .group_by(OrderItem.asin)
-                )
-            ).all()
-        ordered_units_by_asin = {
-            row.asin: int(row.ordered_units or 0)
-            for row in ordered_asin_rows
-            if row.asin
-        }
 
     asin_metrics_by_asin: dict[str, ReturnAsinMetric] = {}
     for row in returns_asin_rows:
         quantity_returned = int(row.quantity_returned or 0)
-        ordered_units = ordered_units_by_asin.get(row.asin)
+        ordered_units = metrics.asin_units.get(row.asin)
         asin_metrics_by_asin[row.asin] = ReturnAsinMetric(
             asin=row.asin,
             sku=row.sku,
             quantity_returned=quantity_returned,
             ordered_units=ordered_units,
-            return_rate=_return_rate_percent(quantity_returned, ordered_units),
+            return_rate=_return_rate_percent(quantity_returned, ordered_units) if row.asin in metrics.rate_asins else None,
         )
 
     top_asins_by_returns = sorted(
@@ -1160,10 +1017,14 @@ async def get_returns_analysis(
                 metric.disposition = disposition
 
     summary = ReturnsSummary(
-        total_returns=total_returns,
-        total_ordered_units=ordered_units_total,
-        return_rate=_return_rate_percent(total_returns, ordered_units_total),
-        return_rate_available=return_rate_available,
+        total_returns=metrics.total_returns,
+        total_ordered_units=metrics.total_units,
+        coverage=metrics.coverage,
+        missing_marketplaces=metrics.missing_marketplaces,
+        sources=metrics.sources,
+        denominator_sources=metrics.denominator_sources,
+        return_rate=metrics.return_rate,
+        return_rate_available=metrics.return_rate is not None,
         top_reason=reason_rows[0].reason if reason_rows else None,
         unique_asins=unique_asins,
     )
@@ -1175,11 +1036,11 @@ async def get_returns_analysis(
                 float(
                     _decimal_ratio(
                         Decimal(int(row.quantity or 0)),
-                        Decimal(total_returns),
+                        Decimal(recorded_returns),
                         multiplier=Decimal("100"),
                     )
                 )
-                if total_returns > 0
+                if recorded_returns > 0
                 else 0
             ),
         )

@@ -1176,7 +1176,7 @@ def run_pending_advertising_reports() -> dict:
 
 async def list_pending_vendor_sales_account_ids(db: AsyncSession, *, limit: int = 20) -> List[UUID]:
     """Discover pending Vendor sales requests across reporting windows and organizations."""
-    from app.models.vendor_sales_report import VendorSalesReportRequest as Receipt
+    from app.models.vendor_sales_report import PENDING_SALES_STATUSES, VendorSalesReportRequest as Receipt
 
     oldest_check = func.min(func.coalesce(Receipt.last_checked_at, Receipt.requested_at))
     query = (
@@ -1189,7 +1189,7 @@ async def list_pending_vendor_sales_account_ids(db: AsyncSession, *, limit: int 
             Receipt.marketplace_id == AmazonAccount.marketplace_id,
             Receipt.retired_by_candidate_id.is_(None),
             Receipt.report_period == "DAY",
-            Receipt.status == "pending",
+            Receipt.status.in_(PENDING_SALES_STATUSES),
             or_(Receipt.poll_lease_until.is_(None), Receipt.poll_lease_until <= func.now()),
         )
         .group_by(AmazonAccount.id)

@@ -9,6 +9,12 @@ from sqlalchemy.orm import Mapped, mapped_column
 from app.db.base import Base
 
 
+RETURN_EVIDENCE_STATUS = "returns_only"
+RETURN_REPLAY_STATUS = "return_retry"
+RETURN_EVIDENCE_STATUSES = (RETURN_EVIDENCE_STATUS, RETURN_REPLAY_STATUS)
+PENDING_SALES_STATUSES = ("pending", RETURN_REPLAY_STATUS)
+
+
 class VendorSalesReportRequest(Base):
     __tablename__ = "vendor_sales_report_requests"
     __table_args__ = (
@@ -36,3 +42,4 @@ class VendorSalesReportRequest(Base):
     sourcing_only: Mapped[bool] = mapped_column(Boolean, default=False)
     applied_dates: Mapped[list[str]] = mapped_column(JSON, default=list)
     applied_returns: Mapped[dict[str, list[str]]] = mapped_column(JSON, default=dict)
+    applied_return_totals: Mapped[dict[str, int] | None] = mapped_column(JSON, nullable=True)

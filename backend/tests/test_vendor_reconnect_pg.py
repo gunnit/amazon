@@ -148,6 +148,22 @@ async def test_verified_candidate_is_separate_idempotent_and_requires_admin_prom
     )
 
 
+@pytest.mark.parametrize("receipt_status", ["returns_only", "return_retry"])
+async def test_verified_return_zero_is_retail_history(scope, receipt_status):
+    from app.models.vendor_sales_report import VendorSalesReportRequest as Receipt
+    from app.services.vendor_reconnect import has_retail_history
+
+    db, _, _, _, account, _ = scope
+    day = datetime.now(timezone.utc).date()
+    db.add(Receipt(
+        account_id=account.id, marketplace_id=account.marketplace_id, report_id="historical-zero",
+        start_date=day, end_date=day, distributor_view="SOURCING", sourcing_only=True,
+        status=receipt_status, applied_return_totals={day.isoformat(): 0},
+    ))
+    await db.flush()
+    assert await has_retail_history(db, account.id)
+
+
 @pytest.mark.parametrize(
     "reason", ["commercial_history", "changed_incumbent", "group_conflict", "missing_proof", "expired"]
 )
