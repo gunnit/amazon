@@ -37,7 +37,8 @@ from app.schemas.google_sheets import (
     GoogleSheetsSyncRunResponse,
     GoogleSheetsSyncUpdate,
 )
-from app.services.analytics_service import AnalyticsService
+from app.services.catalog_service import _marketplace_currency
+from app.services.export_service import ExportService
 from app.services.ads_attribution import console_sales
 from app.services.data_extraction import DAILY_TOTAL_ASIN
 from app.services.sales_metrics import display_revenue_expr, display_units_expr
@@ -207,7 +208,6 @@ class GoogleSheetsService:
 
     def __init__(self, db: AsyncSession):
         self.db = db
-        self.analytics_service = AnalyticsService(db)
 
     async def _validate_accounts(self, organization_id: UUID, account_ids: list[UUID]) -> list[str]:
         if not account_ids:
@@ -736,7 +736,6 @@ class GoogleSheetsService:
 
     def _sheet_number_formats(self, sheet_kind: str, headers: list[str]) -> dict[int, dict[str, str]]:
         formats: dict[str, dict[str, str]] = {
-            "currency": {"type": "CURRENCY", "pattern": '"€"#,##0.00'},
             "percent": {"type": "PERCENT", "pattern": "0.00%"},
             "integer": {"type": "NUMBER", "pattern": "0"},
             "decimal": {"type": "NUMBER", "pattern": "0.00"},
@@ -745,9 +744,9 @@ class GoogleSheetsService:
         by_sheet: dict[str, dict[str, str]] = {
             "sales": {
                 "Units": "integer",
-                "Revenue": "currency",
+                "Revenue": "decimal",
                 "Orders": "integer",
-                "AOV": "currency",
+                "AOV": "decimal",
             },
             "inventory": {
                 "FBA Qty": "integer",
@@ -1086,7 +1085,7 @@ class GoogleSheetsService:
                 func.sum(display_units_expr()).label("units"),
                 func.sum(display_revenue_expr()).label("revenue"),
                 func.sum(SalesData.total_order_items).label("orders"),
-                func.max(SalesData.currency).label("currency"),
+                SalesData.currency,
             )
             .select_from(SalesData)
             .outerjoin(
@@ -1102,8 +1101,8 @@ class GoogleSheetsService:
                 SalesData.date >= start_date,
                 SalesData.date <= end_date,
             )
-            .group_by(SalesData.date, SalesData.asin, SalesData.sku)
-            .order_by(SalesData.date.desc(), SalesData.asin)
+            .group_by(SalesData.date, SalesData.asin, SalesData.sku, SalesData.currency)
+            .order_by(SalesData.date.desc(), SalesData.asin, SalesData.currency)
         )
         rows = []
         for row in result.all():
@@ -1119,7 +1118,7 @@ class GoogleSheetsService:
                     "Revenue": revenue,
                     "Orders": orders,
                     "AOV": revenue / orders if orders else 0,
-                    "Currency": row.currency or "EUR",
+                    "Currency": row.currency,
                 }
             )
         headers = ["Date", "ASIN", "SKU", "Title", "Units", "Revenue", "Orders", "AOV", "Currency"]
@@ -1203,8 +1202,6 @@ class GoogleSheetsService:
         start_date: date,
         end_date: date,
     ) -> dict[str, Any]:
-        from app.services.catalog_service import _marketplace_currency
-
         result = await self.db.execute(
             select(
                 AdvertisingMetrics.date,
@@ -1327,106 +1324,54 @@ class GoogleSheetsService:
         start_date: date,
         end_date: date,
     ) -> dict[str, Any]:
-        account_result = await self.db.execute(account_id_query)
-        account_ids = [row[0] for row in account_result.all()]
-        if not account_ids:
-            headers = ["Metric", "Current Value", "Previous Value", "Change %", "Trend"]
+        headers = ["Metric", "Current Value", "Previous Value", "Change %", "Trend", "Currency", "Unit", "Coverage"]
+        accounts = (await self.db.execute(select(AmazonAccount.id, AmazonAccount.marketplace_country)
+                                          .where(AmazonAccount.id.in_(account_id_query)))).all()
+        if not accounts:
             return {"sheet_title": SHEET_TITLES["analytics"], "headers": headers, "rows": []}
 
-        period_days = (end_date - start_date).days + 1
         prev_end = start_date - timedelta(days=1)
-        prev_start = prev_end - timedelta(days=period_days - 1)
+        prev_start = start_date - timedelta(days=(end_date - start_date).days + 1)
+        rows = []
 
-        sales_metrics = await self.analytics_service.compute_dashboard_kpis(account_ids, start_date, end_date)
-        ads_current = await self.analytics_service.compute_advertising_metrics(account_ids, start_date, end_date)
-        ads_previous = await self.analytics_service.compute_advertising_metrics(account_ids, prev_start, prev_end)
-
-        def metric_row(label: str, current: Any, previous: Any, change: Optional[float], trend: str) -> dict[str, Any]:
-            return {
+        def append(label, current, previous, currency="", unit="", coverage="", comparable=True):
+            change = None
+            if comparable and current is not None and previous:
+                change = (current - previous) / previous
+            rows.append({
                 "Metric": label,
                 "Current Value": _serialize_value(current),
                 "Previous Value": _serialize_value(previous),
-                "Change %": (change or 0) / 100,
-                "Trend": trend,
-            }
+                "Change %": _serialize_value(change),
+                "Trend": _trend_from_change(change * 100) if change is not None else "",
+                "Currency": currency,
+                "Unit": unit,
+                "Coverage": coverage,
+            })
 
-        rows = [
-            metric_row(
-                "Revenue",
-                sales_metrics["current"]["revenue"],
-                sales_metrics["previous"]["revenue"],
-                sales_metrics["changes"]["revenue"]["percent"],
-                sales_metrics["changes"]["revenue"]["trend"],
-            ),
-            metric_row(
-                "Units",
-                sales_metrics["current"]["units"],
-                sales_metrics["previous"]["units"],
-                sales_metrics["changes"]["units"]["percent"],
-                sales_metrics["changes"]["units"]["trend"],
-            ),
-            metric_row(
-                "Orders",
-                sales_metrics["current"]["orders"],
-                sales_metrics["previous"]["orders"],
-                sales_metrics["changes"]["orders"]["percent"],
-                sales_metrics["changes"]["orders"]["trend"],
-            ),
-            metric_row(
-                "Average Order Value",
-                sales_metrics["current"]["average_order_value"],
-                sales_metrics["previous"]["average_order_value"],
-                sales_metrics["changes"]["average_order_value"]["percent"],
-                sales_metrics["changes"]["average_order_value"]["trend"],
-            ),
-            metric_row(
-                "Active ASINs",
-                sales_metrics["current"]["active_asins"],
-                sales_metrics["previous"]["active_asins"],
-                None,
-                "stable",
-            ),
-            metric_row(
-                "Ad Spend",
-                ads_current["cost"],
-                ads_previous["cost"],
-                _percent_change(ads_current["cost"], ads_previous["cost"]),
-                _trend_from_change(_percent_change(ads_current["cost"], ads_previous["cost"])),
-            ),
-            metric_row(
-                "Ad Sales",
-                ads_current["sales"],
-                ads_previous["sales"],
-                _percent_change(ads_current["sales"], ads_previous["sales"]),
-                _trend_from_change(_percent_change(ads_current["sales"], ads_previous["sales"])),
-            ),
-            metric_row(
-                "CTR",
-                ads_current["ctr"] / 100 if ads_current["ctr"] > 1 else ads_current["ctr"],
-                ads_previous["ctr"] / 100 if ads_previous["ctr"] > 1 else ads_previous["ctr"],
-                _percent_change(ads_current["ctr"], ads_previous["ctr"]),
-                _trend_from_change(_percent_change(ads_current["ctr"], ads_previous["ctr"])),
-            ),
-            metric_row(
-                "ACoS",
-                ads_current["acos"] / 100 if ads_current["acos"] > 1 else ads_current["acos"],
-                ads_previous["acos"] / 100 if ads_previous["acos"] > 1 else ads_previous["acos"],
-                _percent_change(ads_current["acos"], ads_previous["acos"]),
-                _trend_from_change(_percent_change(ads_current["acos"], ads_previous["acos"])),
-            ),
-        ]
-        headers = ["Metric", "Current Value", "Previous Value", "Change %", "Trend"]
+        service = ExportService(self.db)
+        account_ids = [a.id for a in accounts]
+        sales = await service._sales_summary(account_ids, start_date, end_date)
+        prior_sales = await service._sales_summary(account_ids, prev_start, prev_end)
+        for label, key in (("Units", "units"), ("Orders", "orders")):
+            append(label, sales[key], prior_sales[key])
+        for currency in sorted(sales["by_currency"].keys() | prior_sales["by_currency"].keys()):
+            current = sales["by_currency"].get(currency, {})
+            previous = prior_sales["by_currency"].get(currency, {})
+            for label, key in (("Revenue", "revenue"), ("Average Order Value", "average_order_value")):
+                append(label, current.get(key), previous.get(key), currency)
+
+        currency_accounts = {}
+        for account in accounts:
+            currency_accounts.setdefault(_marketplace_currency(account.marketplace_country), []).append(account.id)
+        for currency, ids in sorted(currency_accounts.items()):
+            ads = await service._advertising_summary(ids, start_date, end_date)
+            prior = await service._advertising_summary(ids, prev_start, prev_end)
+            for label, key, unit in (("Ad Spend", "spend", ""), ("Ad Sales", "attributed_sales", ""),
+                                     ("CTR", "ctr", "%"), ("ACoS", "acos", "%")):
+                append(label, ads[key], prior[key], currency, unit, ads["coverage"],
+                       comparable=ads["coverage"] == prior["coverage"] == "full")
         return {"sheet_title": SHEET_TITLES["analytics"], "headers": headers, "rows": rows}
-
-
-def _percent_change(current: Any, previous: Any) -> Optional[float]:
-    current_value = float(current or 0)
-    previous_value = float(previous or 0)
-    if previous is None:
-        return None
-    if previous_value == 0:
-        return 100.0 if current_value > 0 else 0.0
-    return ((current_value - previous_value) / previous_value) * 100
 
 
 def _trend_from_change(change: Optional[float]) -> str:

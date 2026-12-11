@@ -35,7 +35,10 @@ test('the standard and presentation exports request the selected mode and downlo
     requests.push(presentation)
     return route.fulfill({
       contentType: pptx,
-      headers: { 'Content-Disposition': `attachment; filename="${presentation ? presentationName : ordinaryName}"` },
+      headers: {
+        'Access-Control-Expose-Headers': 'Content-Disposition',
+        'Content-Disposition': `attachment; filename="${presentation ? presentationName : ordinaryName}"`,
+      },
       body: 'fixture report',
     })
   })
@@ -72,7 +75,7 @@ for (const [scenario, headers] of [
     page.on('download', () => { downloads++ })
     await page.route(endpoint, route => {
       expect(route.request().postDataJSON().presentation_mode).toBe(true)
-      return route.fulfill({ contentType: pptx, headers, body: 'unmasked fixture report' })
+      return route.fulfill({ contentType: pptx, headers: { 'Access-Control-Expose-Headers': 'Content-Disposition', ...headers }, body: 'unmasked fixture report' })
     })
     await page.goto('/performance?tab=export')
     await page.getByRole('checkbox', { name: 'Vendor QA (IT)' }).check()
