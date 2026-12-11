@@ -515,7 +515,8 @@ def fill_snapshot_gaps(snapshot: dict, marketplace: Any) -> bool:
     if client is None or not client.available or not asin or not country:
         return False
 
-    wanted = [f for f in _FIELD_KEYS if snapshot.get(f) is None]
+    # Helium returns a single numeric BSR without its department or rank scope.
+    wanted = [f for f in _FIELD_KEYS if f != "bsr" and snapshot.get(f) is None]
     if not wanted:
         return False
 

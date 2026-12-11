@@ -100,6 +100,23 @@ sys.modules.pop("app.services.sales_metrics", None)
 sys.modules.pop("app.services.product_scope", None)
 
 
+@pytest.mark.asyncio
+async def test_sales_totals_distinguish_missing_and_mixed_money_from_observed_zero(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+
+    monkeypatch.setattr(analytics, "_sales_period_query", lambda *_: None)
+    for revenue, units, currencies, expected_revenue in [
+        (None, None, [], None), (0, 0, ["GBP"], 0), (20, 2, ["GBP", "EUR"], None),
+    ]:
+        row = SimpleNamespace(revenue=revenue, units=units, orders=None, sessions=None, currencies=currencies)
+        db = SimpleNamespace(execute=AsyncMock(return_value=Mock(one=lambda: row)))
+        metrics = await analytics._get_sales_period_metrics(db, None, date(2026, 3, 1), date(2026, 3, 1))
+        assert metrics["revenue"] == expected_revenue
+        assert metrics["units"] == units
+        assert metrics["orders"] is None
+
+
 def test_previous_period_uses_same_inclusive_length():
     prev_start, prev_end = analytics._previous_period(date(2026, 3, 1), date(2026, 3, 31))
 
@@ -163,7 +180,7 @@ async def test_comparison_includes_returns_metric_and_daily_series_with_category
     assert comparison.daily_series[0].period_2_date == date(2026, 2, 1)
     assert comparison.daily_series[0].period_2_revenue == 700.0
     assert comparison.daily_series[-1].period_1_date == date(2026, 3, 31)
-    assert comparison.daily_series[-1].period_1_revenue == 0.0
+    assert comparison.daily_series[-1].period_1_revenue is None
     assert comparison.daily_series[-1].period_2_date is None
     assert comparison.daily_series[-1].period_2_revenue is None
 
@@ -242,6 +259,6 @@ async def test_comparison_includes_ad_metrics_without_category(monkeypatch):
     assert comparison.daily_series[1].period_1_revenue == 110.0
     assert comparison.daily_series[1].period_2_revenue == 95.0
     assert comparison.daily_series[-1].period_1_date == date(2026, 3, 31)
-    assert comparison.daily_series[-1].period_1_revenue == 0.0
+    assert comparison.daily_series[-1].period_1_revenue is None
     assert comparison.daily_series[-1].period_2_date is None
     assert comparison.daily_series[-1].period_2_revenue is None

@@ -24,7 +24,7 @@ from app.services.analytics_service import AnalyticsService
 from app.services.ai_analysis_service import ProductTrendInsightsAnalysisService
 from app.services.product_trends_service import ProductTrendsService, build_rule_based_insights
 from app.services.product_scope import has_product_scope, product_scope_conditions
-from app.services.sales_metrics import display_revenue_expr, display_units_expr
+from app.services.sales_metrics import display_revenue_expr, display_units_expr, total_order_items_expr
 from app.models.economics import AsinEconomics
 from app.models.market_snapshot import FeeEstimate, PriceSnapshot
 from app.schemas.analytics import (
@@ -206,8 +206,9 @@ def _sales_period_query(
     columns = (
         func.sum(display_revenue_expr()).label("revenue"),
         func.sum(display_units_expr()).label("units"),
-        func.sum(SalesData.total_order_items).label("orders"),
+        total_order_items_expr().label("orders"),
         func.sum(SalesData.browser_sessions + SalesData.mobile_sessions).label("sessions"),
+        func.array_agg(func.distinct(SalesData.currency)).label("currencies"),
     )
     if has_product_scope(brand, category):
         return (
@@ -248,18 +249,20 @@ async def _get_sales_period_metrics(
     query = _sales_period_query(accounts_query, start_date, end_date, category, brand)
 
     row = (await db.execute(query)).one()
-    revenue = float(row.revenue or 0)
-    units = int(row.units or 0)
-    orders = int(row.orders or 0)
+    currencies = {c for c in row.currencies or [] if c}
+    revenue = float(row.revenue) if row.revenue is not None and len(currencies) == 1 else None
+    units = int(row.units) if row.units is not None else None
+    orders = int(row.orders) if row.orders is not None else None
     sessions = int(row.sessions or 0)
 
     return {
         "revenue": revenue,
         "units": units,
         "orders": orders,
-        "average_order_value": revenue / orders if orders > 0 else 0,
+        "currencies": currencies,
+        "average_order_value": revenue / orders if orders and revenue is not None else None,
         "sessions": sessions,
-        "conversion_rate": (units / sessions * 100) if sessions > 0 else 0.0,
+        "conversion_rate": (units / sessions * 100) if sessions > 0 and units is not None else None,
     }
 
 
@@ -366,37 +369,40 @@ async def _get_advertising_period_metrics(
     end_date: date,
 ) -> dict:
     """Aggregate advertising metrics for a period."""
-    campaigns_query = select(AdvertisingCampaign.id).where(
-        AdvertisingCampaign.account_id.in_(accounts_query)
-    )
-
     query = (
         select(
             func.sum(AdvertisingMetrics.cost).label("spend"),
-            func.sum(console_sales(AdvertisingMetrics)).label("ad_sales"),
+            complete_sum(console_sales(AdvertisingMetrics)).label("ad_sales"),
             func.sum(AdvertisingMetrics.impressions).label("impressions"),
             func.sum(AdvertisingMetrics.clicks).label("clicks"),
+            func.array_agg(func.distinct(AmazonAccount.marketplace_country)).label("countries"),
         )
+        .select_from(AdvertisingMetrics)
+        .join(AdvertisingCampaign, AdvertisingCampaign.id == AdvertisingMetrics.campaign_id)
+        .join(AmazonAccount, AmazonAccount.id == AdvertisingCampaign.account_id)
         .where(
-            AdvertisingMetrics.campaign_id.in_(campaigns_query),
+            AmazonAccount.id.in_(accounts_query),
             AdvertisingMetrics.date >= start_date,
             AdvertisingMetrics.date <= end_date,
         )
     )
 
     row = (await db.execute(query)).one()
+    from app.services.catalog_service import _marketplace_currency
+    currencies = {_marketplace_currency(c) for c in row.countries or [] if c}
     spend = float(row.spend or 0)
-    ad_sales = float(row.ad_sales or 0)
+    ad_sales = float(row.ad_sales) if row.ad_sales is not None else None
     impressions = int(row.impressions or 0)
     clicks = int(row.clicks or 0)
 
     return {
-        "spend": spend,
-        "ad_sales": ad_sales,
+        "currencies": currencies,
+        "spend": spend if len(currencies) == 1 else None,
+        "ad_sales": ad_sales if len(currencies) == 1 else None,
         "impressions": impressions,
         "clicks": clicks,
-        "roas": ad_sales / spend if spend > 0 else 0,
-        "acos": (spend / ad_sales) * 100 if ad_sales > 0 else 0,
+        "roas": ad_sales / spend if len(currencies) == 1 and spend > 0 and ad_sales is not None else None,
+        "acos": (spend / ad_sales) * 100 if len(currencies) == 1 and ad_sales is not None and ad_sales > 0 else None,
         "ctr": (clicks / impressions) * 100 if impressions > 0 else 0,
     }
 
@@ -438,6 +444,9 @@ def _build_comparison_metric(
     change_percent = None
     trend = "stable"
 
+    if current_value is None:
+        is_available = False
+        unavailable_reason = unavailable_reason or MISSING_DATA_SOURCE
     if is_available and current_value is not None and previous_value is not None:
         change_percent, trend = calculate_change(current_value, previous_value)
 
@@ -494,6 +503,8 @@ async def _build_period_comparison(
         db, accounts_query, period_2_start, period_2_end, category, brand
     )
 
+    currencies = current_sales.get("currencies", set()) | previous_sales.get("currencies", set())
+    mixed_currency = len(currencies) > 1
     period_1_days = (period_1_end - period_1_start).days + 1
     period_2_days = (period_2_end - period_2_start).days + 1
     series_length = max(period_1_days, period_2_days)
@@ -506,8 +517,8 @@ async def _build_period_comparison(
                 else None
             ),
             period_1_revenue=(
-                current_daily_revenue.get(period_1_start + timedelta(days=day_offset), 0.0)
-                if day_offset < period_1_days
+                current_daily_revenue.get(period_1_start + timedelta(days=day_offset))
+                if day_offset < period_1_days and not mixed_currency
                 else None
             ),
             period_2_date=(
@@ -516,8 +527,8 @@ async def _build_period_comparison(
                 else None
             ),
             period_2_revenue=(
-                previous_daily_revenue.get(period_2_start + timedelta(days=day_offset), 0.0)
-                if day_offset < period_2_days
+                previous_daily_revenue.get(period_2_start + timedelta(days=day_offset))
+                if day_offset < period_2_days and not mixed_currency
                 else None
             ),
         )
@@ -529,22 +540,23 @@ async def _build_period_comparison(
             "revenue",
             "Revenue",
             "currency",
-            current_sales["revenue"],
-            previous_sales["revenue"],
+            None if mixed_currency else current_sales["revenue"],
+            None if mixed_currency else previous_sales["revenue"],
+            unavailable_reason="mixed_currency" if mixed_currency else None,
         ),
         _build_comparison_metric(
             "units",
             "Units Sold",
             "number",
-            float(current_sales["units"]),
-            float(previous_sales["units"]),
+            current_sales["units"],
+            previous_sales["units"],
         ),
         _build_comparison_metric(
             "orders",
             "Orders",
             "number",
-            float(current_sales["orders"]),
-            float(previous_sales["orders"]),
+            current_sales["orders"],
+            previous_sales["orders"],
         ),
         _build_comparison_metric(
             "returns",
@@ -593,6 +605,7 @@ async def _build_period_comparison(
         ])
 
     return ComparisonResponse(
+        currency=next(iter(currencies)) if len(currencies) == 1 else None,
         preset=preset,
         category=category,
         brand=brand,
@@ -652,28 +665,34 @@ async def get_dashboard_kpis(
         )
         ads_reason = "no_ads_data_in_period" if ads_connected else "ads_not_connected"
 
+    currencies = sales_current["currencies"] | ads_current["currencies"]
+    previous_currencies = sales_previous["currencies"] | ads_previous["currencies"]
+    currency = next(iter(currencies)) if len(currencies) == 1 else None
+    mixed_currency = len(currencies) > 1
+    comparable = bool(currency and previous_currencies == {currency})
     revenue_metric = _build_comparison_metric(
-        "revenue", "Revenue", "currency", sales_current["revenue"], sales_previous["revenue"]
+        "revenue", "Revenue", "currency", None if mixed_currency else sales_current["revenue"],
+        sales_previous["revenue"] if comparable else None, unavailable_reason="mixed_currency" if mixed_currency else None,
     )
     units_metric = _build_comparison_metric(
-        "units", "Units Sold", "number", float(sales_current["units"]), float(sales_previous["units"])
+        "units", "Units Sold", "number", sales_current["units"], sales_previous["units"]
     )
     orders_metric = _build_comparison_metric(
-        "orders", "Orders", "number", float(sales_current["orders"]), float(sales_previous["orders"])
+        "orders", "Orders", "number", sales_current["orders"], sales_previous["orders"]
     )
     aov_metric = _build_comparison_metric(
         "average_order_value",
         "Average Order Value",
         "currency",
-        sales_current["average_order_value"],
-        sales_previous["average_order_value"],
+        None if mixed_currency else sales_current["average_order_value"],
+        sales_previous["average_order_value"] if comparable else None,
     )
     roas_metric = _build_comparison_metric(
-        "roas", "ROAS", "ratio", ads_current["roas"], ads_previous["roas"],
-        is_available=ads_available, unavailable_reason=ads_reason,
+        "roas", "ROAS", "ratio", None if mixed_currency else ads_current["roas"], ads_previous["roas"] if comparable else None,
+        is_available=ads_available, unavailable_reason="mixed_currency" if mixed_currency else ads_reason,
     )
     acos_metric = _build_comparison_metric(
-        "acos", "ACoS", "percent", ads_current["acos"], ads_previous["acos"],
+        "acos", "ACoS", "percent", None if mixed_currency else ads_current["acos"], ads_previous["acos"] if comparable else None,
         is_available=ads_available, unavailable_reason=ads_reason,
     )
     ctr_metric = _build_comparison_metric(
@@ -684,8 +703,8 @@ async def get_dashboard_kpis(
         "total_ad_spend",
         "Ad Spend",
         "currency",
-        ads_current["spend"],
-        ads_previous["spend"],
+        None if mixed_currency else ads_current["spend"],
+        ads_previous["spend"] if comparable else None,
         is_available=ads_available,
         unavailable_reason=ads_reason,
     )
@@ -704,7 +723,7 @@ async def get_dashboard_kpis(
     asin_count_query = select(func.count(func.distinct(SalesData.asin))).where(
         SalesData.account_id.in_(accounts_query),
         SalesData.asin != DAILY_TOTAL_ASIN,
-        SalesData.date >= start_date,
+        SalesData.date.between(start_date, end_date),
     )
     if scoped:
         asin_count_query = asin_count_query.join(
@@ -723,16 +742,13 @@ async def get_dashboard_kpis(
     )
     accounts_synced = account_count.scalar() or 0
 
-    currency_result = await db.execute(
-        select(func.distinct(SalesData.currency))
+    missing_marketplaces = (await db.scalars(
+        select(AmazonAccount.marketplace_country).distinct()
         .where(
-            SalesData.account_id.in_(accounts_query),
-            SalesData.date >= start_date,
-            SalesData.date <= end_date,
+            AmazonAccount.id.in_(accounts_query),
+            AmazonAccount.sync_error_code == "VENDOR_MARKETPLACE_MISMATCH",
         )
-    )
-    currencies = [c for c in currency_result.scalars().all() if c]
-    currency = currencies[0] if len(currencies) == 1 else "EUR"
+    )).all()
 
     return DashboardKPIs(
         total_revenue=_metric_value_from_comparison(revenue_metric),
@@ -755,6 +771,7 @@ async def get_dashboard_kpis(
         period_start=start_date,
         period_end=end_date,
         currency=currency,
+        missing_retail_marketplaces=sorted(missing_marketplaces),
         ads_data_from=ads_data_from,
         ads_data_until=ads_data_until,
     )
@@ -846,6 +863,11 @@ async def get_trends(
                 SalesData.date >= start_date,
                 SalesData.date <= end_date,
             )
+        if metric == "revenue":
+            scope_currencies = select(func.count(func.distinct(SalesData.currency))).where(
+                SalesData.account_id.in_(accounts_query), SalesData.date.between(start_date, end_date),
+            ).correlate(None).scalar_subquery()
+            query = query.where(scope_currencies == 1)
         query = query.group_by(SalesData.date).order_by(SalesData.date)
 
         result = await db.execute(query)
@@ -1210,118 +1232,18 @@ async def get_top_performers(
     account_ids: Optional[List[UUID]] = Query(default=None),
     limit: int = Query(default=10, le=50),
 ):
-    """Get top performing products."""
-    await _validate_account_ids(db, organization.id, account_ids)
-    accounts_query = select(AmazonAccount.id).where(
-        AmazonAccount.organization_id == organization.id
-    )
-    if account_ids:
-        accounts_query = accounts_query.where(AmazonAccount.id.in_(account_ids))
-
-    # Top by revenue (real ASINs only)
-    revenue_query = (
-        select(
-            SalesData.asin,
-            func.sum(display_units_expr()).label("total_units"),
-            func.sum(display_revenue_expr()).label("total_revenue"),
-            func.sum(SalesData.total_order_items).label("total_orders"),
-        )
-        .where(
-            SalesData.account_id.in_(accounts_query),
-            SalesData.asin != DAILY_TOTAL_ASIN,
-            SalesData.date >= start_date,
-            SalesData.date <= end_date,
-        )
-        .group_by(SalesData.asin)
-        .order_by(func.sum(display_revenue_expr()).desc())
-        .limit(limit)
-    )
-
-    result = await db.execute(revenue_query)
-    rows = result.all()
-
-    # Calculate total revenue for share calculation
-    total_revenue = sum(float(row.total_revenue or 0) for row in rows)
-    asins = [row.asin for row in rows if row.asin]
-    title_map: dict[str, str] = {}
-
-    if asins:
-        product_rows = (
-            await db.execute(
-                select(
-                    Product.asin,
-                    func.max(Product.title).label("title"),
-                )
-                .where(
-                    Product.account_id.in_(accounts_query),
-                    Product.asin.in_(asins),
-                )
-                .group_by(Product.asin)
-            )
-        ).all()
-        title_map = {row.asin: row.title for row in product_rows if row.title}
-
-    ad_metrics_by_asin: dict[str, dict[str, float | None]] = {}
-    if asins:
-        ad_rows = (
-            await db.execute(
-                select(
-                    AdvertisingMetricsByAsin.asin,
-                    func.sum(AdvertisingMetricsByAsin.cost).label("ad_spend"),
-                    complete_sum(console_sales(AdvertisingMetricsByAsin)).label("ad_sales"),
-                )
-                .where(
-                    AdvertisingMetricsByAsin.account_id.in_(accounts_query),
-                    AdvertisingMetricsByAsin.asin.in_(asins),
-                    AdvertisingMetricsByAsin.date >= start_date,
-                    AdvertisingMetricsByAsin.date <= end_date,
-                )
-                .group_by(AdvertisingMetricsByAsin.asin)
-            )
-        ).all()
-        for row in ad_rows:
-            ad_spend = float(row.ad_spend or 0)
-            ad_sales = float(row.ad_sales) if row.ad_sales is not None else None
-            ad_metrics_by_asin[row.asin] = {
-                "ad_spend": ad_spend,
-                "ad_sales": round(ad_sales, 2) if ad_sales is not None else None,
-                "acos": (ad_spend / ad_sales * 100) if ad_sales and ad_sales > 0 else None,
-                "roas": (ad_sales / ad_spend) if ad_spend > 0 and ad_sales is not None else None,
-            }
-
-    by_revenue = [
-        ProductPerformance(
-            asin=row.asin,
-            title=title_map.get(row.asin),
-            sku=None,
-            total_units=row.total_units or 0,
-            total_revenue=row.total_revenue or Decimal(0),
-            total_orders=row.total_orders or 0,
-            avg_price=None,
-            current_bsr=None,
-            bsr_change=None,
-            revenue_share=(float(row.total_revenue or 0) / total_revenue * 100) if total_revenue > 0 else 0,
-            ad_spend=round(ad_metrics_by_asin.get(row.asin, {}).get("ad_spend", 0.0), 2),
-            ad_sales=ad_metrics_by_asin.get(row.asin, {}).get("ad_sales", 0.0),
-            acos=(
-                round(ad_metrics_by_asin[row.asin]["acos"], 1)
-                if row.asin in ad_metrics_by_asin and ad_metrics_by_asin[row.asin]["acos"] is not None
-                else None
-            ),
-            roas=(
-                round(ad_metrics_by_asin[row.asin]["roas"], 2)
-                if row.asin in ad_metrics_by_asin and ad_metrics_by_asin[row.asin]["roas"] is not None
-                else None
-            ),
-        )
-        for row in rows
-    ]
-
-    return TopPerformers(
-        by_revenue=by_revenue,
-        by_units=by_revenue,  # Same for now
-        by_growth=[],  # Would require historical comparison
-    )
+    """Rank the same published/provisional retail series as the per-product table."""
+    units = await _product_performance_page(db, organization.id, start_date, end_date, account_ids,
+                                            0, limit, "units", "desc", None, None)
+    if not units.currency:
+        return TopPerformers(currency=None, by_revenue=[], by_units=units.items, by_growth=[])
+    if units.total <= limit:
+        by_revenue = sorted(units.items, key=lambda row: (-(row.total_revenue or 0), row.asin))
+    else:
+        revenue = await _product_performance_page(db, organization.id, start_date, end_date, account_ids,
+                                                  0, limit, "revenue", "desc", None, None)
+        by_revenue = revenue.items
+    return TopPerformers(currency=units.currency, by_revenue=by_revenue, by_units=units.items, by_growth=[])
 
 
 _PER_PRODUCT_SORT_COLUMNS = {
@@ -1356,24 +1278,31 @@ async def get_per_product_performance(
     When ``asin`` is supplied the aggregate is scoped to that single product,
     which powers the per-product analytics page.
     """
+    return await _product_performance_page(db, organization.id, start_date, end_date, account_ids,
+                                           offset, limit, sort_by, sort_dir, search, asin)
+
+
+async def _product_performance_page(db, organization_id, start_date, end_date, account_ids,
+                                    offset, limit, sort_by, sort_dir, search, asin):
     from app.models.amazon_account import AccountType
     from app.models.sales_data import SellerAsinPeriod
+    from app.services.catalog_service import _CURRENCY_BY_MARKETPLACE
 
-    await _validate_account_ids(db, organization.id, account_ids)
+    await _validate_account_ids(db, organization_id, account_ids)
     asin = _normalize_optional_asin(asin)
-    accounts_query = select(AmazonAccount.id).where(
-        AmazonAccount.organization_id == organization.id
-    )
+    accounts_query = select(AmazonAccount.id).where(AmazonAccount.organization_id == organization_id)
     if account_ids:
         accounts_query = accounts_query.where(AmazonAccount.id.in_(account_ids))
-
+    accounts = (await db.execute(select(AmazonAccount.account_type, AmazonAccount.marketplace_country,
+                                        AmazonAccount.marketplace_id).where(AmazonAccount.id.in_(accounts_query)))).all()
+    account_currencies = {_CURRENCY_BY_MARKETPLACE.get(a.marketplace_country) for a in accounts}
+    single_market = len({a.marketplace_id for a in accounts}) == 1
     sort_col = _PER_PRODUCT_SORT_COLUMNS.get(sort_by, "total_revenue")
     sort_desc = sort_dir.lower() != "asc"
 
-    # Orders provide provisional seller figures before Amazon publishes the
-    # child-ASIN report. Keep these out of published totals as coverage arrives.
+    # Orders provide provisional seller figures before Amazon publishes the child-ASIN report.
     seller_ids = accounts_query.where(AmazonAccount.account_type == AccountType.SELLER)
-    seller_count = await db.scalar(select(func.count()).select_from(seller_ids.subquery()))
+    seller_count = sum(a.account_type == AccountType.SELLER for a in accounts)
     requested_days = max(0, (end_date - start_date).days + 1)
     daily_coverage = select(SalesData.account_id, func.count().label("days"),
                             func.min(SalesData.asin_report_at).label("oldest")).where(
@@ -1405,7 +1334,7 @@ async def get_per_product_performance(
     daily = (
         select(SalesData.asin, display_units_expr().label("units"), display_revenue_expr().label("revenue"),
                SalesData.total_order_items.label("orders"), reported.label("reported"),
-               (AmazonAccount.account_type == AccountType.SELLER).label("seller"))
+               (AmazonAccount.account_type == AccountType.SELLER).label("seller"), SalesData.currency)
         .join(AmazonAccount, AmazonAccount.id == SalesData.account_id)
         .outerjoin(published_days, and_(published_days.c.account_id == SalesData.account_id,
                                        published_days.c.date == SalesData.date))
@@ -1424,11 +1353,22 @@ async def get_per_product_performance(
     period = select(
         products.c.key, products.c.value["units"].astext.cast(Integer),
         products.c.value["revenue"].astext.cast(Numeric), products.c.value["orders"].astext.cast(Integer),
-        literal(True), literal(True),
+        literal(True), literal(True), products.c.value["currency"].astext,
     ).select_from(exact_periods.join(products, true()))
     if asin:
         period = period.where(products.c.key == asin)
     retail = daily.union_all(period).subquery()
+
+    currencies = set((await db.scalars(select(retail.c.currency).distinct())).all())
+    # Earlier exact-range snapshots omitted the currency field. All sellers in
+    # a single-currency scope use that marketplace currency for legacy receipts.
+    if not currencies or None in currencies:
+        currencies.discard(None)
+        currencies.update(account_currencies)
+    currency = next(iter(currencies)) if len(currencies) == 1 and len(account_currencies) == 1 else None
+    ads_comparable = currency is not None and account_currencies == {currency}
+    if not currency and sort_col not in {"total_units", "total_orders"}:
+        sort_col = "total_units"
 
     def primary_sum(metric):
         return func.sum(metric).filter(retail.c.reported) if reported_days or exact_count else func.sum(metric)
@@ -1461,7 +1401,7 @@ async def get_per_product_performance(
             Product.asin.label("asin"),
             func.max(Product.title).label("title"),
             func.max(Product.sku).label("sku"),
-            func.max(Product.current_bsr).label("current_bsr"),
+            case((func.count(func.distinct(Product.current_bsr)) == 1, func.min(Product.current_bsr))).label("current_bsr"),
             func.max(Product.rating).label("rating"),
             func.max(Product.review_count).label("review_count"),
         )
@@ -1483,7 +1423,7 @@ async def get_per_product_performance(
             )
             .label("rn"),
         )
-        .where(PriceSnapshot.account_id.in_(accounts_query))
+        .where(PriceSnapshot.account_id.in_(accounts_query), PriceSnapshot.currency == currency)
         .subquery()
     )
     price_subq = (
@@ -1504,7 +1444,7 @@ async def get_per_product_performance(
             )
             .label("rn"),
         )
-        .where(FeeEstimate.account_id.in_(accounts_query))
+        .where(FeeEstimate.account_id.in_(accounts_query), FeeEstimate.currency == currency)
         .subquery()
     )
     fee_subq = (
@@ -1523,6 +1463,7 @@ async def get_per_product_performance(
         )
         .where(
             AsinEconomics.account_id.in_(accounts_query),
+            AsinEconomics.currency == currency,
             AsinEconomics.date >= start_date,
             AsinEconomics.date <= end_date,
         )
@@ -1637,35 +1578,35 @@ async def get_per_product_performance(
             title=row.title,
             sku=row.sku,
             total_units=int(row.total_units or 0),
-            total_revenue=Decimal(row.total_revenue or 0),
+            total_revenue=Decimal(row.total_revenue or 0) if currency else None,
             total_orders=int(row.total_orders) if row.total_orders is not None else None,
             estimated_units=int(row.estimated_units or 0),
-            estimated_revenue=Decimal(row.estimated_revenue or 0),
+            estimated_revenue=Decimal(row.estimated_revenue or 0) if currency else None,
             avg_price=(
                 (Decimal(row.total_revenue) / row.total_units).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-                if row.total_units and row.total_units > 0 and row.total_revenue is not None else None
+                if currency and row.total_units and row.total_units > 0 and row.total_revenue is not None else None
             ),
-            current_bsr=row.current_bsr,
+            current_bsr=row.current_bsr if single_market else None,
             bsr_change=None,
             revenue_share=(
                 float(row.total_revenue or 0) / total_revenue * 100
                 if total_revenue > 0
                 else 0
-            ),
-            ad_spend=round(float(row.ad_spend or 0), 2),
-            ad_sales=round(float(row.ad_sales), 2) if row.ad_sales is not None else None,
-            acos=round(float(row.acos), 1) if row.acos is not None else None,
-            roas=round(float(row.roas), 2) if row.roas is not None else None,
+            ) if currency else None,
+            ad_spend=round(float(row.ad_spend or 0), 2) if ads_comparable else None,
+            ad_sales=round(float(row.ad_sales), 2) if ads_comparable and row.ad_sales is not None else None,
+            acos=round(float(row.acos), 1) if ads_comparable and row.acos is not None else None,
+            roas=round(float(row.roas), 2) if ads_comparable and row.roas is not None else None,
             rating=float(row.rating) if row.rating is not None else None,
             review_count=row.review_count,
-            buy_box_owned=row.is_buy_box_ours,
-            buy_box_price=float(row.buy_box_price) if row.buy_box_price is not None else None,
-            **_margin_fields(row),
+            buy_box_owned=row.is_buy_box_ours if len(accounts) == 1 else None,
+            buy_box_price=float(row.buy_box_price) if currency and single_market and row.buy_box_price is not None else None,
+            **(_margin_fields(row) if currency else {}),
         )
         for row in rows
     ]
     return PaginatedProductPerformance(
-        items=items, total=total, offset=offset, limit=limit, catalog_total=catalog_total,
+        currency=currency, items=items, total=total, offset=offset, limit=limit, catalog_total=catalog_total,
         reported_seller_days=reported_days, last_seller_report_date=last_report_date,
         expected_seller_days=(seller_count - exact_count) * requested_days,
         exact_seller_accounts=exact_count, seller_snapshot_at=snapshot_time,
@@ -1967,6 +1908,8 @@ async def get_advertising_insights(
     account_ids: Optional[List[UUID]] = Query(default=None),
 ):
     """Get advertising performance insights."""
+    from app.services.catalog_service import _marketplace_currency
+
     _validate_period(start_date, end_date, "campaign period")
     await _validate_account_ids(db, organization.id, account_ids)
     accounts_query = select(AmazonAccount.id).where(
@@ -1974,6 +1917,11 @@ async def get_advertising_insights(
     )
     if account_ids:
         accounts_query = accounts_query.where(AmazonAccount.id.in_(account_ids))
+    scoped_accounts = (await db.execute(select(AmazonAccount.id, AmazonAccount.marketplace_country)
+                                        .where(AmazonAccount.id.in_(accounts_query)))).all()
+    scoped_ids = [a.id for a in scoped_accounts]
+    coverage, _ = await AnalyticsService(db)._ads_period_coverage(
+        scoped_ids, start_date, end_date, start_date, by_asin=False)
     overall_query = (
         select(
             func.sum(AdvertisingMetrics.cost).label("spend"),
@@ -1998,10 +1946,12 @@ async def get_advertising_insights(
     total_clicks = int(overall.clicks or 0)
     overall_roas = _decimal_ratio(total_sales, total_spend)
     overall_acos = _decimal_ratio(total_spend, total_sales, Decimal("100"))
-    overall_ctr = _decimal_ratio(Decimal(total_clicks), Decimal(total_impressions), Decimal("100"))
+    overall_ctr = (_decimal_ratio(Decimal(total_clicks), Decimal(total_impressions), Decimal("100"))
+                   if total_impressions else None)
 
     campaign_query = (
         select(
+            AmazonAccount.marketplace_country,
             AdvertisingCampaign.account_id,
             AdvertisingCampaign.campaign_id.label("campaign_id"),
             AdvertisingCampaign.campaign_name.label("campaign_name"),
@@ -2014,12 +1964,14 @@ async def get_advertising_insights(
         )
         .select_from(AdvertisingMetrics)
         .join(AdvertisingCampaign, AdvertisingCampaign.id == AdvertisingMetrics.campaign_id)
+        .join(AmazonAccount, AmazonAccount.id == AdvertisingCampaign.account_id)
         .where(
             AdvertisingCampaign.account_id.in_(accounts_query),
             AdvertisingMetrics.date >= start_date,
             AdvertisingMetrics.date <= end_date,
         )
         .group_by(
+            AmazonAccount.marketplace_country,
             AdvertisingCampaign.account_id,
             AdvertisingCampaign.campaign_id,
             AdvertisingCampaign.campaign_name,
@@ -2039,6 +1991,7 @@ async def get_advertising_insights(
         campaign_metrics.append(
             {
                 "account_id": row.account_id,
+                "currency": _marketplace_currency(row.marketplace_country),
                 "campaign_id": row.campaign_id,
                 "campaign_name": row.campaign_name,
                 "campaign_type": row.campaign_type,
@@ -2047,15 +2000,17 @@ async def get_advertising_insights(
                 "sales": sales,
                 "impressions": impressions,
                 "clicks": clicks,
-                "roas": _decimal_ratio(sales, spend),
-                "acos": _decimal_ratio(spend, sales, Decimal("100")),
-                "ctr": _decimal_ratio(Decimal(clicks), Decimal(impressions), Decimal("100")),
+                "roas": _decimal_ratio(sales, spend) if spend else None,
+                "acos": _decimal_ratio(spend, sales, Decimal("100")) if sales else None,
+                "ctr": _decimal_ratio(Decimal(clicks), Decimal(impressions), Decimal("100")) if impressions else None,
             }
         )
 
-    top_campaigns = sorted(
+    currencies = sorted({_marketplace_currency(a.marketplace_country) for a in scoped_accounts})
+    mixed_currency = len(currencies) > 1
+    top_campaigns = [] if mixed_currency else sorted(
         campaign_metrics,
-        key=lambda item: (item["sales"], item["roas"], item["clicks"]),
+        key=lambda item: (item["sales"], item["roas"] or 0, item["clicks"]),
         reverse=True,
     )[:5]
     underperforming_campaigns = [
@@ -2068,7 +2023,17 @@ async def get_advertising_insights(
     ][:5]
 
     recommendations: list[AdvertisingRecommendation] = []
-    if total_spend <= 0:
+    if mixed_currency:
+        recommendations.append(AdvertisingRecommendation(
+            code="mixed_currency",
+            message="Select accounts using the same currency to compare advertising amounts and returns.",
+        ))
+    elif coverage != "full":
+        recommendations.append(AdvertisingRecommendation(
+            code="incomplete_reports",
+            message="Campaign recommendations require complete reports for the selected period.",
+        ))
+    elif total_spend <= 0:
         recommendations.append(AdvertisingRecommendation(
             code="no_spend",
             message="No advertising spend recorded for the selected period.",
@@ -2084,7 +2049,7 @@ async def get_advertising_insights(
                 code="high_acos",
                 message="Overall ACoS is elevated; review bids and search terms on the highest-spend campaigns.",
             ))
-        if overall_ctr < Decimal("0.35"):
+        if overall_ctr is not None and overall_ctr < Decimal("0.35"):
             recommendations.append(AdvertisingRecommendation(
                 code="low_ctr",
                 message="CTR is low; refresh targeting or creative on campaigns with high impressions and weak click-through.",
@@ -2102,16 +2067,19 @@ async def get_advertising_insights(
         ))
 
     return AdvertisingInsights(
-        total_spend=total_spend,
-        total_sales=total_sales,
+        coverage=coverage,
+        currency=currencies[0] if len(currencies) == 1 else None,
+        currencies=currencies,
+        total_spend=None if mixed_currency or coverage == "none" else total_spend,
+        total_sales=None if mixed_currency or coverage == "none" else total_sales,
         total_impressions=total_impressions,
         total_clicks=total_clicks,
-        overall_roas=overall_roas,
-        overall_acos=overall_acos,
+        overall_roas=None if mixed_currency or not total_spend else overall_roas,
+        overall_acos=None if mixed_currency or not total_sales else overall_acos,
         overall_ctr=overall_ctr,
         campaigns=sorted(
             campaign_metrics,
-            key=lambda item: (-item["spend"], str(item["account_id"]), item["campaign_id"]),
+            key=lambda item: (item["currency"], -item["spend"], str(item["account_id"]), item["campaign_id"]),
         ),
         top_campaigns=top_campaigns,
         underperforming_campaigns=underperforming_campaigns,
@@ -2228,7 +2196,7 @@ async def get_today_metrics(
                     func.coalesce(func.sum(Order.number_of_items), 0),
                     func.count(Order.id),
                     func.max(Order.purchase_date),
-                    func.max(Order.currency),
+                    func.array_agg(func.distinct(Order.currency)),
                 ).where(and_(*conditions))
             )
         ).one()
@@ -2237,20 +2205,22 @@ async def get_today_metrics(
             "units": int(row[1] or 0),
             "orders": int(row[2] or 0),
             "last_order_at": row[3],
-            "currency": row[4],
+            "currencies": set(row[4] or []),
         }
 
     today = await _window(today_start, None)
     yesterday = await _window(yesterday_start, yesterday_same_time)
+    currencies = today["currencies"] | yesterday["currencies"]
+    currency = next(iter(currencies)) if len(currencies) == 1 else None
 
     return TodayMetricsResponse(
         as_of=now.isoformat() + "Z",
-        revenue=today["revenue"],
+        revenue=today["revenue"] if currency else None,
         units=today["units"],
         orders=today["orders"],
-        currency=today["currency"] or yesterday["currency"],
+        currency=currency,
         last_order_at=today["last_order_at"].isoformat() if today["last_order_at"] else None,
-        yesterday_revenue=yesterday["revenue"],
+        yesterday_revenue=yesterday["revenue"] if currency else None,
         yesterday_units=yesterday["units"],
         yesterday_orders=yesterday["orders"],
     )

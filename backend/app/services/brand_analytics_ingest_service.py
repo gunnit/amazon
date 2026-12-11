@@ -60,11 +60,10 @@ class BrandAnalyticsIngestService:
     async def _upsert_term(self, values: dict) -> None:
         stmt = pg_insert(BrandSearchTerm).values(**values)
         stmt = stmt.on_conflict_do_update(
-            constraint="uq_brand_search_terms_account_week_term",
+            constraint="uq_brand_search_terms_department_term",
             set_={
                 "week_end": stmt.excluded.week_end,
                 "search_frequency_rank": stmt.excluded.search_frequency_rank,
-                "department": stmt.excluded.department,
                 "top_clicked": stmt.excluded.top_clicked,
                 "contains_account_asin": stmt.excluded.contains_account_asin,
             },
@@ -79,7 +78,7 @@ class BrandAnalyticsIngestService:
         week_end: Optional[date] = None,
     ) -> int:
         """Ingest one reporting week (default: last settled). Idempotent per
-        (account, week_start, search_term)."""
+        (account, week_start, department, search_term)."""
         if account.account_type == AccountType.VENDOR:
             return 0
 
@@ -98,9 +97,12 @@ class BrandAnalyticsIngestService:
         # keep_asins makes the client stream-filter the marketplace-wide report
         # down to the account's own terms instead of materializing all of it.
         signal = client.get_brand_analytics_search_terms(
-            week_start, week_end, keep_asins=own_asins
+            week_start, week_end, keep_asins=own_asins, max_terms=None
         )
+        return await self.store_search_terms(account, week_start, week_end, own_asins, signal)
 
+    async def store_search_terms(self, account, week_start, week_end, own_asins, signal) -> int:
+        """Store verified rows for this account, including replays of a completed weekly report."""
         count = 0
         for term in signal.get("terms") or []:
             search_term = term.get("search_term")
@@ -120,7 +122,7 @@ class BrandAnalyticsIngestService:
                 "week_end": week_end,
                 "search_term": str(search_term)[:500],
                 "search_frequency_rank": term.get("search_frequency_rank"),
-                "department": term.get("department"),
+                "department": term.get("department") or "",
                 "top_clicked": top_clicked,
                 "contains_account_asin": True,
             })

@@ -1,3 +1,4 @@
+import { useContext } from 'react'
 import { ExternalLink, Target } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
@@ -8,7 +9,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog'
 import { useTranslation } from '@/i18n'
-import { formatEur } from '@/lib/market-research'
+import { ResearchMarketplace, formatMarketPrice } from '@/lib/market-research'
 import type { MarketSearchResult } from '@/types'
 
 interface ProductDetailDialogProps {
@@ -51,6 +52,7 @@ export default function ProductDetailDialog({
   averagePrice,
   averageBsr,
 }: ProductDetailDialogProps) {
+  const marketplace = useContext(ResearchMarketplace)
   const { t } = useTranslation()
 
   if (!product) return null
@@ -105,7 +107,7 @@ export default function ProductDetailDialog({
               <p className="text-xs text-muted-foreground">{t('marketResearch.price')}</p>
               <p className="text-lg font-bold">
                 {product.price != null && !product.price_unreliable
-                  ? formatEur(product.price)
+                  ? formatMarketPrice(product.price, marketplace)
                   : product.price_unreliable
                     ? t('marketResearch.priceUnreliable')
                     : '—'}

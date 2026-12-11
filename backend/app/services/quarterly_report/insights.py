@@ -77,7 +77,7 @@ class _Rules:
         scope = data.scope
         self.data = data
         self.lang = scope.language
-        self.fmt = Formatter(self.lang)
+        self.fmt = Formatter(self.lang, data.currency_code)
         self.labels = {
             "current": quarter_label(scope.year, scope.quarter),
             "previous": quarter_label(*previous_quarter(scope.year, scope.quarter)),
@@ -319,7 +319,7 @@ def _prompt(data: QuarterData, rules: list[Insight]) -> str:
 
 {build_lang_instruction(scope.language)}
 
-Quarter data. KPI units: "EUR" amounts, "units" counts, "x" multiples, "%" fractions (0.12 = 12%).
+Quarter data. Monetary KPIs use their stated currency. "units" counts, "x" multiples, "%" fractions (0.12 = 12%).
 "previous" is the previous quarter, "last_year" the same quarter last year. "provenance" says whether a
 figure is an Amazon actual or an estimate.
 {json.dumps(payload, ensure_ascii=False, indent=2, default=str)}

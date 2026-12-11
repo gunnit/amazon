@@ -1,6 +1,7 @@
+import { useContext } from 'react'
 import { useTranslation } from '@/i18n'
 import { Badge } from '@/components/ui/badge'
-import { formatEur, isUsablePrice } from '@/lib/market-research'
+import { ResearchMarketplace, formatMarketPrice, isUsablePrice } from '@/lib/market-research'
 import type { ProductSnapshot, CompetitorSnapshot } from '@/types'
 
 interface CompetitorTableProps {
@@ -40,6 +41,7 @@ function cellClass(result: CompareResult): string {
 }
 
 export default function CompetitorTable({ product, competitors }: CompetitorTableProps) {
+  const marketplace = useContext(ResearchMarketplace)
   const { t } = useTranslation()
 
   const rows = [
@@ -102,11 +104,12 @@ export default function CompetitorTable({ product, competitors }: CompetitorTabl
                     {t('marketResearch.priceUnreliable')}
                   </span>
                 ) : (
-                  formatEur(usablePriceOf(data))
+                  formatMarketPrice(usablePriceOf(data), marketplace)
                 )}
               </td>
-              <td className={`py-2 px-3 text-right ${isSource ? '' : cellClass(compare(product.bsr, data.bsr, true))}`}>
+              <td className={`py-2 px-3 text-right ${isSource || !product.bsr_category || product.bsr_category !== data.bsr_category ? '' : cellClass(compare(product.bsr, data.bsr, true))}`}>
                 {formatValue(data.bsr)}
+                {data.bsr != null && data.bsr_category && <div className="text-xs text-muted-foreground">{data.bsr_category}</div>}
               </td>
               <td className={`py-2 px-3 text-right ${isSource ? '' : cellClass(compare(product.review_count, data.review_count))}`}>
                 {formatValue(data.review_count)}

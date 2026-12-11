@@ -94,7 +94,8 @@ class DeckContext:
         self.metrics = metrics or {}
         self.narrative = narrative or {}
         self.language = "it" if str(language or "").lower().startswith("it") else "en"
-        self.fmt = Formatter(self.language)
+        source = (self.metrics.get("prospect") or {}).get("source") or {}
+        self.fmt = Formatter(self.language, source.get("currency") if source.get("kind") == "helium10_mt360" else "EUR")
         self.brand = str(self.metrics.get("brand_name") or "Brand").upper()
         self._base_strings = PPTX_STATIC_STRINGS
         self.rendered_block_ids: list[str] = []

@@ -4,11 +4,11 @@ from typing import List, Dict, Any, Optional
 from uuid import UUID
 from decimal import Decimal
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import and_, or_, select, func, cast, Date
+from sqlalchemy import select, func, cast, Date
 
 from app.models.amazon_account import AmazonAccount
 from app.models.sales_data import SalesData
-from app.models.advertising import AdvertisingMetrics, AdvertisingCampaign, AdvertisingMetricsByAsin
+from app.models.advertising import AdvertisingMetrics, AdvertisingCampaign, AdvertisingMetricsByAsin, AdvertisingReportRequest
 from app.models.product import Product, BSRHistory
 from app.services.data_extraction import DAILY_TOTAL_ASIN
 from app.services.ads_attribution import complete_sum, console_sales
@@ -339,7 +339,7 @@ class AnalyticsService:
         *,
         by_asin: bool,
     ) -> tuple[str, str]:
-        """Check both periods for an observed report row per account and day."""
+        """Check source coverage per account, day, and expected report type."""
         if not account_ids:
             return "none", "none"
 
@@ -364,40 +364,40 @@ class AnalyticsService:
             func.count().filter(observed.c.report_date >= date_from).label("current_days"),
             func.count().filter(observed.c.report_date < date_from).label("previous_days"),
         )
-        if by_asin:
-            # Older imports may have SP product rows on a day whose active SD
-            # campaign still lacks its product report (or vice versa).
-            product_rows = AdvertisingMetricsByAsin
-            campaign_product_exists = select(product_rows.campaign_id).where(
-                product_rows.campaign_id == AdvertisingMetrics.campaign_id,
-                product_rows.date == AdvertisingMetrics.date,
-            ).exists()
-            missing = select(
-                AdvertisingCampaign.account_id, AdvertisingMetrics.date.label("day"),
-            ).join(AdvertisingMetrics, AdvertisingMetrics.campaign_id == AdvertisingCampaign.id).where(
-                AdvertisingCampaign.account_id.in_(account_ids),
-                AdvertisingMetrics.date.between(previous_start, date_to),
-                func.lower(func.replace(AdvertisingCampaign.campaign_type, "_", "")).in_(
-                    ["sp", "sd", "sponsoredproducts", "sponsoreddisplay"]
-                ),
-                or_(AdvertisingMetrics.impressions > 0, AdvertisingMetrics.clicks > 0,
-                    AdvertisingMetrics.cost > 0, AdvertisingMetrics.attributed_sales_7d > 0),
-                ~campaign_product_exists,
-            ).distinct().subquery()
-            summary = summary.select_from(observed.outerjoin(missing, and_(
-                missing.c.account_id == observed.c.account_id, missing.c.day == observed.c.report_date,
-            ))).add_columns(
-                func.count(missing.c.day).filter(observed.c.report_date >= date_from).label("current_gaps"),
-                func.count(missing.c.day).filter(observed.c.report_date < date_from).label("previous_gaps"),
-            )
         row = (await self.db.execute(summary)).one()
 
-        expected_days = len(set(account_ids)) * ((date_to - date_from).days + 1)
+        # A row from one campaign cannot certify the other reports requested for
+        # that day. Completed empty provider reports also count as observations.
+        from app.config import settings
+        Receipt = AdvertisingReportRequest
 
-        return (
-            "partial" if by_asin and row.current_gaps else self._coverage_status(row.current_days, expected_days),
-            "partial" if by_asin and row.previous_gaps else self._coverage_status(row.previous_days, expected_days),
-        )
+        required = ({"sp_advertised_product", "sd_advertised_product"} if by_asin
+                    else {"sp_campaigns", "sb_campaigns", "sd_campaigns"})
+        current_profile = func.coalesce(func.nullif(AmazonAccount.advertising_profile_id, ""),
+                                        settings.AMAZON_ADS_PROFILE_ID)
+        receipts = (await self.db.execute(select(
+            Receipt.account_id, Receipt.report_type, Receipt.start_date, Receipt.end_date, Receipt.status,
+        ).join(AmazonAccount, AmazonAccount.id == Receipt.account_id).where(
+            Receipt.account_id.in_(account_ids), Receipt.profile_id == current_profile,
+            Receipt.report_type.in_(required), Receipt.start_date <= date_to, Receipt.end_date >= previous_start,
+        ).order_by(Receipt.requested_at, Receipt.id))).all()
+        states = {}
+        for receipt in receipts:
+            day = max(receipt.start_date, previous_start)
+            last = min(receipt.end_date, date_to)
+            while day <= last:
+                states[(receipt.account_id, day, receipt.report_type)] = receipt.status
+                day += timedelta(days=1)
+
+        def period_status(start, end, observed_days):
+            statuses = [state for (_, day, _), state in states.items() if start <= day <= end]
+            required_count = len(set(account_ids)) * ((end - start).days + 1) * len(required)
+            if required_count > 0 and sum(state == "completed" for state in statuses) == required_count:
+                return "full"
+            return "partial" if observed_days or "completed" in statuses else "none"
+
+        return (period_status(date_from, date_to, row.current_days),
+                period_status(previous_start, date_from - timedelta(days=1), row.previous_days))
 
     @staticmethod
     def _coverage_status(observed_days: int, expected_days: int) -> str:
@@ -443,6 +443,8 @@ class AnalyticsService:
         language: str = "en",
     ) -> Dict[str, Any]:
         """Compare total sales with ad-attributed sales for the selected period."""
+        from app.services.catalog_service import _marketplace_currency
+
         self._validate_group_by(group_by)
         asin = self._normalize_optional_asin(asin)
 
@@ -450,11 +452,13 @@ class AnalyticsService:
         if account_ids:
             types_rows = (
                 await self.db.execute(
-                    select(AmazonAccount.id, AmazonAccount.account_type).where(
+                    select(AmazonAccount.id, AmazonAccount.account_type, AmazonAccount.marketplace_country).where(
                         AmazonAccount.id.in_(account_ids)
                     )
                 )
             ).all()
+        currencies = sorted({_marketplace_currency(row.marketplace_country) for row in types_rows})
+        mixed_currency = len(currencies) > 1
         granularity = granularity_for_account_types([r.account_type for r in types_rows])
         # Monthly (vendor-only) data cannot be split into coherent daily/weekly
         # buckets, so force a monthly cadence regardless of the requested group.
@@ -494,6 +498,11 @@ class AnalyticsService:
         ads_comparable = ads_coverage == previous_ads_coverage == "full"
         comparisons = {"total_sales": retail_comparable, "ad_sales": ads_comparable, "ad_spend": ads_comparable}
 
+        if mixed_currency:
+            # Retail, spend and attributed sales must share a unit before any
+            # totals, sales shares or period comparisons can be interpreted.
+            current_totals = dict.fromkeys(current_totals)
+            current_series = []
         summary = {}
         for key, value in current_totals.items():
             comparable = comparisons.get(key, retail_comparable and ads_comparable)
@@ -517,6 +526,8 @@ class AnalyticsService:
         )
 
         response: Dict[str, Any] = {
+            "currency": currencies[0] if len(currencies) == 1 else None,
+            "currencies": currencies,
             "summary": {
                 **summary,
                 "period_start": date_from,
@@ -542,7 +553,7 @@ class AnalyticsService:
             "previous_retail_account_days": previous_retail_days,
         }
 
-        if asin is None:
+        if asin is None and not mixed_currency:
             response["asin_breakdown"] = await self._fetch_asin_breakdown(
                 account_ids=account_ids,
                 date_from=date_from,

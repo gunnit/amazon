@@ -1,5 +1,6 @@
 """Tests for the Brand Analysis data source adapters."""
 import asyncio
+import os
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
@@ -8,6 +9,7 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pandas as pd
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -79,6 +81,38 @@ def _sample_rows() -> list[dict]:
 
 def _run(coro):
     return asyncio.run(coro)
+
+
+@pytest.mark.skipif(not os.getenv("TEST_DATABASE_URL"), reason="requires PostgreSQL")
+@pytest.mark.asyncio
+async def test_brand_year_totals_include_business_orders_once():
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+    from app.models.amazon_account import AmazonAccount, AccountType
+    from app.models.sales_data import SalesData
+    from app.models.user import Organization
+
+    engine = create_async_engine(os.environ["TEST_DATABASE_URL"])
+    try:
+        async with async_sessionmaker(engine)() as db:
+            org = Organization(name="Test shop", slug=f"business-sales-{uuid4().hex}")
+            db.add(org)
+            await db.flush()
+            account = AmazonAccount(organization_id=org.id, account_name="Example", account_type=AccountType.SELLER,
+                                    marketplace_country="IT", marketplace_id="EXAMPLE", seller_id="EXAMPLE")
+            db.add(account)
+            await db.flush()
+            asin = "B0EXAMPLE1"
+            db.add(SalesData(account_id=account.id, asin=asin, date=date(2025, 6, 8),
+                             ordered_product_sales=27.30, ordered_product_sales_b2b=27.30,
+                             units_ordered=3, units_ordered_b2b=3))
+            await db.flush()
+            source = AmazonAccountDataSource(db, account.id, org.id, asin_list=[asin])
+            source._catalog_cache[asin] = {"title": "Sample item"}
+            record = (await source.fetch_year(2025)).rows.iloc[0]
+            assert record["revenue"] == 27.3
+            assert record["units"] == 3
+    finally:
+        await engine.dispose()
 
 
 def test_manual_upload_data_source_parses_existing_files():
@@ -317,6 +351,7 @@ def test_amazon_account_data_source_raises_for_missing_2025_data():
 def test_amazon_account_data_source_uses_local_product_snapshot_when_available():
     product = SimpleNamespace(
         title="Local Knife",
+        account=SimpleNamespace(account_type="seller"),
         brand="Acme",
         category="Kitchen",
         subcategory="Knives",

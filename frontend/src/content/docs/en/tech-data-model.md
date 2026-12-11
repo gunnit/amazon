@@ -63,7 +63,7 @@
 
 ## Migrations
 
-44 revisions, applied on deploy by `alembic upgrade head` in the start command.
+45 revisions, applied on deploy by `alembic upgrade head` in the start command.
 
 - `001_initial_schema`
 - `002_align_schema`
@@ -109,3 +109,4 @@
 - `039_seller_asin_reports`
 - `040_seller_asin_periods`
 - `041_ads_report_requests`
+- `042_brand_search_departments`

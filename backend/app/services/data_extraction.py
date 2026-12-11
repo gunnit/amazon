@@ -21,6 +21,7 @@ from app.models.returns_data import ReturnData
 from app.models.sales_data import SalesData
 from app.models.inventory import InventoryData
 from app.models.product import BSRHistory, Product
+from app.core.amazon.catalog_metrics import catalog_fields, catalog_reference_price
 from app.core.exceptions import AmazonAPIError
 
 logger = logging.getLogger(__name__)
@@ -30,16 +31,7 @@ logger = logging.getLogger(__name__)
 # trends, and comparison queries.  Real per-ASIN rows use actual ASINs.
 DAILY_TOTAL_ASIN = "__DAILY_TOTAL__"
 
-# Surfaced when the vendor sales sync had to fall back from the Vendor Sales /
-# Sales Diagnostic report (true shipped revenue) to purchase-order netCost.
-# Purchase-order data approximates *vendor cost of goods ordered by Amazon*,
-# not shipped revenue to customers — dashboards must show this as estimated.
-VENDOR_SALES_FALLBACK_WARNING = "VENDOR_SALES_FROM_PO_FALLBACK"
-VENDOR_SALES_FALLBACK_MESSAGE = (
-    "Vendor sales revenue is estimated from purchase-order netCost because the "
-    "Vendor Sales report was unavailable. Totals may differ "
-    "from Vendor Central shipped revenue."
-)
+VENDOR_MARKETPLACE_MISMATCH = "VENDOR_MARKETPLACE_MISMATCH"
 
 # Vendor sales data settles with a few days of lag; the current (incomplete)
 # reporting period is never requested.
@@ -137,19 +129,10 @@ def _month_windows(start_date: date, end_date: date) -> List[tuple]:
     return windows
 
 
-def _vendor_ordered_metrics(entry: dict, sourcing_only: bool):
-    if sourcing_only:
-        # Amazon only publishes ordered amounts/units in the MANUFACTURING
-        # view. Shipping currency still comes from the account's report.
-        return None, None, entry["shippedRevenue"]["currencyCode"]
-    revenue = entry.get("orderedRevenue", {})
-    amount = Decimal(str(revenue.get("amount", 0))) if isinstance(revenue, dict) else Decimal("0")
-    currency = revenue.get("currencyCode", "EUR") if isinstance(revenue, dict) else "EUR"
-    return entry.get("orderedUnits", 0) or 0, amount, currency
-
-
-def _sourcing_day_rows(aggregates, asin_rows, start, end, currency):
-    """Keep days whose complete, single-currency ASIN detail matches Amazon's total."""
+def _vendor_day_rows(aggregates, asin_rows, start, end, currency, *, shipped):
+    """Accept only dated, single-currency ASIN detail that matches Amazon's day total."""
+    money_fields = ("shippedRevenue", "shippedCogs") if shipped else ("orderedRevenue",)
+    unit_field = "shippedUnits" if shipped else "orderedUnits"
     by_date = {}
     items = {}
     invalid = set()
@@ -163,15 +146,13 @@ def _sourcing_day_rows(aggregates, asin_rows, start, end, currency):
             if not start <= day <= end:
                 continue
             try:
-                revenue = Decimal(str(row["shippedRevenue"]["amount"]))
-                cogs = Decimal(str(row["shippedCogs"]["amount"]))
-                units = row["shippedUnits"]
+                amounts = tuple(Decimal(str(row[field]["amount"])) for field in money_fields)
+                units = row[unit_field]
                 if (DataExtractionService._parse_report_date(row["endDate"]) != day
-                        or row["shippedRevenue"]["currencyCode"] != currency
-                        or row["shippedCogs"]["currencyCode"] != currency
-                        or not revenue.is_finite() or not cogs.is_finite() or type(units) is not int):
+                        or any(row[field]["currencyCode"] != currency for field in money_fields)
+                        or not all(amount.is_finite() for amount in amounts) or type(units) is not int):
                     raise ValueError
-                metrics = (revenue, cogs, units)
+                metrics = (*amounts, units)
                 if by_asin:
                     asin = row["asin"]
                     day_items = items.setdefault(day, {})
@@ -187,18 +168,27 @@ def _sourcing_day_rows(aggregates, asin_rows, start, end, currency):
 
     accepted_aggregates = []
     accepted_items = []
-    for day, (aggregate, (revenue, cogs, units)) in by_date.items():
+    for day, (aggregate, totals) in by_date.items():
         if day in invalid:
             continue
         day_items = items.get(day, {})
         metrics = [values for _row, values in day_items.values()]
-        if (sum(value[0] for value in metrics) != revenue
-                or sum(value[1] for value in metrics) != cogs
-                or sum(value[2] for value in metrics) != units):
+        if any(sum(row[i] for row in metrics) != total for i, total in enumerate(totals)):
             continue
         accepted_aggregates.append(aggregate)
         accepted_items.extend(row for row, _values in day_items.values())
     return accepted_aggregates, accepted_items
+
+
+def _vendor_daily_report(report, start, end, currency, view):
+    aggregates, items = _vendor_day_rows(
+        report.get("salesAggregate") or [], report.get("salesByAsin") or [], start, end, currency,
+        shipped=view == "SOURCING",
+    )
+    days = {date.fromisoformat(r["startDate"][:10]): {DAILY_TOTAL_ASIN: r} for r in aggregates}
+    for item in items:
+        days[date.fromisoformat(item["startDate"][:10])][item["asin"]] = item
+    return days
 
 
 class DataExtractionService:
@@ -208,9 +198,7 @@ class DataExtractionService:
         self.db = db
         # Each backfill reuses its extraction service across 15-day windows.
         self._sourcing_only_sales_accounts: set[UUID] = set()
-        # Populated by sync_vendor_sales_data when the PO fallback path is used.
-        # sync_account reads it to add a non-fatal warning to the account.
-        self.vendor_sales_used_po_fallback: bool = False
+        self.vendor_sales_marketplace_mismatch = False
         # Populated by the backfill methods: windows in the requested range that
         # had to be skipped (throttled past retries, failed report, no data).
         # The runner uses it to mark a backfill as partial instead of success.
@@ -614,9 +602,12 @@ class DataExtractionService:
 
                 if account.account_type == AccountType.VENDOR:
                     sales_count = await self.sync_vendor_sales_data(account, organization)
-                    if self.vendor_sales_used_po_fallback:
-                        warning_messages.append(VENDOR_SALES_FALLBACK_MESSAGE)
-                        warning_codes.append(VENDOR_SALES_FALLBACK_WARNING)
+                    if self.vendor_sales_marketplace_mismatch:
+                        warning_messages.append("Amazon rejected the selected marketplace for this Vendor account.")
+                        warning_codes.append(VENDOR_MARKETPLACE_MISMATCH)
+                    elif self.vendor_sales_months_skipped:
+                        warning_messages.append("Amazon did not supply all requested Vendor Retail sales dates.")
+                        warning_codes.append("VENDOR_SALES_INCOMPLETE")
                     await self._touch_sync(account)
                     inventory_count = await _run_optional_step(
                         "Inventory",
@@ -705,7 +696,9 @@ class DataExtractionService:
     async def _upsert_sales_record(self, values: dict) -> None:
         """Insert or update a sales record using ON CONFLICT DO UPDATE."""
         stmt = pg_insert(SalesData).values(**values)
-        columns = ("currency", "shipped_revenue", "shipped_units", "shipped_cogs")
+        columns = ("currency",)
+        if values.get("shipped_revenue") is not None:
+            columns += ("shipped_revenue", "shipped_units", "shipped_cogs")
         if "asin_report_at" in values:
             columns += ("asin_report_at",)
         # SOURCING provides no order or traffic metrics. Preserve previous
@@ -716,7 +709,7 @@ class DataExtractionService:
                 "ordered_product_sales_b2b", "total_order_items", "browser_sessions",
                 "mobile_sessions", "page_views",
             )
-        updates = {name: stmt.excluded[name] for name in columns}
+        updates = {name: stmt.excluded[name] for name in columns if name in values}
         if values["asin"] == DAILY_TOTAL_ASIN and "asin_report_at" not in values:
             # A change in Amazon's later aggregate re-queues this day for a new
             # child report while keeping the previous report ahead of order estimates.
@@ -781,12 +774,29 @@ class DataExtractionService:
                 if (not asin or asin == DAILY_TOTAL_ASIN or asin in metrics or not revenue.is_finite()
                         or type(units) is not int or type(orders) is not int):
                     raise ValueError
-                metrics[asin] = {"units": units, "revenue": str(revenue), "orders": orders}
+                metrics[asin] = {"units": units, "revenue": str(revenue), "orders": orders,
+                                 "currency": sales["orderedProductSales"].get("currencyCode")}
             except (TypeError, KeyError, ValueError, InvalidOperation):
                 logger.warning("Incomplete seller ASIN period for %s %s..%s", account_id, start_date, end_date)
                 return False
         if not metrics:
-            return False
+            # A settled no-sales period can legitimately contain zero child
+            # rows. Require an explicit zero for each day to distinguish a
+            # complete empty snapshot from an unpublished or partial report.
+            span = (end_date - start_date).days + 1
+            expected_dates = {(start_date + timedelta(days=n)).isoformat() for n in range(span)}
+            days = report.get("by_date") or []
+            if not expected_dates or len(days) != len(expected_dates):
+                return False
+            try:
+                for day in days:
+                    summary = day["salesByDate"]
+                    if (summary["unitsOrdered"] != 0 or summary["totalOrderItems"] != 0
+                            or Decimal(str(summary["orderedProductSales"]["amount"])) != 0):
+                        return False
+                    expected_dates.remove(day["date"])
+            except (TypeError, KeyError, ValueError, InvalidOperation):
+                return False
         stmt = pg_insert(SellerAsinPeriod).values(account_id=account_id, start_date=start_date,
                     end_date=end_date, captured_at=captured_at, metrics=metrics)
         await self.db.execute(stmt.on_conflict_do_update(
@@ -914,7 +924,6 @@ class DataExtractionService:
         organization=None,
         start_date: Optional[date] = None,
         end_date: Optional[date] = None,
-        allow_po_fallback: bool = True,
     ) -> int:
         """Sync vendor sales from the SP-API Vendor Sales report.
 
@@ -922,12 +931,8 @@ class DataExtractionService:
         per request), giving one row per ASIN per day plus a daily aggregate —
         the same granularity as seller accounts, so charts and forecasts see a
         uniform daily series. Vendor data settles with a few days of lag, so the
-        trailing unsettled days are excluded. If no window yields report data we
-        fall back to purchase-order netCost as an estimated revenue proxy, but
-        only for days that have no rows yet (the fallback never overwrites
-        report-derived data). The backfill disables the fallback entirely: a
-        throttled-out historical window must stay empty for a clean retry, not
-        get seeded with PO estimates."""
+        trailing unsettled days are excluded. Missing reports leave gaps available
+        for retry. Purchase orders measure wholesale procurement separately."""
         if not start_date:
             start_date = date.today() - timedelta(days=VENDOR_SYNC_DEFAULT_DAYS)
         if not end_date:
@@ -938,413 +943,114 @@ class DataExtractionService:
 
         client = self._create_sp_api_client(account, organization)
 
-        # Reset the fallback flag on every run so a successful report sync clears
-        # the previous warning state.
-        self.vendor_sales_used_po_fallback = False
+        self.vendor_sales_marketplace_mismatch = False
         self.vendor_sales_months_skipped = 0
 
-        # Accumulate daily totals for DAILY_TOTAL_ASIN sentinel records.
-        # Keys are dates; values are dicts with running totals.
-        daily_totals: Dict[date, dict] = {}
+        from app.services.catalog_service import _CURRENCY_BY_MARKETPLACE
 
-        def _accumulate_daily(
-            entry_date: date,
-            units: Optional[int],
-            sales: Optional[Decimal],
-            order_items: Optional[int],
-            currency: str,
-            shipped_revenue: Optional[Decimal] = None,
-            shipped_units: Optional[int] = None,
-            shipped_cogs: Optional[Decimal] = None,
-        ):
-            if entry_date in daily_totals:
-                dt = daily_totals[entry_date]
-                if units is not None:
-                    dt["units_ordered"] += units
-                    dt["ordered_product_sales"] += sales
-                    dt["total_order_items"] += order_items
-                if shipped_revenue is not None:
-                    dt["shipped_revenue"] = shipped_revenue
-                if shipped_units is not None:
-                    dt["shipped_units"] = shipped_units
-                if shipped_cogs is not None:
-                    dt["shipped_cogs"] = shipped_cogs
-            else:
-                daily_totals[entry_date] = {
-                    "units_ordered": units,
-                    "ordered_product_sales": sales,
-                    "total_order_items": order_items,
-                    "currency": currency,
-                    "shipped_revenue": shipped_revenue,
-                    "shipped_units": shipped_units,
-                    "shipped_cogs": shipped_cogs,
-                }
-
-        # Request the Vendor Sales report in day-granularity windows (max 15
-        # days each). Each window is handled fetch-first / replace-only-on-
-        # success: the report is fetched before any delete, and the window's
-        # existing rows are only cleared and repopulated once we actually hold
-        # fresh data. A failed or empty fetch (FATAL, not-yet-settled,
-        # throttle-exhausted) is logged and skipped, leaving the existing rows
-        # for that window intact so a transient Amazon error can never wipe
-        # populated dates.
         count = 0
         windows = _day_windows(start_date, end_date)
-        report_rows_seen = False
-
         for window_start, window_end in windows:
             try:
                 report = self._primary_vendor_sales_report(client, account, window_start, window_end)
             except AmazonAPIError as exc:
-                # A single window failing must not abort the others, and must
-                # not delete that window's rows; only an all-windows failure
-                # triggers the PO fallback below.
                 logger.warning(
                     "Vendor sales report unavailable for %s %s..%s, leaving existing rows untouched: %s",
                     account.account_name, window_start, window_end, exc,
                 )
                 self.vendor_sales_months_skipped += 1
+                if "requested marketplaceid did not match the marketplace associated with the selling partner account" in str(exc).casefold():
+                    self.vendor_sales_marketplace_mismatch = True
+                    break
                 continue
 
-            sales_by_asin = report.get("salesByAsin", []) or []
-            sales_aggregate = report.get("salesAggregate", []) or []
             sourcing_only = account.id in self._sourcing_only_sales_accounts
             if sourcing_only:
-                from app.services.catalog_service import _marketplace_currency
-
-                # Use only dates Amazon actually reported. A sparse or empty
-                # SOURCING response must not erase other dates or invent coverage.
-                expected_days = (window_end - window_start).days + 1
-                sales_aggregate, sales_by_asin = _sourcing_day_rows(
-                    sales_aggregate, sales_by_asin, window_start, window_end,
-                    _marketplace_currency(account.marketplace_country),
-                )
-                reported_dates = {self._parse_report_date(entry["startDate"]) for entry in sales_aggregate}
-                if reported_dates and len(reported_dates) < expected_days:
-                    self.vendor_sales_months_skipped += 1
-                    logger.warning("Incomplete SOURCING days for %s %s..%s", account.account_name, window_start, window_end)
-            if not sales_by_asin and not sales_aggregate:
-                # No data for the window: do not delete; previously populated
-                # dates must survive an empty re-fetch.
-                logger.warning(
-                    "Vendor sales report returned no data for %s %s..%s, leaving existing rows untouched",
-                    account.account_name, window_start, window_end,
-                )
-                self.vendor_sales_months_skipped += 1
-                continue
-
-            # Also fetch the SOURCING view for shipped (sell-through) metrics,
-            # which match Vendor Central "Ricavi spediti". Best-effort: a missing
-            # or failed SOURCING report leaves shipped values null for the window
-            # and never aborts it. Both per-ASIN and aggregate entries are daily,
-            # so shipped values are keyed by (asin, date) / date.
-            shipped_by_asin_date: Dict[tuple, dict] = {}
-            shipped_agg_by_date: Dict[date, dict] = {}
-            if sourcing_only:
-                sreport = {"salesAggregate": sales_aggregate, "salesByAsin": sales_by_asin}
+                ordered_report, shipped_report = {}, report
             else:
+                ordered_report = report
                 try:
-                    sreport = client.get_vendor_sales_report(
+                    shipped_report = client.get_vendor_sales_report(
                         window_start, window_end, distributor_view="SOURCING"
                     )
                 except AmazonAPIError as exc:
-                    logger.warning(
-                        "Vendor SOURCING sales report unavailable for %s %s..%s, "
-                        "shipped metrics left null: %s",
-                        account.account_name, window_start, window_end, exc,
-                    )
-                    sreport = {}
+                    logger.warning("Vendor SOURCING sales report unavailable for %s %s..%s: %s",
+                                   account.account_name, window_start, window_end, exc)
+                    shipped_report = {}
 
-            # When SOURCING answered, an ASIN-day it did not list shipped zero;
-            # writing NULL instead would make it fall back to ordered revenue and
-            # inflate every per-ASIN sum above the sentinel.
-            sourcing_ok = bool(sreport.get("salesByAsin") or sreport.get("salesAggregate"))
+            market_currency = _CURRENCY_BY_MARKETPLACE.get(getattr(account, "marketplace_country", ""))
+            if not market_currency:
+                self.vendor_sales_months_skipped += 1
+                continue
+            reports = [(ordered_report, "MANUFACTURING"), (shipped_report, "SOURCING")]
+            days_by_view = []
+            for source, view in reports:
+                spec = source.get("reportSpecification") or {}
+                if "marketplaceIds" in spec and spec["marketplaceIds"] != [account.marketplace_id]:
+                    self.vendor_sales_marketplace_mismatch = True
+                    break
+                options = spec.get("reportOptions") or {}
+                if options.get("reportPeriod", "DAY") != "DAY" or options.get("distributorView", view) != view:
+                    days_by_view.append({})
+                else:
+                    days_by_view.append(_vendor_daily_report(source, window_start, window_end, market_currency, view))
+            if self.vendor_sales_marketplace_mismatch:
+                self.vendor_sales_months_skipped += 1
+                break
+            ordered, shipped = days_by_view
+            complete_dates = shipped.keys() if sourcing_only else ordered.keys() & shipped.keys()
+            if len(complete_dates) < (window_end - window_start).days + 1:
+                self.vendor_sales_months_skipped += 1
 
-            for sentry in sreport.get("salesByAsin", []) or []:
-                sasin = sentry.get("asin")
-                sdate = self._parse_report_date(sentry.get("startDate"))
-                if not sasin or not sdate:
-                    continue
-                s_rev = sentry.get("shippedRevenue", {})
-                s_cogs = sentry.get("shippedCogs", {})
-                shipped_by_asin_date[(sasin, sdate)] = {
-                    "revenue": Decimal(str(s_rev.get("amount", 0))) if isinstance(s_rev, dict) else Decimal("0"),
-                    "units": sentry.get("shippedUnits", 0) or 0,
-                    "cogs": Decimal(str(s_cogs.get("amount", 0))) if isinstance(s_cogs, dict) else Decimal("0"),
-                }
-
-            for s_agg in sreport.get("salesAggregate", []) or []:
-                sdate = self._parse_report_date(s_agg.get("startDate"))
-                if not sdate:
-                    continue
-                s_rev = s_agg.get("shippedRevenue", {})
-                s_cogs = s_agg.get("shippedCogs", {})
-                shipped_agg_by_date[sdate] = {
-                    "revenue": Decimal(str(s_rev.get("amount", 0))) if isinstance(s_rev, dict) else Decimal("0"),
-                    "units": s_agg.get("shippedUnits", 0) or 0,
-                    "cogs": Decimal(str(s_cogs.get("amount", 0))) if isinstance(s_cogs, dict) else Decimal("0"),
-                }
-
-            if sourcing_only:
-                # Retain previous ordered figures. ASINs no longer included in
-                # the fresh report shipped zero on its covered days.
-                await self.db.execute(
-                    update(SalesData).where(
-                        SalesData.account_id == account.id, SalesData.date.in_(reported_dates),
-                    ).values(shipped_revenue=0, shipped_units=0, shipped_cogs=0)
-                )
-                returned_keys = [
-                    (e["asin"], self._parse_report_date(e["startDate"])) for e in sales_by_asin
-                    if e.get("asin") and e.get("customerReturns") is not None
-                ]
-                if returned_keys:
+            for day in sorted(ordered.keys() | shipped.keys()):
+                day_orders, day_shipments = ordered.get(day, {}), shipped.get(day, {})
+                # A missing ASIN means zero only in a reconciled view. Do not
+                # change the other view's columns when its report was partial.
+                reset = {}
+                if day_orders:
+                    reset.update(units_ordered=0, ordered_product_sales=0, total_order_items=None)
+                if day_shipments:
+                    reset.update(shipped_units=0, shipped_revenue=0, shipped_cogs=0)
+                await self.db.execute(update(SalesData).where(
+                    SalesData.account_id == account.id, SalesData.date == day
+                ).values(**reset))
+                returns_rows = day_shipments if sourcing_only else day_orders
+                return_keys = [asin for asin, row in returns_rows.items()
+                               if asin != DAILY_TOTAL_ASIN and type(row.get("customerReturns")) is int]
+                if return_keys:
                     await self.db.execute(delete(ReturnData).where(
-                        ReturnData.account_id == account.id,
-                        tuple_(ReturnData.asin, ReturnData.return_date).in_(returned_keys),
+                        ReturnData.account_id == account.id, ReturnData.return_date == day, ReturnData.asin.in_(return_keys),
                     ))
-            else:
-                # Both sales and returns are replaced from the primary report.
-                await self.db.execute(delete(SalesData).where(
-                    SalesData.account_id == account.id,
-                    SalesData.date >= window_start, SalesData.date <= window_end,
-                ))
-                await self.db.execute(delete(ReturnData).where(
-                    ReturnData.account_id == account.id,
-                    ReturnData.return_date >= window_start, ReturnData.return_date <= window_end,
-                ))
-
-            ordered_keys: set = set()
-            for entry in sales_by_asin:
-                asin = entry.get("asin")
-                entry_date = self._parse_report_date(entry.get("startDate"))
-                if not asin or not entry_date:
-                    continue
-
-                units, amount, currency = _vendor_ordered_metrics(entry, sourcing_only)
-
-                shipped = shipped_by_asin_date.get((asin, entry_date))
-                if shipped is None and sourcing_ok:
-                    shipped = {"revenue": Decimal("0"), "units": 0, "cogs": Decimal("0")}
-                ordered_keys.add((asin, entry_date))
-                await self._upsert_sales_record({
-                    "account_id": account.id,
-                    "date": entry_date,
-                    "asin": asin,
-                    "sku": None,
-                    "units_ordered": units,
-                    "units_ordered_b2b": None if sourcing_only else 0,
-                    "ordered_product_sales": amount,
-                    "ordered_product_sales_b2b": None if sourcing_only else Decimal("0"),
-                    "total_order_items": units,
-                    "currency": currency,
-                    "shipped_revenue": shipped["revenue"] if shipped else None,
-                    "shipped_units": shipped["units"] if shipped else None,
-                    "shipped_cogs": shipped["cogs"] if shipped else None,
-                })
-                count += 1
-                report_rows_seen = True
-
-                # The vendor sales report carries returned units per ASIN per
-                # month in the same row. Persist them to returns_data so the
-                # returns analytics endpoint can aggregate real vendor returns.
-                # The report does not expose return reasons, so reason/disposition
-                # stay null. Skip zero-return ASINs to avoid empty noise rows.
-                returned_units = self._parse_int(entry.get("customerReturns"))
-                if returned_units > 0:
-                    await self._upsert_return_record({
-                        "account_id": account.id,
-                        "amazon_order_id": None,
-                        "asin": asin,
-                        "sku": None,
-                        "return_date": entry_date,
-                        "quantity": returned_units,
-                        "reason": None,
-                        "disposition": None,
-                        "detailed_disposition": None,
+                for asin in sorted(day_orders.keys() | day_shipments.keys()):
+                    order, shipment = day_orders.get(asin, {}), day_shipments.get(asin, {})
+                    await self._upsert_sales_record({
+                        "account_id": account.id, "date": day, "asin": asin,
+                        "units_ordered": order.get("orderedUnits", 0) if day_orders else None,
+                        "ordered_product_sales": Decimal(str(order.get("orderedRevenue", {}).get("amount", 0))) if day_orders else None,
+                        "units_ordered_b2b": None, "ordered_product_sales_b2b": None, "total_order_items": None,
+                        "currency": market_currency,
+                        "shipped_units": shipment.get("shippedUnits", 0) if day_shipments else None,
+                        "shipped_revenue": Decimal(str(shipment.get("shippedRevenue", {}).get("amount", 0))) if day_shipments else None,
+                        "shipped_cogs": Decimal(str(shipment.get("shippedCogs", {}).get("amount", 0))) if day_shipments else None,
                     })
-
-            # Surface shipped-only / end-of-life ASINs: those present in SOURCING
-            # (shipped > 0) but absent from the MANUFACTURING report get a row with
-            # ordered fields zeroed and the shipped values set, on the shipped day.
-            for (sasin, sdate), shipped in shipped_by_asin_date.items():
-                if (sasin, sdate) in ordered_keys or shipped["revenue"] <= 0:
-                    continue
-                await self._upsert_sales_record({
-                    "account_id": account.id,
-                    "date": sdate,
-                    "asin": sasin,
-                    "sku": None,
-                    "units_ordered": 0,
-                    "units_ordered_b2b": 0,
-                    "ordered_product_sales": Decimal("0"),
-                    "ordered_product_sales_b2b": Decimal("0"),
-                    "total_order_items": 0,
-                    "currency": "EUR",
-                    "shipped_revenue": shipped["revenue"],
-                    "shipped_units": shipped["units"],
-                    "shipped_cogs": shipped["cogs"],
-                })
-                count += 1
-
-            # Use Amazon's own daily aggregates for the daily-total sentinel so
-            # the dashboard total matches the report (no per-ASIN re-summing).
-            # Shipped totals come from the SOURCING salesAggregate matched on the
-            # same day.
-            for agg in sales_aggregate:
-                agg_date = self._parse_report_date(agg.get("startDate"))
-                if not agg_date:
-                    continue
-                units, amount, currency = _vendor_ordered_metrics(agg, sourcing_only)
-                shipped_day = shipped_agg_by_date.get(agg_date)
-                _accumulate_daily(
-                    agg_date, units, amount, units, currency,
-                    shipped_revenue=shipped_day["revenue"] if shipped_day else None,
-                    shipped_units=shipped_day["units"] if shipped_day else None,
-                    shipped_cogs=shipped_day["cogs"] if shipped_day else None,
-                )
-                report_rows_seen = True
-
-            # Guarantee a continuous daily series: a settled day Amazon omitted
-            # from the aggregate is a true zero-sales day, and downstream gap
-            # detection relies on the sentinel row existing for every date.
-            # Only fill from the first day Amazon actually reported, so a window
-            # straddling the start of Amazon's daily-data horizon never gets
-            # fabricated zeros for days the report simply does not cover.
-            agg_dates = [
-                d for d in (
-                    self._parse_report_date(a.get("startDate")) for a in sales_aggregate
-                ) if d
-            ]
-            if agg_dates and not sourcing_only:
-                cursor_day = min(agg_dates)
-                while cursor_day <= window_end:
-                    if cursor_day not in daily_totals:
-                        _accumulate_daily(cursor_day, 0, Decimal("0"), 0, "EUR")
-                    cursor_day += timedelta(days=1)
-
-        if not report_rows_seen and (not allow_po_fallback or account.id in self._sourcing_only_sales_accounts):
-            await self.db.flush()
-            logger.info(
-                "Vendor sales window %s..%s yielded no report data for %s; "
-                "PO fallback disabled, window left untouched",
-                start_date, end_date, account.account_name,
-            )
-            return count
-
-        if not report_rows_seen:
-            self.vendor_sales_used_po_fallback = True
-            logger.warning(
-                "Vendor sales report returned no data for %s (%d window(s) attempted); "
-                "falling back to purchase-order netCost as an estimated revenue proxy",
-                account.account_name, len(windows),
-            )
-            # Fall back to purchase orders — aggregate by (date, asin) since
-            # multiple POs can contain the same ASIN on the same day.
-            # NOTE: netCost is the vendor's per-unit cost, not Amazon's shipped
-            # revenue to customers. Treat downstream totals as estimated.
-            try:
-                orders = client.get_vendor_purchase_orders(start_date, end_date)
-            except AmazonAPIError as exc:
-                # PO fetch failed too: leave any existing rows in place rather
-                # than wiping the window with nothing to replace it.
-                logger.warning(
-                    "Vendor purchase-order fallback unavailable for %s %s..%s, "
-                    "leaving existing rows untouched: %s",
-                    account.account_name, start_date, end_date, exc,
-                )
-                orders = []
-            aggregated: Dict[tuple, dict] = {}
-
-            for order in orders:
-                po_date_str = order.get("orderDetails", {}).get("purchaseOrderDate")
-                if not po_date_str:
-                    continue
-                try:
-                    po_date = date.fromisoformat(po_date_str[:10])
-                except ValueError:
-                    continue
-
-                items = order.get("orderDetails", {}).get("items", [])
-                for item in items:
-                    asin = item.get("amazonProductIdentifier")
-                    if not asin:
-                        continue
-
-                    cost = item.get("netCost", {})
-                    amount = Decimal(str(cost.get("amount", 0))) if isinstance(cost, dict) else Decimal("0")
-                    currency = cost.get("currencyCode", "EUR") if isinstance(cost, dict) else "EUR"
-                    qty = item.get("orderedQuantity", {}).get("amount", 0) if isinstance(item.get("orderedQuantity"), dict) else 0
-
-                    key = (po_date, asin)
-                    if key in aggregated:
-                        agg = aggregated[key]
-                        agg["units_ordered"] += qty
-                        agg["ordered_product_sales"] += amount * qty if qty else amount
-                        agg["total_order_items"] += qty
-                    else:
-                        aggregated[key] = {
-                            "account_id": account.id,
-                            "date": po_date,
-                            "asin": asin,
-                            "sku": item.get("vendorProductIdentifier"),
-                            "units_ordered": qty,
-                            "units_ordered_b2b": 0,
-                            "ordered_product_sales": amount * qty if qty else amount,
-                            "ordered_product_sales_b2b": Decimal("0"),
-                            "total_order_items": qty,
-                            "currency": currency,
-                        }
-
-            # The PO fallback is strictly gap-filling: estimated netCost rows are
-            # only written for days that have no sales rows at all, and nothing
-            # is ever deleted. Report-derived data (written by an earlier
-            # successful sync) always wins over the PO estimate — a transient
-            # all-windows report failure must never degrade good history.
-            existing_dates: set = set()
-            if aggregated:
-                result = await self.db.execute(
-                    select(SalesData.date)
-                    .where(
-                        SalesData.account_id == account.id,
-                        SalesData.date >= start_date,
-                        SalesData.date <= end_date,
-                    )
-                    .distinct()
-                )
-                existing_dates = {row[0] for row in result.all()}
-
-            for values in aggregated.values():
-                if values["date"] in existing_dates:
-                    continue
-                await self._upsert_sales_record(values)
-                count += 1
-                _accumulate_daily(
-                    values["date"],
-                    values["units_ordered"],
-                    values["ordered_product_sales"],
-                    values["total_order_items"],
-                    values["currency"],
-                )
-
-        # --- Write DAILY_TOTAL_ASIN sentinel records for vendor data ---
-        # These are required for dashboard KPIs, trends, and comparisons.
-        for dt_date, totals in daily_totals.items():
-            await self._upsert_sales_record({
-                "account_id": account.id,
-                "date": dt_date,
-                "asin": DAILY_TOTAL_ASIN,
-                "sku": None,
-                "units_ordered": totals["units_ordered"],
-                "units_ordered_b2b": None if totals["units_ordered"] is None else 0,
-                "ordered_product_sales": totals["ordered_product_sales"],
-                "ordered_product_sales_b2b": None if totals["ordered_product_sales"] is None else Decimal("0"),
-                "total_order_items": totals["total_order_items"],
-                "currency": totals["currency"],
-                "shipped_revenue": totals.get("shipped_revenue"),
-                "shipped_units": totals.get("shipped_units"),
-                "shipped_cogs": totals.get("shipped_cogs"),
-            })
-            count += 1
+                    count += 1
+                    if asin in return_keys and returns_rows[asin]["customerReturns"] > 0:
+                        await self._upsert_return_record({
+                            "account_id": account.id, "amazon_order_id": None, "asin": asin,
+                            "sku": None, "return_date": day, "quantity": returns_rows[asin]["customerReturns"],
+                            "reason": None, "disposition": None, "detailed_disposition": None,
+                        })
+                if day_orders and not day_shipments:
+                    # A newly ordered ASIN absent from a previously stored
+                    # shipment day must not inflate that day's shipped totals.
+                    stored_shipped_day = select(SalesData.id).where(
+                        SalesData.account_id == account.id, SalesData.date == day,
+                        SalesData.asin == DAILY_TOTAL_ASIN, SalesData.shipped_revenue.is_not(None),
+                    ).correlate(None).exists()
+                    await self.db.execute(update(SalesData).where(
+                        SalesData.account_id == account.id, SalesData.date == day,
+                        SalesData.shipped_revenue.is_(None), stored_shipped_day,
+                    ).values(shipped_revenue=0, shipped_units=0, shipped_cogs=0))
 
         await self.db.flush()
         logger.info(
@@ -1371,7 +1077,7 @@ class DataExtractionService:
         double-counting. A window that still fails after a throttle cooldown is
         skipped so one bad window does not abort the whole backfill."""
         # Clamp to settled data before windowing so the trailing window never
-        # covers only unsettled days (which would misfire the PO fallback).
+        # covers only unsettled days.
         end_date = min(end_date, date.today() - timedelta(days=VENDOR_REPORT_LAG_DAYS))
         if start_date > end_date:
             return 0
@@ -1386,7 +1092,6 @@ class DataExtractionService:
             for attempt in range(1, VENDOR_BACKFILL_MAX_WINDOW_ATTEMPTS + 1):
                 count = await self.sync_vendor_sales_data(
                     account, organization, window_start, window_end,
-                    allow_po_fallback=False,
                 )
                 await self.db.commit()
                 # sync_vendor_sales_data swallows per-window report errors and
@@ -2200,7 +1905,15 @@ class DataExtractionService:
         # ASINs known only from the listings report (no sales/inventory) are
         # created directly from the listing, skipping the per-ASIN catalog call.
         listing_only_asins = sorted(set(listings_by_asin) - local_asins)
-        count = await self._sync_listing_only_products(account, listings_by_asin, listing_only_asins)
+        count = 0
+        for start in range(0, len(listing_only_asins), 20):
+            batch = listing_only_asins[start:start + 20]
+            try:
+                catalogs = client.get_catalog_metrics_batch(batch)
+            except Exception as exc:
+                logger.warning("Catalogue rank batch unavailable on %s: %s", account.id, type(exc).__name__)
+                catalogs = {}
+            count += await self._sync_listing_only_products(account, listings_by_asin, batch, catalogs)
 
         asin_list = sorted(local_asins)
         if not asin_list:
@@ -2221,34 +1934,10 @@ class DataExtractionService:
             for asin in batch:
                 catalog_data = client.get_catalog_item_details(asin)
 
-                # Parse catalog data
-                title = None
-                brand = None
-                category = None
-                bsr = None
-
-                if catalog_data:
-                    summaries = catalog_data.get("summaries", [])
-                    if summaries:
-                        summary = summaries[0]
-                        title = summary.get("itemName")
-                        brand = summary.get("brand")
-
-                    # Classifications is a top-level field, not nested in summaries
-                    classifications = catalog_data.get("classifications", [])
-                    if classifications:
-                        classification = classifications[0]
-                        # Try displayName first, then classificationId
-                        category = (
-                            classification.get("displayName")
-                            or classification.get("classification", {}).get("displayName")
-                        )
-
-                    sales_ranks = catalog_data.get("salesRanks", [])
-                    if sales_ranks:
-                        ranks = sales_ranks[0].get("ranks", [])
-                        if ranks:
-                            bsr = ranks[0].get("value")
+                fields = catalog_fields(catalog_data or {}, account.marketplace_id)
+                title, brand = fields["title"], fields["brand"]
+                category, bsr = fields["category"], fields["bsr"]
+                rank_category = fields["bsr_category"]
 
                 # Upsert: find existing product by (account_id, asin) or create new
                 existing = (await self.db.execute(
@@ -2259,16 +1948,18 @@ class DataExtractionService:
                 )).scalar_one_or_none()
 
                 listing = self._catalog_listing(listings_by_asin.get(asin, []), existing.sku if existing else None)
-                price = client.get_competitive_pricing(asin) if client.is_vendor else self._listing_price(listing)
+                price = (catalog_reference_price(catalog_data or {}, account.marketplace_id)
+                         if client.is_vendor else self._listing_price(listing))
                 status = str(listing.get("status") or "").strip().lower()
                 if existing:
                     existing.title = title or existing.title
                     existing.brand = brand or existing.brand
                     existing.category = category or existing.category
-                    if listing or price is not None:
+                    if listing or (client.is_vendor and catalog_data and existing.source != "manual_import"):
                         existing.current_price = price
                     existing.sku = listing.get("sku") or existing.sku
-                    existing.current_bsr = bsr if bsr is not None else existing.current_bsr
+                    if catalog_data:
+                        existing.current_bsr = bsr
                     if status:
                         existing.is_active = status in ("active", "attivo")
                     product_record = existing
@@ -2307,27 +1998,7 @@ class DataExtractionService:
                         product_record.sku = inv_sku_row
 
                 if bsr is not None:
-                    bsr_history = (
-                        await self.db.execute(
-                            select(BSRHistory).where(
-                                BSRHistory.product_id == product_record.id,
-                                BSRHistory.date == date.today(),
-                                BSRHistory.category == (category or product_record.category),
-                            )
-                        )
-                    ).scalar_one_or_none()
-
-                    if bsr_history:
-                        bsr_history.bsr = bsr
-                    else:
-                        self.db.add(
-                            BSRHistory(
-                                product_id=product_record.id,
-                                date=date.today(),
-                                category=category or product_record.category,
-                                bsr=bsr,
-                            )
-                        )
+                    await self._store_rank_history(product_record.id, rank_category, bsr)
                 count += 1
 
             # Sleep between batches to respect rate limits
@@ -2338,16 +2009,24 @@ class DataExtractionService:
         logger.info(f"Synced {count} products for {account.account_name}")
         return count
 
+    async def _store_rank_history(self, product_id, category, rank):
+        if not category:
+            return
+        stmt = pg_insert(BSRHistory).values(product_id=product_id, date=date.today(), category=category, bsr=rank)
+        await self.db.execute(stmt.on_conflict_do_update(
+            index_elements=["product_id", "date", "category"], set_={"bsr": stmt.excluded.bsr},
+        ))
+
     async def _sync_listing_only_products(
         self,
         account: AmazonAccount,
         listings_by_asin: Dict[str, List[Dict[str, Any]]],
         asins: List[str],
+        catalogs: Optional[dict] = None,
     ) -> int:
         """Upsert Product rows for ASINs that only appear in the listings report.
 
-        These ASINs have no recent sales/inventory, so the catalog round-trip is
-        skipped; sku/title/price come straight from the merchant listing and
+        Read ranks in batches. SKU, title and price come from the merchant listing and
         is_active reflects the listing status (Active vs Inactive/Incomplete)."""
         count = 0
         for asin in asins:
@@ -2363,22 +2042,23 @@ class DataExtractionService:
             title = listing.get("title")
             price = self._listing_price(listing)
             is_active = str(listing.get("status") or "").strip().lower() in ("active", "attivo")
+            catalog = (catalogs or {}).get(asin)
             if existing:
                 existing.title = existing.title or title
                 existing.sku = sku or existing.sku
                 existing.current_price = price
                 existing.is_active = is_active
             else:
-                self.db.add(
-                    Product(
-                        account_id=account.id,
-                        asin=asin,
-                        title=title,
-                        sku=sku,
-                        current_price=price,
-                        is_active=is_active,
-                    )
+                existing = Product(
+                    account_id=account.id, asin=asin, title=title, sku=sku, current_price=price, is_active=is_active,
                 )
+                self.db.add(existing)
+            if catalog:
+                fields = catalog_fields(catalog, account.marketplace_id)
+                existing.current_bsr = fields["bsr"]
+                if fields["bsr"] is not None:
+                    await self.db.flush()
+                    await self._store_rank_history(existing.id, fields["bsr_category"], fields["bsr"])
             count += 1
 
         if count:

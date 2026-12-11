@@ -754,6 +754,13 @@ def test_capability_detection_stores_exact_missing_role_reason():
     assert "Brand Analytics role missing" in joined
 
 
+def test_listing_reports_without_completed_week_is_not_brand_analytics_evidence():
+    result = _run(detect_brand_analysis_capabilities(_FakeDb(), _fake_account(),
+                  client_factory=lambda *_: _FakeCapabilityClient(), force_refresh=True, persist=False))
+    assert result.capabilities["brand_analytics_available"] is False
+    assert result.raw_diagnostics["brand_analytics_report_evidence"] == "unconfirmed"
+
+
 def test_growth_projection_scenarios_derive_from_yoy_history():
     from app.services.brand_analysis_service import build_growth_projection_scenarios
 

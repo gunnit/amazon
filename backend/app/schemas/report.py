@@ -21,11 +21,13 @@ class SalesDataResponse(BaseModel):
     date: date
     asin: str
     sku: Optional[str]
-    units_ordered: int
-    units_ordered_b2b: int
-    ordered_product_sales: Decimal
-    ordered_product_sales_b2b: Decimal
-    total_order_items: int
+    units_ordered: int | None
+    units_ordered_b2b: int | None
+    ordered_product_sales: Decimal | None
+    ordered_product_sales_b2b: Decimal | None
+    total_order_items: int | None
+    shipped_revenue: Decimal | None = None
+    shipped_units: int | None = None
     currency: str
 
     class Config:
@@ -37,7 +39,7 @@ class SalesDataAggregated(BaseModel):
     date: date
     total_units: int
     total_sales: Decimal
-    total_orders: int
+    total_orders: int | None
     currency: str
     shipped_account_days: int = 0
 
@@ -117,6 +119,10 @@ class AdvertisingMetricsResponse(BaseModel):
     date: date
     impressions: int
     clicks: int
+    currency: str
+    attributed_sales: Decimal | None
+    attributed_units: int | None
+    attributed_orders: int | None
     cost: Decimal
     attributed_sales_7d: Decimal
     attributed_units_ordered_7d: int

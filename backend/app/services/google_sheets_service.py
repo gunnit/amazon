@@ -759,11 +759,11 @@ class GoogleSheetsService:
             "advertising": {
                 "Impressions": "integer",
                 "Clicks": "integer",
-                "Spend": "currency",
-                "Sales 7d": "currency",
-                "Attributed Sales": "currency",
+                "Spend": "decimal",
+                "Sales 7d": "decimal",
+                "Attributed Sales": "decimal",
                 "CTR": "percent",
-                "CPC": "currency",
+                "CPC": "decimal",
                 "ACoS": "percent",
                 "ROAS": "decimal",
             },
@@ -1203,9 +1203,14 @@ class GoogleSheetsService:
         start_date: date,
         end_date: date,
     ) -> dict[str, Any]:
+        from app.services.catalog_service import _marketplace_currency
+
         result = await self.db.execute(
             select(
                 AdvertisingMetrics.date,
+                AmazonAccount.account_name,
+                AmazonAccount.marketplace_country,
+                AdvertisingCampaign.campaign_id,
                 AdvertisingCampaign.campaign_name,
                 AdvertisingCampaign.campaign_type,
                 func.sum(AdvertisingMetrics.impressions).label("impressions"),
@@ -1216,13 +1221,18 @@ class GoogleSheetsService:
             )
             .select_from(AdvertisingMetrics)
             .join(AdvertisingCampaign, AdvertisingCampaign.id == AdvertisingMetrics.campaign_id)
+            .join(AmazonAccount, AmazonAccount.id == AdvertisingCampaign.account_id)
             .where(
                 AdvertisingCampaign.account_id.in_(account_id_query),
                 AdvertisingMetrics.date >= start_date,
                 AdvertisingMetrics.date <= end_date,
             )
             .group_by(
+                AdvertisingCampaign.account_id,
                 AdvertisingMetrics.date,
+                AmazonAccount.account_name,
+                AmazonAccount.marketplace_country,
+                AdvertisingCampaign.campaign_id,
                 AdvertisingCampaign.campaign_name,
                 AdvertisingCampaign.campaign_type,
             )
@@ -1233,19 +1243,23 @@ class GoogleSheetsService:
                 "Date": row.date,
                 "Campaign": row.campaign_name or "",
                 "Type": row.campaign_type or "",
+                "Account": row.account_name,
+                "Campaign ID": row.campaign_id,
+                "Currency": _marketplace_currency(row.marketplace_country),
                 "Impressions": int(row.impressions or 0),
                 "Clicks": int(row.clicks or 0),
                 "Spend": float(row.spend or 0),
-                "Sales 7d": float(row.sales_7d or 0),
-                "CTR": float(row.clicks / row.impressions) if row.impressions else 0,
-                "CPC": float(row.spend / row.clicks) if row.clicks else 0,
-                "ACoS": float(row.spend / row.attributed_sales) if row.attributed_sales else 0,
-                "ROAS": float(row.attributed_sales / row.spend) if row.spend else 0,
+                "Sales 7d": (float(row.sales_7d or 0) if (row.campaign_type or "").lower().replace("_", "") in
+                             {"sp", "sponsoredproducts"} else None),
+                "CTR": float(row.clicks / row.impressions) if row.impressions else None,
+                "CPC": float(row.spend / row.clicks) if row.clicks else None,
+                "ACoS": float(row.spend / row.attributed_sales) if row.attributed_sales else None,
+                "ROAS": float(row.attributed_sales / row.spend) if row.spend else None,
                 "Attributed Sales": float(row.attributed_sales or 0),
             }
             for row in result.all()
         ]
-        headers = ["Date", "Campaign", "Type", "Impressions", "Clicks", "Spend", "Sales 7d", "CTR", "CPC", "ACoS", "ROAS", "Attributed Sales"]
+        headers = ["Date", "Campaign", "Type", "Impressions", "Clicks", "Spend", "Sales 7d", "CTR", "CPC", "ACoS", "ROAS", "Attributed Sales", "Account", "Campaign ID", "Currency"]
         return {"sheet_title": SHEET_TITLES["advertising"], "headers": headers, "rows": rows}
 
     async def _collect_forecasts_sheet(

@@ -269,7 +269,7 @@ def _account(account_type=AccountType.SELLER):
         id=uuid4(),
         organization_id=uuid4(),
         account_type=account_type,
-        marketplace_country="IT",
+        marketplace_id="APJ6JRA9NG5V4", marketplace_country="IT",
         account_name="Test Acct",
     )
 
@@ -290,6 +290,7 @@ async def test_sync_products_adds_listing_only_asin():
     session = FakeAsyncSession([[], [], [], [], []])
 
     sp_client = MagicMock()
+    sp_client.get_catalog_metrics_batch.return_value = {}
     sp_client.is_vendor = False
     sp_client.fetch_merchant_listings.return_value = [
         {

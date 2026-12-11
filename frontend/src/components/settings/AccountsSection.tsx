@@ -102,6 +102,7 @@ function translateCode(
 
 function connectionState(account: AmazonAccount): StatusFilter {
   if (account.sync_status === 'error') return 'error'
+  if (account.sync_error_code === 'VENDOR_MARKETPLACE_MISMATCH') return 'partial'
   // Import warnings have their own status. A failed inventory report does not
   // disconnect the account from either Amazon API.
   if (account.has_refresh_token && resolveAdsState(account) === 'ok') {
@@ -203,6 +204,14 @@ function CredentialBadge({
       {label}
     </Badge>
   )
+}
+
+function SpApiStateBadge({ account }: { account: AmazonAccount }) {
+  const { t } = useTranslation()
+  if (account.sync_error_code === 'VENDOR_MARKETPLACE_MISMATCH') {
+    return <CredentialBadge connected={false} label={t('accounts.marketplaceMismatch')} />
+  }
+  return <CredentialBadge connected={account.has_refresh_token} label={account.has_refresh_token ? t('accounts.connected') : t('accounts.missing')} />
 }
 
 function AdsStateBadge({ account }: { account: AmazonAccount }) {
@@ -922,7 +931,7 @@ export function AccountsSection({ embedded = false }: { embedded?: boolean }) {
                     </TableCell>
                     <TableCell>{account.marketplace_country}</TableCell>
                     <TableCell><Badge variant="outline">{account.account_type}</Badge></TableCell>
-                    <TableCell><CredentialBadge connected={account.has_refresh_token} label={account.has_refresh_token ? t('accounts.connected') : t('accounts.missing')} /></TableCell>
+                    <TableCell><SpApiStateBadge account={account} /></TableCell>
                     <TableCell><AdsStateBadge account={account} /></TableCell>
                     <TableCell className="font-mono text-xs">{account.advertising_profile_id || '-'}</TableCell>
                     <TableCell>{account.last_sync_at ? formatDate(account.last_sync_at) : t('common.never')}</TableCell>
@@ -978,7 +987,7 @@ export function AccountsSection({ embedded = false }: { embedded?: boolean }) {
                 <DialogDescription>{detailsAccount.marketplace_country} - {detailsAccount.account_type}</DialogDescription>
               </DialogHeader>
               <div className="grid gap-3 text-sm">
-                <div className="flex justify-between gap-4"><span className="text-muted-foreground">{t('accounts.spApiStatus')}</span><CredentialBadge connected={detailsAccount.has_refresh_token} label={detailsAccount.has_refresh_token ? t('accounts.connected') : t('accounts.missing')} /></div>
+                <div className="flex justify-between gap-4"><span className="text-muted-foreground">{t('accounts.spApiStatus')}</span><SpApiStateBadge account={detailsAccount} /></div>
                 <div className="flex justify-between gap-4"><span className="text-muted-foreground">{t('accounts.adsStatus')}</span><AdsStateBadge account={detailsAccount} /></div>
                 {detailsAccount.ads_connection_detail && resolveAdsState(detailsAccount) !== 'ok' && (
                   <p className="text-xs text-muted-foreground">{detailsAccount.ads_connection_detail}</p>

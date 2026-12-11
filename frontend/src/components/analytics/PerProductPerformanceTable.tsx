@@ -70,6 +70,9 @@ export function PerProductPerformanceTable({ dateRange, accountIds, enabled }: P
     placeholderData: keepPreviousData,
   })
 
+  const currency = query.data?.currency
+  const money = (value: string | number | null | undefined) =>
+    value != null && currency ? formatCurrency(Number(value), currency) : '—'
   const total = query.data?.total ?? 0
   const catalogTotal = query.data?.catalog_total ?? 0
   const items = query.data?.items ?? []
@@ -108,6 +111,9 @@ export function PerProductPerformanceTable({ dateRange, accountIds, enabled }: P
         <CardTitle>{t('analytics.perProduct.title')}</CardTitle>
         <CardDescription>{t('analytics.perProduct.desc')}</CardDescription>
         <SellerReportCoverage data={query.data} />
+        {items.length > 0 && !currency && (
+          <p className="text-xs text-muted-foreground">{t('comparison.unavailable.mixed_currency')}</p>
+        )}
         {!search && catalogTotal > 0 && (
           <p className="text-xs text-muted-foreground">
             {t('analytics.perProduct.periodScope', { sold: total, catalog: catalogTotal })}
@@ -265,20 +271,20 @@ export function PerProductPerformanceTable({ dateRange, accountIds, enabled }: P
                       })}</div>}
                   </TableCell>
                   <TableCell className="text-right tabular-nums">
-                    {formatCurrency(Number(item.total_revenue))}
+                    {money(item.total_revenue)}
                     {showEstimates && Boolean(Number(item.estimated_revenue)) &&
                       <div className="text-xs text-muted-foreground">{t('analytics.perProduct.orderEstimate', {
-                        amount: formatCurrency(Number(item.estimated_revenue)),
+                        amount: money(item.estimated_revenue),
                       })}</div>}
                   </TableCell>
                   {showOrders && <TableCell className="text-right tabular-nums">
                     {item.total_orders?.toLocaleString() ?? '-'}
                   </TableCell>}
                   <TableCell className="text-right tabular-nums">
-                    {item.ad_spend ? formatCurrency(item.ad_spend) : '—'}
+                    {item.ad_spend ? money(item.ad_spend) : '—'}
                   </TableCell>
                   <TableCell className="text-right tabular-nums">
-                    {item.ad_spend > 0 && item.ad_sales != null && item.ad_sales <= 0 ? (
+                    {(item.ad_spend ?? 0) > 0 && item.ad_sales != null && item.ad_sales <= 0 ? (
                       <span className="text-destructive">{t('reports.acosNoSales')}</span>
                     ) : item.acos != null ? (
                       `${formatDecimal(item.acos, 1)}%`
@@ -287,7 +293,7 @@ export function PerProductPerformanceTable({ dateRange, accountIds, enabled }: P
                     )}
                   </TableCell>
                   <TableCell className="text-right tabular-nums">
-                    {item.ad_spend > 0 && item.ad_sales != null && item.ad_sales <= 0 ? (
+                    {(item.ad_spend ?? 0) > 0 && item.ad_sales != null && item.ad_sales <= 0 ? (
                       <span className="text-destructive">{t('reports.acosNoSales')}</span>
                     ) : item.roas != null ? (
                       formatDecimal(item.roas)
@@ -310,7 +316,7 @@ export function PerProductPerformanceTable({ dateRange, accountIds, enabled }: P
                     {item.buy_box_owned === false && (
                       <span
                         className="inline-block rounded px-1.5 py-0.5 text-xs bg-red-500/15 text-red-600"
-                        title={item.buy_box_price != null ? formatCurrency(item.buy_box_price) : undefined}
+                        title={item.buy_box_price != null ? money(item.buy_box_price) : undefined}
                       >
                         ✗
                       </span>
@@ -325,7 +331,7 @@ export function PerProductPerformanceTable({ dateRange, accountIds, enabled }: P
                     ) : item.estimated_fees != null ? (
                       <span className="text-muted-foreground">
                         {t('analytics.perProduct.marginEstimated', {
-                          fees: formatCurrency(item.estimated_fees),
+                          fees: money(item.estimated_fees),
                         })}
                       </span>
                     ) : (

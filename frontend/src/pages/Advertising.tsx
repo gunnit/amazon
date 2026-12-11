@@ -34,6 +34,8 @@ import type {
 // Backend recommendations carry a stable code; localize by code and fall back
 // to the English message for any code we don't have a translation for.
 const RECOMMENDATION_KEYS: Record<string, string> = {
+  mixed_currency: 'advertising.mixedCurrency',
+  incomplete_reports: 'advertising.incompleteReports',
   no_spend: 'advertising.recNoSpend',
   high_roas: 'advertising.recHighRoas',
   high_acos: 'advertising.recHighAcos',
@@ -171,15 +173,13 @@ function CampaignTable({
                     </td>
                     <td className="py-2.5 pr-4"><CampaignTypeLabel type={c.campaign_type} /></td>
                     <td className="py-2.5 pr-4"><CampaignStateBadge state={c.state} /></td>
-                    <td className="py-2.5 pr-4 text-right tabular-nums">{formatCurrency(Number(c.spend))}</td>
-                    <td className="py-2.5 pr-4 text-right tabular-nums">{formatCurrency(Number(c.sales))}</td>
+                    <td className="py-2.5 pr-4 text-right tabular-nums">{formatCurrency(Number(c.spend), c.currency)}</td>
+                    <td className="py-2.5 pr-4 text-right tabular-nums">{formatCurrency(Number(c.sales), c.currency)}</td>
                     <td className="py-2.5 pr-4 text-right tabular-nums">{formatNumber(Number(c.impressions))}</td>
                     <td className="py-2.5 pr-4 text-right tabular-nums">{formatNumber(Number(c.clicks))}</td>
                     <td className="py-2.5 pr-4 text-right tabular-nums">
-                      {!delivered ? (
+                      {c.roas == null ? (
                         '-'
-                      ) : Number(c.sales) === 0 ? (
-                        <span className="text-rose-600">{t('advertising.acosNotAvailable')}</span>
                       ) : (
                         <span className={cn(Number(c.roas) >= 1 ? 'text-emerald-600' : 'text-rose-600')}>
                           {formatDecimal(Number(c.roas))}
@@ -241,6 +241,7 @@ export default function Advertising() {
   const showPartialAdsBanner = !showNoAdsBanner && okAdsAccounts < scopedAccounts.length && scopedAccounts.length > 0
 
   const hasAdsData =
+    data?.coverage === 'full' ||
     (data?.total_impressions || 0) > 0 ||
     (data?.total_spend || 0) > 0 ||
     (data?.top_campaigns?.length || 0) > 0
@@ -279,6 +280,7 @@ export default function Advertising() {
         </FilterBar>
       </div>
 
+      {data?.coverage === 'partial' && <Alert><AlertDescription>{t('analytics.adsCoverage.partial')}</AlertDescription></Alert>}
       {showNoAdsBanner && (
         <Alert variant="warning">
           <AlertTriangle className="h-4 w-4" />
@@ -336,11 +338,11 @@ export default function Advertising() {
         <>
       {/* KPI Overview */}
       <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6">
-        <MetricCard label={t('advertising.totalSpend')} value={formatCurrency(data?.total_spend || 0)} icon={DollarSign} />
-        <MetricCard label={t('advertising.adSales')} value={formatCurrency(data?.total_sales || 0)} icon={ShoppingCart} />
-        <MetricCard label="ROAS" value={formatDecimal(Number(data?.overall_roas || 0))} icon={Target} />
-        <MetricCard label="ACoS" value={`${formatDecimal(Number(data?.overall_acos || 0), 1)}%`} icon={Megaphone} />
-        <MetricCard label="CTR" value={`${formatDecimal(Number(data?.overall_ctr || 0), 2)}%`} icon={MousePointerClick} />
+        <MetricCard label={t('advertising.totalSpend')} value={data?.total_spend != null && data.currency ? formatCurrency(data.total_spend, data.currency) : "—"} icon={DollarSign} />
+        <MetricCard label={t('advertising.adSales')} value={data?.total_sales != null && data.currency ? formatCurrency(data.total_sales, data.currency) : "—"} icon={ShoppingCart} />
+        <MetricCard label="ROAS" value={data?.overall_roas != null ? formatDecimal(Number(data.overall_roas)) : "—"} icon={Target} />
+        <MetricCard label="ACoS" value={data?.overall_acos != null ? `${formatDecimal(Number(data.overall_acos), 1)}%` : "—"} icon={Megaphone} />
+        <MetricCard label="CTR" value={data?.overall_ctr != null ? `${formatDecimal(Number(data.overall_ctr), 2)}%` : '—'} icon={MousePointerClick} />
         <MetricCard label={t('advertising.impressions')} value={formatNumber(data?.total_impressions || 0)} icon={Eye} />
       </div>
 

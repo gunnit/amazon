@@ -1,3 +1,4 @@
+import { comparableRanks } from '@/lib/market-research'
 import { useEffect, useRef, useState } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import {
@@ -26,7 +27,7 @@ import {
 import { useToast } from '@/components/ui/use-toast'
 import { marketResearchApi, accountsApi, catalogApi } from '@/services/api'
 import { cn, formatDate, formatNumber, formatPercent } from '@/lib/utils'
-import { formatEur, hasCompetitiveMetrics } from '@/lib/market-research'
+import { ResearchMarketplace, formatMarketPrice, hasCompetitiveMetrics, usablePrices } from '@/lib/market-research'
 import { useTranslation } from '@/i18n'
 import { translateProgressStep } from '@/lib/progressSteps'
 import { useLanguageStore } from '@/store/languageStore'
@@ -119,13 +120,14 @@ function dimensionLabel(name: ComparisonDimension['name'], t: (key: string) => s
 function formatDimensionValue(
   name: ComparisonDimension['name'],
   value: number | null,
+  market: string | null | undefined,
   t: (key: string) => string,
 ): string {
   if (value == null) return t('marketResearch.noData')
 
   switch (name) {
     case 'price':
-      return formatEur(value)
+      return formatMarketPrice(value, market)
     case 'rating':
       return value.toFixed(1)
     case 'bsr':
@@ -356,17 +358,15 @@ export default function MarketResearch() {
         brand: item.brand,
         category: item.category,
         price: item.price,
+        price_unreliable: item.price_unreliable,
         bsr: item.bsr,
+        bsr_category: item.bsr_category,
         review_count: item.review_count,
         rating: item.rating,
       }))
     : []
-  const historicalPrices = historicalMarketResults
-    .map((item) => item.price)
-    .filter((price): price is number => price != null)
-  const historicalBsrs = historicalMarketResults
-    .map((item) => item.bsr)
-    .filter((bsr): bsr is number => bsr != null)
+  const historicalPrices = usablePrices(historicalMarketResults)
+  const historicalBsrs = comparableRanks(historicalMarketResults).map((item) => item.bsr!)
   const historicalAvgPrice = historicalPrices.length > 0
     ? historicalPrices.reduce((sum, price) => sum + price, 0) / historicalPrices.length
     : null
@@ -422,6 +422,7 @@ export default function MarketResearch() {
   }, [selectedReportId])
 
   return (
+    <ResearchMarketplace.Provider value={selectedReport?.marketplace ?? null}>
     <div className="space-y-6">
       {/* Header */}
       <div>
@@ -469,6 +470,7 @@ export default function MarketResearch() {
       </Card>
 
       {/* Tabs: Product Analysis + Market Search */}
+      <ResearchMarketplace.Provider value={accounts?.find(account => account.id === selectedAccount)?.marketplace_country ?? null}>
       <Tabs value={activeTab} onValueChange={(value) => setActiveTab(value as 'product-analysis' | 'market-search' | 'competitor-tracking')} className="space-y-4">
         <TabsList>
           <TabsTrigger value="product-analysis" className="gap-2">
@@ -610,6 +612,7 @@ export default function MarketResearch() {
           <CompetitorTracking selectedAccount={selectedAccount} products={products} />
         </TabsContent>
       </Tabs>
+      </ResearchMarketplace.Provider>
 
       {/* Selected Report Display */}
       {selectedReportId && (
@@ -965,17 +968,17 @@ export default function MarketResearch() {
                                     {dimensionLabel(dimension.name, t)}
                                   </td>
                                   <td className="px-3 py-3 text-right font-mono text-xs">
-                                    {formatDimensionValue(dimension.name, dimension.client_value, t)}
+                                    {formatDimensionValue(dimension.name, dimension.client_value, selectedReport?.marketplace, t)}
                                   </td>
                                   <td className="px-3 py-3 text-right font-mono text-xs">
-                                    {formatDimensionValue(dimension.name, dimension.competitor_avg, t)}
+                                    {formatDimensionValue(dimension.name, dimension.competitor_avg, selectedReport?.marketplace, t)}
                                   </td>
                                   <td className="px-3 py-3">
                                     {dimension.competitor_best_name ? (
                                       <div>
                                         <p className="text-sm">{dimension.competitor_best_name}</p>
                                         <p className="text-xs text-muted-foreground font-mono">
-                                          {formatDimensionValue(dimension.name, dimension.competitor_best, t)}
+                                          {formatDimensionValue(dimension.name, dimension.competitor_best, selectedReport?.marketplace, t)}
                                         </p>
                                       </div>
                                     ) : (
@@ -1207,5 +1210,6 @@ export default function MarketResearch() {
         averageBsr={historicalAvgBsr}
       />
     </div>
+    </ResearchMarketplace.Provider>
   )
 }

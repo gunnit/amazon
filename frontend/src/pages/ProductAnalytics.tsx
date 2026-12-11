@@ -35,13 +35,13 @@ function getChartAxisMax(values: number[]): number {
   return maxValue <= 0 ? 100 : Math.ceil(maxValue * 1.1)
 }
 
-function formatAxisCurrency(value: number): string {
+function formatAxisCurrency(value: number, currency: string): string {
   const absoluteValue = Math.abs(value)
 
   if (absoluteValue >= 1000) {
     return new Intl.NumberFormat('en-US', {
       style: 'currency',
-      currency: 'EUR',
+      currency,
       notation: 'compact',
       maximumFractionDigits: absoluteValue >= 10000 ? 0 : 1,
     })
@@ -51,7 +51,7 @@ function formatAxisCurrency(value: number): string {
 
   return new Intl.NumberFormat('en-US', {
     style: 'currency',
-    currency: 'EUR',
+    currency,
     maximumFractionDigits: 0,
   }).format(value)
 }
@@ -168,10 +168,13 @@ export default function ProductAnalytics() {
     enabled: !!asin,
   })
 
+  const currency = adsData?.currency
+  const formatAmount = (value: number) => currency ? formatCurrency(value, currency) : '—'
   const kpiRow = kpiData?.items.find((item) => item.asin === asin) ?? kpiData?.items[0] ?? null
   const productTitle = kpiRow?.title ?? trendProduct?.title ?? asin
-  const avgPrice =
-    kpiRow && kpiRow.total_units > 0 ? Number(kpiRow.total_revenue) / kpiRow.total_units : null
+  const formatRetailAmount = (value: string | number | null | undefined) =>
+    value != null && kpiData?.currency ? formatCurrency(Number(value), kpiData.currency) : '—'
+  const avgPrice = kpiRow?.avg_price
 
   const retailReported = adsData?.retail_coverage === 'full' || adsData?.retail_coverage === 'partial'
   const fullSplit = adsData?.ads_coverage === 'full' && adsData?.retail_coverage === 'full'
@@ -239,17 +242,17 @@ export default function ProductAnalytics() {
               <SellerReportCoverage data={kpiData} />
               {Boolean(kpiData?.reported_seller_days || kpiData?.exact_seller_accounts) && Boolean(kpiRow.estimated_units) &&
                 <p className="text-xs text-muted-foreground">{t('analytics.perProduct.productEstimate', {
-                  units: kpiRow.estimated_units ?? 0, amount: formatCurrency(Number(kpiRow.estimated_revenue)),
+                  units: kpiRow.estimated_units ?? 0, amount: formatRetailAmount(kpiRow.estimated_revenue),
                 })}</p>}
             </CardHeader>
             <CardContent className="space-y-6">
               <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
-                <KpiCell label={t('common.revenue')} value={formatCurrency(Number(kpiRow.total_revenue))} />
+                <KpiCell label={t('common.revenue')} value={formatRetailAmount(kpiRow.total_revenue)} />
                 <KpiCell label={t('common.units')} value={formatNumber(kpiRow.total_units)} />
                 {kpiRow.total_orders != null && <KpiCell label={t('common.orders')} value={formatNumber(kpiRow.total_orders)} />}
                 <KpiCell
                   label={t('analytics.productPage.avgPrice')}
-                  value={avgPrice != null ? formatCurrency(avgPrice) : '—'}
+                  value={avgPrice != null ? formatRetailAmount(avgPrice) : '—'}
                 />
                 <KpiCell
                   label="BSR"
@@ -257,7 +260,7 @@ export default function ProductAnalytics() {
                 />
                 <KpiCell
                   label={t('analytics.tableAdSpend')}
-                  value={kpiRow.ad_spend ? formatCurrency(kpiRow.ad_spend) : '—'}
+                  value={kpiRow.ad_spend ? formatRetailAmount(kpiRow.ad_spend) : '—'}
                 />
                 <KpiCell label="ACoS" value={kpiRow.acos != null ? `${kpiRow.acos.toFixed(1)}%` : '—'} />
                 <KpiCell label="ROAS" value={kpiRow.roas != null ? kpiRow.roas.toFixed(2) : '—'} />
@@ -297,13 +300,13 @@ export default function ProductAnalytics() {
                       <div className="rounded-lg border p-3">
                         <p className="text-xs text-muted-foreground">{t('analytics.current7DaySales', { n: trendWindowDays })}</p>
                         <p className="mt-2 text-xl font-semibold tabular-nums">
-                          {formatCurrency(trendProduct.current_revenue)}
+                          {formatAmount(trendProduct.current_revenue)}
                         </p>
                       </div>
                       <div className="rounded-lg border p-3">
                         <p className="text-xs text-muted-foreground">{t('analytics.previous7DaySales', { n: trendWindowDays })}</p>
                         <p className="mt-2 text-xl font-semibold tabular-nums">
-                          {formatCurrency(trendProduct.previous_revenue)}
+                          {formatAmount(trendProduct.previous_revenue)}
                         </p>
                       </div>
                     </div>
@@ -363,11 +366,11 @@ export default function ProductAnalytics() {
                         tickCount={6}
                         axisLine={false}
                         tickLine={false}
-                        tickFormatter={(value) => formatAxisCurrency(Number(value))}
+                        tickFormatter={(value) => currency ? formatAxisCurrency(Number(value), currency) : "—"}
                       />
                       <Tooltip
                         labelFormatter={(_label, payload) => payload?.[0]?.payload?.displayDate || ''}
-                        formatter={(value: number) => [formatCurrency(Number(value)), t('common.revenue')]}
+                        formatter={(value: number) => [formatAmount(Number(value)), t('common.revenue')]}
                       />
                       <Area
                         type="monotone"
@@ -422,11 +425,11 @@ export default function ProductAnalytics() {
                         tickCount={6}
                         axisLine={false}
                         tickLine={false}
-                        tickFormatter={(value) => formatAxisCurrency(Number(value))}
+                        tickFormatter={(value) => currency ? formatAxisCurrency(Number(value), currency) : "—"}
                       />
                       <Tooltip
                         labelFormatter={(_label, payload) => payload?.[0]?.payload?.displayDate || ''}
-                        formatter={(value: number, name: string) => [formatCurrency(Number(value)), name]}
+                        formatter={(value: number, name: string) => [formatAmount(Number(value)), name]}
                       />
                       <Legend />
                       <Bar

@@ -1,3 +1,4 @@
+import { comparableRanks } from '@/lib/market-research'
 import { useState } from 'react'
 import { useMutation } from '@tanstack/react-query'
 import { Search, Loader2, Globe, Info } from 'lucide-react'
@@ -173,7 +174,7 @@ export default function MarketTracker({
 
   // Compute averages for the detail dialog
   const prices = searchResults ? usablePrices(searchResults) : []
-  const bsrs = searchResults?.map((r) => r.bsr).filter((b): b is number => b != null) || []
+  const bsrs = comparableRanks(searchResults ?? []).map((r) => r.bsr!)
   const avgPrice = prices.length > 0 ? prices.reduce((a, b) => a + b, 0) / prices.length : null
   const avgBsr = bsrs.length > 0 ? bsrs.reduce((a, b) => a + b, 0) / bsrs.length : null
 

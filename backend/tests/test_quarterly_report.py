@@ -35,6 +35,25 @@ Q3_2025 = date(2025, 7, 1)
 ADS_FILTER_GAP = "Spesa pubblicitaria non disponibile per filtro brand/categoria"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("countries, expected_currency", [(["GB"], "GBP"), (["GB", "IT"], None)])
+async def test_quarterly_currency_follows_marketplaces(monkeypatch, countries, expected_currency):
+    accounts = [{"id": uuid.UUID(int=i + 2), "name": country, "type": "seller", "country": country}
+                for i, country in enumerate(countries)]
+    _install(monkeypatch, accounts=accounts, daily={Q3_2026: [_day(Q3_2026, 20, 2)]})
+    data = await collect_quarter_data(None, QuarterScope(ORG, [a["id"] for a in accounts], 2026, 3))
+    kpis = {kpi.key: kpi for kpi in data.kpis}
+    assert data.currency_code == expected_currency
+    assert kpis["units"].value == 2
+    assert kpis["revenue"].value == (20 if expected_currency else None)
+    if expected_currency:
+        assert kpis["revenue"].unit == expected_currency
+        assert expected_currency in qinsights._Rules(data).fmt.currency(20)
+    else:
+        assert all(m.get("revenue") is None for m in data.monthly)
+    assert qdata.presentation_figures(data).currency_code == expected_currency
+
+
 def _day(day, revenue, units):
     return SimpleNamespace(day=day, revenue=revenue, units=units)
 
@@ -94,7 +113,7 @@ def _install(monkeypatch, *, accounts=None, scope_asins=None, daily=None, asin_s
         return list(terms or [])
 
     async def fake_owned(db, account_ids, asins):
-        return set(owned or set()) & set(asins)
+        return {acc: set(owned or set()) & set(asins) for acc in account_ids}
 
     async def fake_competitors(db, organization_id, marketplaces):
         record("competitors", marketplaces)
@@ -250,6 +269,8 @@ async def test_source_coverage_requires_each_marketplace_and_selects_the_matchin
     # duplicate campaign/product observations, without an external database.
     with create_engine("sqlite://").begin() as connection:
         for ddl in [
+            "CREATE TABLE amazon_accounts (id TEXT, advertising_profile_id TEXT)",
+            "CREATE TABLE advertising_report_requests (id TEXT,account_id TEXT,profile_id TEXT,report_type TEXT,start_date DATE,end_date DATE,status TEXT,requested_at TEXT)",
             "CREATE TABLE sales_data (account_id TEXT, date TEXT, asin TEXT)",
             "CREATE TABLE advertising_metrics (campaign_id TEXT, date TEXT, impressions INT, "
             "clicks INT, cost REAL, attributed_sales_7d REAL)",
@@ -269,6 +290,12 @@ async def test_source_coverage_requires_each_marketplace_and_selects_the_matchin
         connection.exec_driver_sql("INSERT INTO advertising_metrics (campaign_id, date) VALUES (?, ?)", (first.hex, end.isoformat()))
         assert await qdata.fetch_report_coverage(db, [first, second, first], start, end, by_asin=False) == qdata.ReportCoverage(4, 4, "partial")
         connection.exec_driver_sql("INSERT INTO advertising_metrics (campaign_id, date) VALUES (?, ?)", (second.hex, end.isoformat()))
+        assert await qdata.fetch_report_coverage(db, [first, second], start, end, by_asin=False) == qdata.ReportCoverage(4, 4, "partial")
+        for account in (first, second):
+            connection.exec_driver_sql("INSERT INTO amazon_accounts VALUES (?, ?)", (account.hex, account.hex))
+            for kind in ("sp_campaigns", "sb_campaigns", "sd_campaigns"):
+                connection.exec_driver_sql("INSERT INTO advertising_report_requests VALUES (?,?,?,?,?,?,?,?)",
+                                           (kind, account.hex, account.hex, kind, start, end, "completed", "2026-11-03"))
         assert await qdata.fetch_report_coverage(db, [first, second], start, end, by_asin=False) == qdata.ReportCoverage(4, 4, "full")
         # Account totals and campaign rows do not establish per-product coverage.
         connection.exec_driver_sql("INSERT INTO sales_data VALUES (?, ?, ?)", (first.hex, start.isoformat(), "ASIN-1"))
@@ -415,7 +442,7 @@ async def test_search_terms_and_competitors_are_shaped(monkeypatch):
         terms=[
             SimpleNamespace(
                 account_id=ACC, week_start=date(2026, 11, 8), week_end=date(2026, 11, 14),
-                search_term="test term", search_frequency_rank=120,
+                search_term="test term", department="Home", search_frequency_rank=120,
                 top_clicked=[
                     {"rank": 1, "asin": "B0TEST0100", "click_share": 0.3},
                     {"rank": 2, "asin": "B0TEST0001", "click_share": 0.2},
@@ -423,7 +450,7 @@ async def test_search_terms_and_competitors_are_shaped(monkeypatch):
             ),
             SimpleNamespace(
                 account_id=acc_de, week_start=date(2026, 11, 1), week_end=date(2026, 11, 7),
-                search_term="testbegriff", search_frequency_rank=900, top_clicked=None,
+                search_term="testbegriff", department="Home", search_frequency_rank=900, top_clicked=None,
             ),
         ],
         owned={"B0TEST0001"},

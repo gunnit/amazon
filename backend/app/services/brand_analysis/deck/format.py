@@ -31,8 +31,9 @@ def _to_float(value) -> Optional[float]:
 class Formatter:
     """Number formatting bound to the deck language."""
 
-    def __init__(self, language: str = "it") -> None:
+    def __init__(self, language: str = "it", currency_code: str | None = "EUR") -> None:
         self.italian = str(language or "").lower().startswith("it")
+        self.currency_code = currency_code
 
     EMPTY = EMPTY
 
@@ -42,8 +43,10 @@ class Formatter:
 
     def currency(self, value, digits: int = 0) -> str:
         number = _to_float(value)
-        if number is None:
+        if number is None or self.currency_code is None:
             return EMPTY
+        if self.currency_code != "EUR":
+            return f"{self.currency_code} {self._group(number, digits)}"
         return f"€ {self._group(number, digits)}" if self.italian else f"€{self._group(number, digits)}"
 
     def percent_signed(self, value) -> str:
@@ -59,6 +62,11 @@ class Formatter:
         if number is None:
             return EMPTY
         return f"{self._group(number, 1)}%"
+
+    def fraction(self, value) -> str:
+        """Amazon Brand Analytics supplies fractions between zero and one."""
+        number = _to_float(value)
+        return self.share(number * 100 if number is not None else None)
 
     def number(self, value, digits: int = 0) -> str:
         parsed = _to_float(value)

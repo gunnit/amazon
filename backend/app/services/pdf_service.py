@@ -61,12 +61,6 @@ CARD_COL_W = CONTENT_W / 4
 CARD_INNER_W = CARD_COL_W - 0.3 * cm
 
 
-def _fmt_price(value: Optional[float]) -> str:
-    if value is None:
-        return "—"
-    return f"\u20ac{value:,.2f}"
-
-
 def _row_price(snapshot: Dict[str, Any]) -> Optional[float]:
     """Snapshot price for display, treating flagged sentinel prices as missing."""
     if snapshot.get("price_unreliable"):
@@ -84,14 +78,8 @@ def _usable_prices(values: List[Optional[float]]) -> List[float]:
     if len(positive) < 3:
         return positive
 
-    counts: Dict[float, int] = {}
-    for value in positive:
-        counts[value] = counts.get(value, 0) + 1
-    sentinels = {
-        value
-        for value, count in counts.items()
-        if count >= 3 and count / len(positive) >= 0.3
-    }
+    from app.services.market_research_service import _detect_sentinel_prices
+    sentinels = _detect_sentinel_prices(positive)
     return [value for value in positive if value not in sentinels]
 
 
@@ -181,6 +169,13 @@ class MarketResearchPdfBuilder:
         self.title = _winansi_safe(report.title or "")
         self.search_query = self._extract_search_query(report.title)
         self._styles = self._build_styles()
+
+    def _format_price(self, value: Optional[float]) -> str:
+        from app.services.catalog_service import _CURRENCY_BY_MARKETPLACE
+        if value is None:
+            return "—"
+        currency = _CURRENCY_BY_MARKETPLACE.get((self.report.marketplace or "").upper())
+        return f"{currency} {value:,.2f}" if currency else f"{value:,.2f}"
 
     @staticmethod
     def _extract_search_query(title: Optional[str]) -> Optional[str]:
@@ -508,8 +503,10 @@ class MarketResearchPdfBuilder:
         # back at itself, so both sections are skipped entirely.
         all_products = [self.product] + self.competitors if self.product else self.competitors
         if all_products and self.competitors:
-            prices = _usable_prices([p.get("price") for p in all_products])
-            bsrs = [p.get("bsr") for p in all_products if p.get("bsr") is not None]
+            prices = _usable_prices([_row_price(p) for p in all_products])
+            ranked = [p for p in all_products if p.get("bsr") is not None]
+            departments = {p.get("bsr_category") for p in ranked}
+            bsrs = [p["bsr"] for p in ranked] if len(departments) == 1 and None not in departments else []
             brands = set(p.get("brand") for p in all_products if p.get("brand"))
 
             avg_price = sum(prices) / len(prices) if prices else None
@@ -518,13 +515,13 @@ class MarketResearchPdfBuilder:
             cards = [self._metric_card(self._t("exec_total_products"), str(len(all_products)))]
             if prices:
                 price_range = (
-                    f"{_fmt_price(min(prices))} – {_fmt_price(max(prices))}"
+                    f"{self._format_price(min(prices))} – {self._format_price(max(prices))}"
                     if min(prices) != max(prices)
                     else ""
                 )
                 cards.append(self._metric_card(
                     self._t("exec_avg_price"),
-                    _fmt_price(avg_price),
+                    self._format_price(avg_price),
                     f"{self._t('exec_price_range')}: {price_range}" if price_range else "",
                 ))
             if bsrs:
@@ -558,9 +555,12 @@ class MarketResearchPdfBuilder:
                 avg_reviews = sum(comp_reviews) / len(comp_reviews) if comp_reviews else None
                 avg_rating = sum(comp_ratings) / len(comp_ratings) if comp_ratings else None
 
+                comp_prices = _usable_prices([_row_price(p) for p in self.competitors])
+                comp_bsrs = [p["bsr"] for p in self.competitors if p.get("bsr") is not None
+                             and p.get("bsr_category") and p["bsr_category"] == self.product.get("bsr_category")]
                 metrics = [
-                    ("exec_price", _row_price(self.product), avg_price, True),  # lower is better
-                    ("exec_bsr", self.product.get("bsr"), avg_bsr, True),
+                    ("exec_price", _row_price(self.product), sum(comp_prices) / len(comp_prices) if comp_prices else None, True),  # lower is better
+                    ("exec_bsr", self.product.get("bsr"), sum(comp_bsrs) / len(comp_bsrs) if comp_bsrs else None, True),
                     ("exec_reviews", self.product.get("review_count"), avg_reviews, False),
                     ("exec_rating", self.product.get("rating"), avg_rating, False),
                 ]
@@ -577,7 +577,7 @@ class MarketResearchPdfBuilder:
                         tone = "positive"
 
                     if label_key == "exec_price":
-                        val_str = _fmt_price(prod_val)
+                        val_str = self._format_price(prod_val)
                     elif label_key == "exec_rating":
                         val_str = _fmt_number(prod_val, 1)
                     else:
@@ -675,7 +675,7 @@ class MarketResearchPdfBuilder:
         # the product title absorbs whatever the dropped columns free up.
         metric_cols = [
             ("comp_price", 1.8 * cm,
-             lambda p: _row_price(p), lambda p: _fmt_price(_row_price(p))),
+             lambda p: _row_price(p), lambda p: self._format_price(_row_price(p))),
             ("comp_bsr", 1.6 * cm,
              lambda p: p.get("bsr"), lambda p: _fmt_number(p.get("bsr"))),
             ("comp_reviews", 2.0 * cm,
@@ -764,7 +764,7 @@ class MarketResearchPdfBuilder:
             cp = _row_price(comp)
             _tone("comp_price", row_idx, cp, source_price,
                   True, source_price * 0.03 if source_price else 0)
-            cb = comp.get("bsr")
+            cb = comp.get("bsr") if comp.get("bsr_category") and comp["bsr_category"] == self.product.get("bsr_category") else None
             _tone("comp_bsr", row_idx, cb, source_bsr,
                   True, source_bsr * 0.03 if source_bsr else 0)
             cr = comp.get("review_count")

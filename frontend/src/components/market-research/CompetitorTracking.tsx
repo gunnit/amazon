@@ -1,3 +1,4 @@
+import { useContext } from 'react'
 import { useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
@@ -24,7 +25,7 @@ import {
 import { useToast } from '@/components/ui/use-toast'
 import { competitorsApi } from '@/services/api'
 import { CHART_PRIMARY } from '@/lib/chart-theme'
-import { formatEur } from '@/lib/market-research'
+import { ResearchMarketplace, formatMarketPrice } from '@/lib/market-research'
 import { formatDate, formatNumber } from '@/lib/utils'
 import { useTranslation } from '@/i18n'
 import { apiErrorDetail } from '@/lib/apiError'
@@ -62,7 +63,7 @@ function productToSnapshot(product: Product): ProductSnapshot {
     title: product.title,
     brand: product.brand,
     category: product.category,
-    price: product.current_price,
+    price: product.account_type === 'seller' && product.is_active && product.source !== 'manual_import' ? product.current_price : null,
     bsr: product.current_bsr,
     review_count: product.review_count,
     rating: product.rating,
@@ -70,6 +71,7 @@ function productToSnapshot(product: Product): ProductSnapshot {
 }
 
 function HistoryCharts({ history }: { history: CompetitorHistoryResponse }) {
+  const marketplace = useContext(ResearchMarketplace)
   const { t } = useTranslation()
 
   const pricePoints = history.points.filter((p) => p.price != null)
@@ -97,7 +99,7 @@ function HistoryCharts({ history }: { history: CompetitorHistoryResponse }) {
               <YAxis tick={{ fontSize: 10 }} domain={['auto', 'auto']} width={48} />
               <Tooltip
                 labelFormatter={(d) => formatDate(String(d))}
-                formatter={(value: number) => [formatEur(value), t('marketResearch.price')]}
+                formatter={(value: number) => [formatMarketPrice(value, marketplace), t('marketResearch.price')]}
               />
               <Line type="monotone" dataKey="price" stroke={CHART_PRIMARY} strokeWidth={2} dot={false} />
             </LineChart>
@@ -128,6 +130,7 @@ function HistoryCharts({ history }: { history: CompetitorHistoryResponse }) {
 }
 
 export default function CompetitorTracking({ selectedAccount, products }: CompetitorTrackingProps) {
+  const marketplace = useContext(ResearchMarketplace)
   const { t } = useTranslation()
   const { toast } = useToast()
   const queryClient = useQueryClient()
@@ -280,7 +283,7 @@ export default function CompetitorTracking({ selectedAccount, products }: Compet
                       </td>
                       <td className="px-3 py-2 text-right font-mono text-xs">
                         {competitor.current_price != null
-                          ? formatEur(competitor.current_price)
+                          ? formatMarketPrice(competitor.current_price, competitor.marketplace)
                           : t('marketResearch.noData')}
                       </td>
                       <td className="px-3 py-2 text-right font-mono text-xs">
@@ -351,7 +354,9 @@ export default function CompetitorTracking({ selectedAccount, products }: Compet
                   <Loader2 className="h-5 w-5 animate-spin text-primary" />
                 </div>
               ) : historyQuery.data ? (
-                <HistoryCharts history={historyQuery.data} />
+                <ResearchMarketplace.Provider value={competitors?.find(item => item.id === historyCompetitorId)?.marketplace ?? null}>
+                  <HistoryCharts history={historyQuery.data} />
+                </ResearchMarketplace.Provider>
               ) : null}
             </div>
           )}
@@ -397,7 +402,7 @@ export default function CompetitorTracking({ selectedAccount, products }: Compet
           {comparisonProduct && hasCompetitors ? (
             <CompetitorTable
               product={productToSnapshot(comparisonProduct)}
-              competitors={competitors.map(toSnapshot)}
+              competitors={competitors.filter(item => item.marketplace === marketplace).map(toSnapshot)}
             />
           ) : (
             <p className="text-sm text-muted-foreground py-4">

@@ -15,7 +15,7 @@ from uuid import uuid4
 import pytest
 
 from app.core.exceptions import AmazonAPIError
-from app.services.data_extraction import DAILY_TOTAL_ASIN, DataExtractionService, _sourcing_day_rows
+from app.services.data_extraction import DAILY_TOTAL_ASIN, DataExtractionService, _vendor_day_rows
 from app.services.sales_metrics import display_revenue_expr, display_units_expr
 
 
@@ -29,6 +29,51 @@ class FakeDb:
     async def execute(self, *args, **kwargs):
         self.executed.append(args[0] if args else None)
         return SimpleNamespace(rowcount=0)
+
+
+@pytest.mark.asyncio
+async def test_empty_child_period_requires_an_explicit_zero_summary_for_every_day():
+    from datetime import datetime, timezone
+    service = DataExtractionService(FakeDb())
+    start = end = date(2026, 3, 1)
+    args = (uuid4(), start, end, datetime.now(timezone.utc))
+    summary = {"date": start.isoformat(), "salesByDate": {"unitsOrdered": 0, "totalOrderItems": 0,
+               "orderedProductSales": {"amount": 0, "currencyCode": "EUR"}}}
+    assert not await service.store_seller_asin_period(*args, {"by_asin": [], "by_date": []})
+    assert await service.store_seller_asin_period(*args, {"by_asin": [], "by_date": [summary]})
+    summary["salesByDate"]["unitsOrdered"] = 1
+    assert not await service.store_seller_asin_period(*args, {"by_asin": [], "by_date": [summary]})
+
+
+@pytest.mark.asyncio
+async def test_partial_vendor_refresh_preserves_shipped_values_and_missing_dates(monkeypatch):
+    service = DataExtractionService(FakeDb())
+    day = {"startDate": "2026-03-01", "endDate": "2026-03-01", "orderedUnits": 3,
+           "orderedRevenue": {"amount": 30, "currencyCode": "GBP"}}
+    report = {"salesAggregate": [day], "salesByAsin": [dict(day, asin="B0EXAMPLE1")]}
+    client = Mock()
+    client.get_vendor_sales_report.side_effect = [report, AmazonAPIError("delayed")]
+    monkeypatch.setattr(service, "_create_sp_api_client", lambda *_: client)
+    written = AsyncMock()
+    monkeypatch.setattr(service, "_upsert_sales_record", written)
+    await service.sync_vendor_sales_data(SimpleNamespace(id=uuid4(), account_name="Vendor", marketplace_country="GB"),
+        start_date=date(2026, 3, 1), end_date=date(2026, 3, 3))
+    assert {(c.args[0]["asin"], c.args[0]["date"]) for c in written.await_args_list} == {
+        (key, date(2026, 3, 1)) for key in ["B0EXAMPLE1", DAILY_TOTAL_ASIN]}
+    await DataExtractionService._upsert_sales_record(service, written.await_args.args[0])
+    assignments = str(service.db.executed[-1]).partition("DO UPDATE SET ")[2]
+    assert "shipped_revenue =" not in assignments
+    assert not any(st.is_delete and st.table.name == "sales_data" for st in service.db.executed)
+
+
+def test_raw_sales_report_exposes_vendor_shipments_when_order_metrics_are_unavailable():
+    from app.schemas.report import SalesDataResponse
+    row = SalesDataResponse(id=12, account_id=uuid4(), date=date(2026, 3, 1), asin="B0EXAMPLE1",
+        sku=None, units_ordered=None, units_ordered_b2b=None, ordered_product_sales=None,
+        ordered_product_sales_b2b=None, total_order_items=None, shipped_revenue=Decimal("42.11"),
+        shipped_units=3, currency="GBP")
+    assert row.shipped_units == 3 and row.shipped_revenue == Decimal("42.11")
+    assert row.total_order_items is None
 
 
 def _report():
@@ -107,7 +152,7 @@ async def test_vendor_asin_day_missing_from_sourcing_is_shipped_zero(monkeypatch
                 "salesByAsin": [
                     {
                         "asin": "B0SHIPPED",
-                        "startDate": "2026-03-02",
+                        "startDate": "2026-03-02", "endDate": "2026-03-02",
                         "shippedRevenue": {"amount": "92.00", "currencyCode": "EUR"},
                         "shippedUnits": 4,
                         "shippedCogs": {"amount": "60.00", "currencyCode": "EUR"},
@@ -115,7 +160,7 @@ async def test_vendor_asin_day_missing_from_sourcing_is_shipped_zero(monkeypatch
                 ],
                 "salesAggregate": [
                     {
-                        "startDate": "2026-03-02",
+                        "startDate": "2026-03-02", "endDate": "2026-03-02",
                         "shippedRevenue": {"amount": "92.00", "currencyCode": "EUR"},
                         "shippedUnits": 4,
                         "shippedCogs": {"amount": "60.00", "currencyCode": "EUR"},
@@ -126,20 +171,20 @@ async def test_vendor_asin_day_missing_from_sourcing_is_shipped_zero(monkeypatch
             "salesByAsin": [
                 {
                     "asin": "B0SHIPPED",
-                    "startDate": "2026-03-02",
+                    "startDate": "2026-03-02", "endDate": "2026-03-02",
                     "orderedRevenue": {"amount": "100.00", "currencyCode": "EUR"},
                     "orderedUnits": 5,
                 },
                 {
                     "asin": "B0ORDEREDONLY",
-                    "startDate": "2026-03-02",
+                    "startDate": "2026-03-02", "endDate": "2026-03-02",
                     "orderedRevenue": {"amount": "40.00", "currencyCode": "EUR"},
                     "orderedUnits": 2,
                 },
             ],
             "salesAggregate": [
                 {
-                    "startDate": "2026-03-02",
+                    "startDate": "2026-03-02", "endDate": "2026-03-02",
                     "orderedRevenue": {"amount": "140.00", "currencyCode": "EUR"},
                     "orderedUnits": 7,
                 }
@@ -158,7 +203,7 @@ async def test_vendor_asin_day_missing_from_sourcing_is_shipped_zero(monkeypatch
     monkeypatch.setattr(service, "_upsert_sales_record", fake_upsert)
 
     await service.sync_vendor_sales_data(
-        SimpleNamespace(id=uuid4(), account_name="Vendor", account_type="vendor"),
+        SimpleNamespace(id=uuid4(), account_name="Vendor", account_type="vendor", marketplace_country="IT"),
         organization=None,
         start_date=date(2026, 3, 1),
         end_date=date(2026, 3, 5),
@@ -210,7 +255,6 @@ async def test_sourcing_only_vendor_uses_reported_shipped_days_and_keeps_orders_
 
     count = await service.sync_vendor_sales_data(
         account, start_date=date(2026, 3, 1), end_date=date(2026, 3, 17),
-        allow_po_fallback=False,
     )
 
     assert count == 2
@@ -225,7 +269,6 @@ async def test_sourcing_only_vendor_uses_reported_shipped_days_and_keeps_orders_
         assert row["ordered_product_sales"] is row["units_ordered"] is row["total_order_items"] is None
         assert row["units_ordered_b2b"] is row["ordered_product_sales_b2b"] is None
     assert returns.await_args.args[0]["quantity"] == 2
-    assert not service.vendor_sales_used_po_fallback
     assert service.vendor_sales_months_skipped == 2  # sparse first window and empty second window
     calls = client.get_vendor_sales_report.call_args_list
     assert [c.kwargs.get("distributor_view", "MANUFACTURING") for c in calls] == [
@@ -236,8 +279,9 @@ async def test_sourcing_only_vendor_uses_reported_shipped_days_and_keeps_orders_
     assert len(service.db.executed) == 2
     reset_shipped, clear_returns = service.db.executed
     assert reset_shipped.is_update
-    assert [date(2026, 3, 2)] in reset_shipped.compile().params.values()
-    assert [("B0SOURCED", date(2026, 3, 2))] in clear_returns.compile().params.values()
+    assert date(2026, 3, 2) in reset_shipped.compile().params.values()
+    assert ["B0SOURCED"] in clear_returns.compile().params.values()
+    assert date(2026, 3, 2) in clear_returns.compile().params.values()
     await DataExtractionService._upsert_sales_record(service, rows[0])
     updates = str(service.db.executed[-1]).split("DO UPDATE SET ")[1]
     assert "shipped_revenue = excluded.shipped_revenue" in updates
@@ -249,7 +293,7 @@ async def test_sourcing_only_vendor_uses_reported_shipped_days_and_keeps_orders_
     client.get_vendor_sales_report.side_effect = [AmazonAPIError("not ready", error_code="REPORT_FATAL")]
     other = SimpleNamespace(id=uuid4(), account_name="Other vendor")
     await service.sync_vendor_sales_data(
-        other, start_date=date(2026, 3, 1), end_date=date(2026, 3, 1), allow_po_fallback=False,
+        other, start_date=date(2026, 3, 1), end_date=date(2026, 3, 1),
     )
     assert client.get_vendor_sales_report.call_count == 4
     assert client.get_vendor_sales_report.call_args.kwargs == {}
@@ -260,7 +304,6 @@ async def test_sourcing_only_vendor_uses_reported_shipped_days_and_keeps_orders_
     assert await service.sync_vendor_sales_data(
         account, start_date=date(2026, 3, 1), end_date=date(2026, 3, 1),
     ) == 0
-    assert not service.vendor_sales_used_po_fallback
     client.get_vendor_purchase_orders.assert_not_called()
 
 
@@ -285,4 +328,20 @@ def test_incomplete_sourcing_day_cannot_reset_existing_shipments(case):
         row["shippedUnits"] = 2
     elif case == "week_grain":
         aggregate["endDate"] = "2026-03-08"
-    assert _sourcing_day_rows([aggregate], detail, date(2026, 3, 1), date(2026, 3, 3), "GBP") == ([], [])
+    assert _vendor_day_rows([aggregate], detail, date(2026, 3, 1), date(2026, 3, 3), "GBP", shipped=True) == ([], [])
+
+@pytest.mark.asyncio
+async def test_successful_vendor_report_with_another_marketplace_never_updates_account(monkeypatch):
+    service = DataExtractionService(FakeDb())
+    account = SimpleNamespace(id=uuid4(), account_name="Vendor", marketplace_country="IT", marketplace_id="ONE")
+    day = {"startDate": "2026-03-01", "endDate": "2026-03-01", "orderedUnits": 1, "shippedUnits": 1}
+    for key in ["orderedRevenue", "shippedRevenue", "shippedCogs"]:
+        day[key] = {"amount": 10, "currencyCode": "EUR"}
+    report = {"reportSpecification": {"marketplaceIds": ["OTHER"]}, "salesAggregate": [day],
+              "salesByAsin": [dict(day, asin="B0EXAMPLE1")]}
+    client = Mock()
+    client.get_vendor_sales_report.return_value = report
+    monkeypatch.setattr(service, "_create_sp_api_client", lambda *_: client)
+    assert await service.sync_vendor_sales_data(account, None, date(2026, 3, 1), date(2026, 3, 1)) == 0
+    assert service.vendor_sales_marketplace_mismatch
+    assert not service.db.executed

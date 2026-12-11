@@ -470,7 +470,7 @@ async def market_search(
     async def _load_internal_price_fallbacks(asins: List[str]) -> dict[str, float]:
         """Return saved account catalog prices for ASINs already known internally."""
         normalized = list(dict.fromkeys(asin.upper() for asin in asins if asin))
-        if not normalized:
+        if not normalized or account.account_type.value != "seller":
             return {}
 
         result = await db.execute(
@@ -478,6 +478,7 @@ async def market_search(
             .where(
                 Product.account_id == account.id,
                 Product.asin.in_(normalized),
+                Product.is_active.is_(True),
                 Product.current_price.is_not(None),
             )
         )
@@ -653,6 +654,7 @@ async def market_search(
             category=r.get("category"),
             price=r.get("price"),
             bsr=r.get("bsr"),
+            bsr_category=r.get("bsr_category"),
             review_count=r.get("review_count"),
             rating=r.get("rating"),
             estimated_monthly_sales=r.get("estimated_monthly_sales"),

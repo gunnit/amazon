@@ -54,7 +54,7 @@ def test_fill_snapshot_gaps_only_touches_missing_fields(monkeypatch, market_rese
         available = True
 
         def get_listing_details(self, asin, marketplace):
-            return {"rating": 4.1, "reviews": 200, "price": 9.99}
+            return {"rating": 4.1, "reviews": 200, "price": 9.99, "bsr": 3}
 
     monkeypatch.setattr(helium10, "get_client", lambda: FakeClient())
 
@@ -63,6 +63,7 @@ def test_fill_snapshot_gaps_only_touches_missing_fields(monkeypatch, market_rese
     assert snapshot["price"] == 12.50  # Amazon value preserved
     assert snapshot["rating"] == 4.1
     assert snapshot["review_count"] == 200
+    assert snapshot.get("bsr") is None  # The provider supplied no department or rank scope.
     assert "price" not in snapshot["helium10_fields"]
     assert {"rating", "review_count"} <= set(snapshot["helium10_fields"])
 

@@ -1,8 +1,10 @@
+import { useContext } from 'react'
+import { comparableRanks } from '@/lib/market-research'
 import { useState } from 'react'
 import { ArrowUpDown, ArrowUp, ArrowDown } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { useTranslation } from '@/i18n'
-import { formatEur, formatBsr, usablePrices, isUsablePrice } from '@/lib/market-research'
+import { ResearchMarketplace, formatMarketPrice, formatBsr, usablePrices, isUsablePrice } from '@/lib/market-research'
 import type { MarketSearchResult } from '@/types'
 
 interface MarketSearchResultsTableProps {
@@ -29,12 +31,13 @@ export default function MarketSearchResultsTable({
   onSelectReference,
   onProductClick,
 }: MarketSearchResultsTableProps) {
+  const marketplace = useContext(ResearchMarketplace)
   const { t } = useTranslation()
   const [sortField, setSortField] = useState<SortField | null>(null)
   const [sortDir, setSortDir] = useState<SortDir>('asc')
 
   const prices = usablePrices(results)
-  const bsrs = results.map((r) => r.bsr).filter((b): b is number => b != null)
+  const bsrs = comparableRanks(results).map((r) => r.bsr!)
   const avgPrice = prices.length > 0 ? prices.reduce((a, b) => a + b, 0) / prices.length : null
   const maxBsr = bsrs.length > 0 ? Math.max(...bsrs) : null
   const usablePriceSet = new Set(prices)
@@ -234,7 +237,7 @@ export default function MarketSearchResultsTable({
                     </span>
                   ) : isUsablePrice(result.price, results) ? (
                     <div className="flex items-center justify-end">
-                      <span className="font-mono text-xs">{formatEur(result.price)}</span>
+                      <span className="font-mono text-xs">{formatMarketPrice(result.price, marketplace)}</span>
                       {getPriceBadge(result.price)}
                     </div>
                   ) : (
@@ -247,7 +250,8 @@ export default function MarketSearchResultsTable({
                   )}
                 </td>
                 <td className="p-3 text-right">
-                  {getBsrBar(result.bsr) || <MissingMetric />}
+                  {getBsrBar(result.bsr) || (result.bsr != null ? formatBsr(result.bsr) : <MissingMetric />)}
+                  {result.bsr != null && result.bsr_category && <div className="text-xs text-muted-foreground">{result.bsr_category}</div>}
                 </td>
                 <td className="p-3 text-right font-mono text-xs">
                   {result.review_count != null ? formatInteger(result.review_count) : <MissingMetric />}

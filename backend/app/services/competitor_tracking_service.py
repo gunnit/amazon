@@ -73,7 +73,7 @@ class CompetitorTrackingService:
         marketplace = resolve_marketplace(account.marketplace_country)
         return SPAPIClient(credentials, marketplace, account_type=account.account_type.value)
 
-    async def pick_fetch_account(self, organization_id: UUID) -> Optional[AmazonAccount]:
+    async def pick_fetch_account(self, organization_id: UUID, marketplace: str) -> Optional[AmazonAccount]:
         """Pick the account whose credentials fetch competitor data.
 
         Sellers first: the Product Pricing API is seller-only, so a vendor
@@ -84,14 +84,13 @@ class CompetitorTrackingService:
             select(AmazonAccount)
             .where(
                 AmazonAccount.organization_id == organization_id,
+                AmazonAccount.marketplace_country == marketplace,
                 AmazonAccount.is_active.is_(True),
             )
             .order_by(AmazonAccount.created_at)
         )
         accounts = result.scalars().all()
         sellers = [a for a in accounts if a.account_type == AccountType.SELLER]
-        # ponytail: one fetch account per org; per-marketplace routing when a
-        # client tracks competitors across multiple marketplaces.
         return sellers[0] if sellers else (accounts[0] if accounts else None)
 
     async def snapshot_competitor(
@@ -234,21 +233,20 @@ class CompetitorTrackingService:
         if not competitors:
             return 0
 
-        account = await self.pick_fetch_account(organization_id)
-        if account is None:
-            logger.info(
-                "Competitor tracking skipped for org %s: no active account",
-                organization_id,
-            )
-            return 0
-
         from app.services.data_extraction import DataExtractionService
 
-        organization = await DataExtractionService(self.db)._load_organization(account)
-        client = self._create_sp_api_client(account, organization)
+        clients = {}
+        for market in {competitor.marketplace for competitor in competitors}:
+            account = await self.pick_fetch_account(organization_id, market)
+            if account is not None:
+                organization = await DataExtractionService(self.db)._load_organization(account)
+                clients[market] = self._create_sp_api_client(account, organization)
 
         updated = 0
         for index, competitor in enumerate(competitors):
+            client = clients.get(competitor.marketplace)
+            if client is None:
+                continue
             if index > 0:
                 await asyncio.sleep(COMPETITOR_TRACKING_CALL_PAUSE_SECONDS)
             try:

@@ -389,14 +389,24 @@ STRINGS: dict[str, dict[str, Any]] = {
 def _s(ctx, key: str) -> Any:
     table = STRINGS["it" if ctx.language == "it" else "en"]
     source = (ctx.metrics.get("prospect") or {}).get("source") or {}
-    if source.get("kind") == "helium10_mt360" and f"{key}__h10" in table:
-        # Helium 10 decks name their source instead of "uploaded exports".
-        value = table[f"{key}__h10"]
-        market = source.get("market_name") or "Market Tracker 360"
-        if isinstance(value, list):
-            return [item.replace("{market}", market) for item in value]
-        return value.replace("{market}", market)
-    return table.get(key, STRINGS["en"].get(key, key))
+    if source.get("kind") != "helium10_mt360":
+        return table.get(key, STRINGS["en"].get(key, key))
+    market = source.get("market_name") or "Market Tracker 360"
+    country = source.get("marketplace")
+    sites = {"IT": "Amazon.it", "US": "Amazon.com", "DE": "Amazon.de", "FR": "Amazon.fr",
+             "ES": "Amazon.es", "GB": "Amazon.co.uk", "UK": "Amazon.co.uk", "JP": "Amazon.co.jp"}
+    site = sites.get(country, f"Amazon ({country})" if country else "Amazon")
+    value = table.get(f"{key}__h10", table.get(key, key))
+    if source.get("scope") == "market" and key == "cover_title":
+        value = "Mercato {brand} · tutti i marchi" if ctx.language == "it" else "{brand} market · all brands"
+    if source.get("scope") == "market" and key == "cover_subtitle":
+        value = (f"Stime di mercato per {site}" if ctx.language == "it" else f"Market estimates for {site}")
+    def localized(line):
+        if not isinstance(line, str):
+            return line
+        symbol = "€" if ctx.fmt.currency_code == "EUR" else (ctx.fmt.currency_code or "—")
+        return line.replace("{market}", market).replace("Amazon.it", site).replace("AMAZON.IT", site.upper()).replace("€", symbol)
+    return [localized(line) for line in value] if isinstance(value, list) else localized(value)
 
 
 def _p(ctx) -> dict[str, Any]:
@@ -508,6 +518,13 @@ class ProspectBlock(BaseBlock):
     """Base for prospect slides: available only when the prospect metrics exist."""
 
     def is_available(self, ctx) -> bool:
+        # A named market can contain no products attributed to the name as a
+        # brand. Its sales can be shown, but brand ownership and advice cannot.
+        if (_p(ctx).get("source") or {}).get("scope") == "market" and self.id in {
+            "prospect_overview", "prospect_buy_box", "prospect_formats", "prospect_synthesis",
+            "prospect_top_products", "prospect_listing_health",
+        }:
+            return False
         return bool(_p(ctx)) and self.has_data(_p(ctx))
 
     def has_data(self, prospect: dict[str, Any]) -> bool:

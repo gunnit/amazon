@@ -36,6 +36,7 @@ from app.models.returns_data import ReturnData
 from app.models.sales_data import SalesData
 from app.services.ads_attribution import complete_sum, console_sales
 from app.services.analytics_service import AnalyticsService
+from app.services.catalog_service import _marketplace_currency
 from app.services.data_extraction import DAILY_TOTAL_ASIN
 from app.services.quarterly_report.deck import t
 from app.services.product_scope import product_scope_conditions
@@ -46,7 +47,7 @@ Provenance = Literal["actual", "estimated"]
 TOP_ASINS = 10
 SEARCH_TERMS_PER_ACCOUNT = 10
 QUALITY_STATES = ("green", "yellow", "red", "grey")
-# Marketplaces that report in euro; any other country's amounts are summed unconverted.
+# Additional euro marketplaces present in historical reports.
 EURO_MARKETPLACES = frozenset({"IT", "DE", "FR", "ES", "NL", "BE", "IE", "AT"})
 
 # (key, unit, provenance). Every KPI is read from Amazon reports.
@@ -106,6 +107,7 @@ class QuarterData:
     current_coverage: Optional[ReportCoverage] = None
     # Only reported spend and attributed sales, scoped to the selected products and period.
     partial_ads_amounts: Optional[tuple[float, float]] = None
+    currency_code: str | None = "EUR"
 
 
 @dataclass
@@ -144,13 +146,14 @@ def presentation_figures(data: QuarterData) -> QuarterData:
                           ads=t(scope.language, f"coverage_{coverage.ads}"))
     else:
         coverage_note = t(scope.language, "presentation_coverage_unavailable")
-    if countries - EURO_MARKETPLACES:
+    if data.currency_code is None:
         coverage_note += "\n" + t(scope.language, "presentation_currency")
 
     catalogue = data.catalogue or {}
     states = catalogue.get("states") or {}
     anomalies = sum(int(n) for n in (catalogue.get("open_anomalies") or {}).values())
-    allowed_metrics = {(key, unit) for key, unit, _ in KPI_SPECS}
+    allowed_metrics = {(key, data.currency_code or unit) if unit == "EUR" else (key, unit)
+                       for key, unit, _ in KPI_SPECS}
     return QuarterData(
         scope=scope,
         kpis=[metric for metric in data.kpis
@@ -165,7 +168,7 @@ def presentation_figures(data: QuarterData) -> QuarterData:
         },
         accounts=[{"country": country} for country in known_countries],
         coverage_note=coverage_note, top_asins=[], bottom_asins=[], search_terms=[], competitors=[], data_gaps=[],
-        partial_ads_amounts=data.partial_ads_amounts,
+        partial_ads_amounts=data.partial_ads_amounts, currency_code=data.currency_code,
     )
 
 
@@ -465,6 +468,7 @@ async def fetch_search_terms(db, account_ids: list[UUID], asins: Optional[list[s
         BrandSearchTerm.week_start,
         BrandSearchTerm.week_end,
         BrandSearchTerm.search_term,
+        BrandSearchTerm.department,
         BrandSearchTerm.search_frequency_rank,
         BrandSearchTerm.top_clicked,
         position.label("position"),
@@ -489,12 +493,15 @@ async def fetch_search_terms(db, account_ids: list[UUID], asins: Optional[list[s
     return (await db.execute(query)).all()
 
 
-async def fetch_owned_asins(db, account_ids: list[UUID], asins: set[str]) -> set[str]:
+async def fetch_owned_asins(db, account_ids: list[UUID], asins: set[str]) -> dict:
     """Which of ``asins`` are products of the given accounts."""
     if not asins:
-        return set()
-    query = select(Product.asin).where(Product.account_id.in_(account_ids), Product.asin.in_(sorted(asins)))
-    return {row.asin for row in (await db.execute(query)).all()}
+        return {}
+    query = select(Product.account_id, Product.asin).where(Product.account_id.in_(account_ids), Product.asin.in_(sorted(asins)))
+    owned = {}
+    for row in (await db.execute(query)).all():
+        owned.setdefault(row.account_id, set()).add(row.asin)
+    return owned
 
 
 async def fetch_competitors(db, organization_id: UUID, marketplaces: list[str]) -> list:
@@ -611,22 +618,24 @@ def _rank_asins(current_rows: list, previous_rows: list) -> tuple[list[dict], li
     return top, declines[:TOP_ASINS]
 
 
-def _shape_search_terms(rows: list, countries: dict, own_asins: set[str]) -> list[dict]:
+def _shape_search_terms(rows: list, countries: dict, own_asins: dict) -> list[dict]:
     """One dict per term, grouped by country, most searched first within a country."""
     terms = []
     for row in rows:
         clicked = [e for e in row.top_clicked or [] if isinstance(e, dict) and e.get("asin")]
         first = min(clicked, key=lambda e: e.get("rank") or 99, default=None)
-        own = [e for e in clicked if e["asin"] in own_asins]
+        own = [e for e in clicked if e["asin"] in own_asins.get(row.account_id, set())]
         terms.append({
             "term": row.search_term,
+            "department": row.department,
             "country": countries.get(row.account_id, ""),
             "rank": row.search_frequency_rank,
             "week_start": row.week_start,
             "week_end": row.week_end,
             "top_asin": first["asin"] if first else None,
             "top_click_share": _float(first.get("click_share")) if first else None,
-            "own_click_share": sum(float(e.get("click_share") or 0) for e in own) if own else None,
+            "own_click_share": sum(float(e["click_share"]) for e in own)
+                              if own and all(e.get("click_share") is not None for e in own) else None,
         })
     terms.sort(key=lambda term: (term["country"], term["rank"] is None, term["rank"] or 0))
     return terms
@@ -703,6 +712,10 @@ async def collect_quarter_data(db, scope: QuarterScope) -> QuarterData:
         raise ValueError("No Amazon account in scope")
     account_ids = [a["id"] for a in accounts]
     gaps: list[str] = []
+    countries = {a["country"] for a in accounts}
+    currencies = {_marketplace_currency(c) if c in MARKETPLACE_MAP or c in EURO_MARKETPLACES else None
+                  for c in countries}
+    currency = next(iter(currencies)) if len(currencies) == 1 else None
 
     scope_asins: Optional[list[str]] = None
     if scope.filtered:
@@ -735,10 +748,10 @@ async def collect_quarter_data(db, scope: QuarterScope) -> QuarterData:
             ads = await fetch_asin_ads(db, account_ids, p_start, p_end, scope_asins)
         returned = await fetch_returned_units(db, account_ids, p_start, p_end, scope_asins)
         totals[name] = PeriodTotals(
-            revenue=revenue,
+            revenue=revenue if currency else None,
             units=units,
-            ad_spend=ads[0] if ads else None,
-            ad_sales=ads[1] if ads else None,
+            ad_spend=ads[0] if ads and currency else None,
+            ad_sales=ads[1] if ads and currency else None,
             returned_units=float(returned or 0),
             retail_complete=coverage.retail_complete,
             ads_complete=coverage.ads == "full",
@@ -752,9 +765,8 @@ async def collect_quarter_data(db, scope: QuarterScope) -> QuarterData:
     if end >= date.today():
         gaps.append(t(lang, "gap_quarter_in_progress", quarter=current_label,
                       today=date.today().strftime("%d/%m/%Y")))
-    foreign = sorted({a["country"] for a in accounts} - EURO_MARKETPLACES)
-    if foreign:
-        gaps.append(t(lang, "gap_currency", countries=", ".join(foreign)))
+    if currency is None:
+        gaps.append(t(lang, "presentation_currency"))
 
     snapshots = await fetch_quality_states(db, account_ids, scope_asins)
     states = {state: 0 for state in QUALITY_STATES}
@@ -769,24 +781,28 @@ async def collect_quarter_data(db, scope: QuarterScope) -> QuarterData:
     if not snapshots:
         gaps.append(t(lang, "gap_catalogue_empty"))
 
+    kpis = build_kpis(totals["current"], totals["previous"], totals["last_year"])
+    if currency:
+        kpis = [replace(metric, unit=currency) if metric.unit == "EUR" else metric for metric in kpis]
     data = QuarterData(
-        scope=scope, kpis=build_kpis(totals["current"], totals["previous"], totals["last_year"]),
-        monthly=_monthly(start, daily["current"], daily["last_year"]), catalogue=catalogue,
+        scope=scope, kpis=kpis, currency_code=currency,
+        monthly=_monthly(start, daily["current"], daily["last_year"]) if currency else [], catalogue=catalogue,
         accounts=accounts, data_gaps=gaps, current_coverage=current_coverage, coverage_note=current_coverage_note,
         top_asins=[], bottom_asins=[], search_terms=[], competitors=[],
     )
     if scope.presentation_mode:
         current = totals["current"]
-        if (current_coverage and current_coverage.ads == "partial" and not foreign
+        if (current_coverage and current_coverage.ads == "partial" and currency
                 and current.ad_spend is not None and current.ad_sales is not None):
             data.partial_ads_amounts = (current.ad_spend, current.ad_sales)
         return data
 
     prev_start, prev_end = periods["previous"][1]
-    data.top_asins, data.bottom_asins = _rank_asins(
-        await fetch_asin_sales(db, account_ids, start, end, scope_asins),
-        await fetch_asin_sales(db, account_ids, prev_start, prev_end, scope_asins),
-    )
+    if currency:
+        data.top_asins, data.bottom_asins = _rank_asins(
+            await fetch_asin_sales(db, account_ids, start, end, scope_asins),
+            await fetch_asin_sales(db, account_ids, prev_start, prev_end, scope_asins),
+        )
 
     search_terms: list[dict] = []
     sellers = [a["id"] for a in accounts if a["type"] == "seller"]
@@ -794,11 +810,8 @@ async def collect_quarter_data(db, scope: QuarterScope) -> QuarterData:
         gaps.append(t(lang, "gap_search_terms_vendor"))
     if sellers:
         rows = await fetch_search_terms(db, sellers, scope_asins, SEARCH_TERMS_PER_ACCOUNT)
-        if scope_asins is not None:
-            own = set(scope_asins)
-        else:
-            clicked = {e.get("asin") for r in rows for e in r.top_clicked or [] if isinstance(e, dict)}
-            own = await fetch_owned_asins(db, sellers, {a for a in clicked if a})
+        clicked = {e.get("asin") for r in rows for e in r.top_clicked or [] if isinstance(e, dict)}
+        own = await fetch_owned_asins(db, sellers, (clicked & set(scope_asins)) if scope_asins is not None else clicked - {None})
         countries = {a["id"]: a["country"] for a in accounts}
         search_terms = _shape_search_terms(rows, countries, own)
         if not search_terms:
@@ -815,5 +828,8 @@ async def collect_quarter_data(db, scope: QuarterScope) -> QuarterData:
         gaps.append(t(lang, "gap_competitors_empty"))
 
     data.search_terms = search_terms
+    if currency is None:
+        for competitor in competitors:
+            competitor.update(price=None, price_change_pct=None)
     data.competitors = competitors
     return data

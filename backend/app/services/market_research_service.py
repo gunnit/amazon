@@ -52,9 +52,10 @@ except ImportError:  # pragma: no cover - keeps pure unit tests independent of S
     class SellingApiUnsupportedFormatException(Exception):
         pass
 
+from app.core.amazon.catalog_metrics import catalog_fields
 from app.core import helium10
 from app.models.market_research import MarketResearchReport
-from app.models.amazon_account import AmazonAccount
+from app.models.amazon_account import AccountType, AmazonAccount
 from app.models.product import Product
 from app.schemas.market_research import MarketResearchCreate
 
@@ -166,7 +167,10 @@ async def _backfill_missing_prices_from_catalog(
 
     result = await db.execute(
         select(Product.asin, Product.current_price)
+        .join(AmazonAccount, AmazonAccount.id == Product.account_id)
         .where(
+            AmazonAccount.account_type == AccountType.SELLER,
+            Product.is_active.is_(True),
             Product.account_id == account_id,
             Product.asin.in_(list(dict.fromkeys(missing))),
             Product.current_price.is_not(None),
@@ -212,9 +216,13 @@ def _seed_market_search_snapshots(
         if not seed:
             continue
 
-        for field in ("title", "brand", "category", "bsr", "review_count", "rating"):
+        for field in ("title", "brand", "category", "review_count", "rating"):
             if snapshot.get(field) is None and seed.get(field) is not None:
                 snapshot[field] = seed[field]
+
+        if snapshot.get("bsr") is None and seed.get("bsr") and seed.get("bsr_category"):
+            snapshot["bsr"] = seed["bsr"]
+            snapshot["bsr_category"] = seed["bsr_category"]
 
         if _snapshot_price(snapshot) is None and not seed.get("price_unreliable"):
             price = _snapshot_price(seed)
@@ -425,6 +433,11 @@ class MarketResearchService:
 
         competitor_values: list[tuple[dict[str, Any], float]] = []
         for competitor in competitor_data:
+            if field == "bsr" and (
+                not product_snapshot.get("bsr_category")
+                or competitor.get("bsr_category") != product_snapshot["bsr_category"]
+            ):
+                continue
             numeric_value = _clean(competitor.get(field))
             if numeric_value is not None:
                 competitor_values.append((competitor, numeric_value))
@@ -1204,36 +1217,8 @@ def _fetch_product_data(client, asin: str, *, enrich_third_party: bool = True) -
         if catalog_error == "forbidden":
             snapshot["catalog_unavailable_reason"] = "forbidden"
     if catalog:
-        summaries = catalog.get("summaries", [])
-        if summaries:
-            summary = summaries[0]
-            snapshot["title"] = summary.get("itemName")
-            snapshot["brand"] = summary.get("brand")
-
-        classifications = catalog.get("classifications", [])
-        if classifications:
-            classification = classifications[0]
-            snapshot["category"] = (
-                classification.get("displayName")
-                or classification.get("classification", {}).get("displayName")
-            )
-            # Subcategory = last (most specific) node in the classification path.
-            display_name = (
-                classification.get("classification", {}).get("displayName")
-                or classification.get("displayName")
-            )
-            snapshot["subcategory"] = display_name or snapshot.get("category")
-
-        sales_ranks = catalog.get("salesRanks", [])
-        if sales_ranks:
-            for rank_list in sales_ranks:
-                ranks = rank_list.get("ranks", [])
-                for rank in ranks:
-                    if rank.get("link") is None:
-                        snapshot["bsr"] = rank.get("value")
-                        break
-                if "bsr" in snapshot:
-                    break
+        snapshot.update(catalog_fields(catalog, client.marketplace.marketplace_id))
+        snapshot["subcategory"] = snapshot["category"]
 
         # Customer reviews (rating + review_count) live under attributes when
         # SP-API exposes them. Failure to find them must not invent a value.
@@ -1335,10 +1320,7 @@ def _fetch_product_data(client, asin: str, *, enrich_third_party: bool = True) -
             if price is None:
                 price = client._extract_price_amount(offers_payload)
 
-    if price is None and catalog:
-        price = client._extract_catalog_price_amount(catalog)
-    if price is not None:
-        snapshot["price"] = float(price)
+    snapshot["price"] = float(price) if price is not None else None
     if offers_meta:
         if offers_meta.get("sellers_count") is not None:
             snapshot["sellers_count"] = int(offers_meta["sellers_count"])
@@ -1352,7 +1334,7 @@ def _fetch_product_data(client, asin: str, *, enrich_third_party: bool = True) -
     # catalog returned data with no offers, otherwise "unknown".
     if snapshot.get("price") is not None or snapshot.get("sellers_count"):
         snapshot["status"] = "active"
-    elif catalog and not snapshot.get("price"):
+    elif offers_meta and offers_meta.get("sellers_count") == 0:
         snapshot["status"] = "inactive"
     else:
         snapshot["status"] = "unknown"
