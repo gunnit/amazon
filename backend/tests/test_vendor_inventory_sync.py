@@ -208,8 +208,12 @@ async def test_bad_vendor_quantity_cannot_store_a_partial_snapshot(monkeypatch):
     client = SimpleNamespace(get_vendor_inventory_report=lambda *_: {"inventoryByAsin": rows})
     monkeypatch.setattr(service, "_create_sp_api_client", lambda *_: client)
     monkeypatch.setattr(service, "_upsert_inventory_record", upsert)
+    grant_check = AsyncMock()
+    monkeypatch.setitem(sys.modules, "app.services.vendor_sales_receipts", SimpleNamespace(lock_current_vendor_grant=grant_check))
+    account = SimpleNamespace(id=uuid4(), account_name="Example", marketplace_id="market")
     with pytest.raises(DATA_EXTRACTION_MODULE.AmazonAPIError):
-        await service.sync_vendor_inventory(SimpleNamespace(id=uuid4(), account_name="Example"))
+        await service.sync_vendor_inventory(account)
+    grant_check.assert_awaited_once_with(service.db, account, account.marketplace_id)
     assert written == []
 
 @pytest.mark.asyncio
