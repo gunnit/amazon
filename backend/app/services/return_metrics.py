@@ -88,6 +88,7 @@ async def return_period_metrics(db, account_ids, start_date, end_date, *, asin=N
     vendor_ids = [aid for aid, a in accounts.items() if a.account_type == AccountType.VENDOR]
     # An applied ASIN list proves a measured value (including zero) only for the named ASINs.
     known_asins = defaultdict(dict)
+    tagged_asins = defaultdict(set)
     account_totals = {}
     revised_days = set()
     native_sources = {}
@@ -114,17 +115,25 @@ async def return_period_metrics(db, account_ids, start_date, end_date, *, asin=N
                     source = _source(view)
                     if key in native_sources and native_sources[key] != source:
                         known_asins[key].clear()
+                        tagged_asins[key].clear()
                         account_totals.pop(key, None)
                     native_sources[key] = source
                 if type(total) is int and total >= 0:
                     account_totals[key] = (total, _source(view))
                     revised_days.add(key)
                     known_asins[key].clear()
+                    tagged_asins[key].clear()
                 elif applied:
                     # A later ASIN revision no longer reconciles to the older total.
                     account_totals.pop(key, None)
                 for product in applied:
                     known_asins[key][product] = _source(view)
+                # The newer importer tags positive events and retains legacy
+                # rows separately. Earlier receipts have a NULL evidence map.
+                if totals is not None:
+                    tagged_asins[key].update(applied)
+                else:
+                    tagged_asins[key].difference_update(applied)
 
     result = ReturnPeriodMetrics()
     for aid, day, product, view, quantity in event_rows:
@@ -132,7 +141,8 @@ async def return_period_metrics(db, account_ids, start_date, end_date, *, asin=N
             continue
         key = (aid, day)
         alternate_view = view is not None and key in native_sources and _source(view) != native_sources[key]
-        if alternate_view or (key in revised_days and product not in known_asins[key]):
+        stale_legacy = view is None and product in tagged_asins.get(key, ())
+        if alternate_view or stale_legacy or (key in revised_days and product not in known_asins[key]):
             result.superseded_events.add((aid, day, product or "", view or ""))
             continue
         observed.add(key)

@@ -5,6 +5,7 @@ from uuid import uuid4
 
 import pytest
 import pytest_asyncio
+from sqlalchemy import update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.api.v1.analytics import get_comparison, get_returns_analysis
@@ -51,6 +52,11 @@ async def scope():
 async def analyze(scope, accounts, asin=None):
     db, org, _ = scope
     return await get_returns_analysis(None, org, db, None, [a.id for a in accounts], DAY, DAY, asin, 10, "en")
+
+
+async def tag_verified_fixture(db, vendor, view):
+    await db.execute(update(ReturnData).where(ReturnData.account_id == vendor.id, ReturnData.return_date == DAY)
+                     .values(distributor_view=view))
 
 
 async def test_mixed_return_units_with_legacy_source_and_missing_country(scope):
@@ -107,6 +113,7 @@ async def test_valid_return_zero_stays_separate_from_unreported_asin_and_stale_a
     no_units = await analyze(scope, [vendor], "UNLISTED")
     assert no_units.summary.total_returns == 0 and no_units.summary.return_rate is None
     db.add(receipt("newdetail", stamp + timedelta(hours=2), {}, {str(DAY): ["ITEM"]}))
+    await tag_verified_fixture(db, vendor, "MANUFACTURING")
     await db.flush()
     new_report = await analyze(scope, [vendor])
     assert new_report.summary.total_returns == 4 and new_report.summary.coverage == "partial"
@@ -126,6 +133,7 @@ async def test_partial_product_sales_do_not_establish_a_whole_account_return_rat
     db, _, accounts = scope
     vendor = accounts[0]
     await db.execute(delete(SalesData).where(SalesData.account_id == vendor.id, SalesData.asin == "__DAILY_TOTAL__"))
+    await tag_verified_fixture(db, vendor, "SOURCING")
     db.add(Receipt(account_id=vendor.id, marketplace_id=vendor.marketplace_id, report_id="totals",
                    report_period="DAY", distributor_view="SOURCING", sourcing_only=True, start_date=DAY, end_date=DAY,
                    status="completed", applied_dates=[str(DAY)], applied_return_totals={str(DAY): 4},
@@ -144,6 +152,7 @@ async def test_asin_rate_includes_a_second_day_with_confirmed_account_zero(scope
     db, org, accounts = scope
     vendor = accounts[0]
     day2 = DAY + timedelta(days=1)
+    await tag_verified_fixture(db, vendor, "SOURCING")
     db.add_all([SalesData(account_id=vendor.id, date=day2, asin="ITEM", shipped_units=5),
                 SalesData(account_id=vendor.id, date=day2, asin="__DAILY_TOTAL__", shipped_units=5)])
     db.add(Receipt(account_id=vendor.id, marketplace_id=vendor.marketplace_id, report_id="two-days",
@@ -160,6 +169,7 @@ async def test_manufacturing_returns_never_use_a_sourcing_shipped_denominator(sc
 
     db, _, accounts = scope
     vendor, _, other_vendor = accounts
+    await tag_verified_fixture(db, vendor, "MANUFACTURING")
     for account, view, quantity in [(vendor, "MANUFACTURING", 4), (other_vendor, "SOURCING", 0)]:
         db.add(Receipt(account_id=account.id, marketplace_id=account.marketplace_id, report_id=view,
                        report_period="DAY", distributor_view=view, sourcing_only=view == "SOURCING",
@@ -204,12 +214,14 @@ async def test_tagged_alternate_event_cannot_be_relabelled_by_native_evidence(sc
     vendor = accounts[2]
     day2 = DAY + timedelta(days=1)
     db.add_all([
+        ReturnData(account_id=vendor.id, return_date=DAY, asin="ITEM", quantity=1, reason="unverified"),
         ReturnData(account_id=vendor.id, return_date=DAY, asin="ITEM", quantity=1, distributor_view="SOURCING",
                    reason="alternate"),
         ReturnData(account_id=vendor.id, return_date=day2, asin="ITEM", quantity=1, distributor_view="MANUFACTURING",
                    reason="native"),
         ReturnData(account_id=vendor.id, return_date=day2, asin="ITEM", quantity=2, distributor_view="SOURCING",
                    reason="alternate"),
+        ReturnData(account_id=vendor.id, return_date=day2, asin="ITEM", quantity=1, reason="unverified"),
         Receipt(account_id=vendor.id, marketplace_id=vendor.marketplace_id, report_id="native-evidence",
                 distributor_view="MANUFACTURING", report_period="DAY", start_date=DAY, end_date=day2,
                 status="returns_only", applied_dates=[], applied_return_totals={str(DAY): 0, str(day2): 1},
@@ -222,4 +234,4 @@ async def test_tagged_alternate_event_cannot_be_relabelled_by_native_evidence(sc
         assert [(point.date, point.returned_units) for point in report.return_rate_over_time] == [(DAY, 0), (day2, 1)]
         assert [(row.asin, row.quantity_returned) for row in report.top_asins_by_returns] == [("ITEM", 1)]
         assert [(row.reason, row.quantity) for row in report.reason_breakdown] == [("native", 1)]
-    assert await db.scalar(select(func.sum(ReturnData.quantity)).where(ReturnData.account_id == vendor.id)) == 4
+    assert await db.scalar(select(func.sum(ReturnData.quantity)).where(ReturnData.account_id == vendor.id)) == 6
