@@ -2,12 +2,15 @@
 import asyncio
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import or_, select, update
+from sqlalchemy import case, or_, select, update
 
 from app.config import settings
 from app.core.exceptions import AmazonAPIError
 from app.models.amazon_account import AccountType, AmazonAccount
-from app.models.vendor_sales_report import VendorSalesReportRequest as Receipt
+from app.models.vendor_sales_report import (
+    PENDING_SALES_STATUSES, RETURN_EVIDENCE_STATUSES, RETURN_EVIDENCE_STATUS, RETURN_REPLAY_STATUS,
+    VendorSalesReportRequest as Receipt,
+)
 from app.services.data_extraction import _requires_sourcing_view
 
 
@@ -66,11 +69,11 @@ class VendorSalesReceipts:
         scope = (Receipt.retired_by_candidate_id.is_(None), Receipt.account_id == account.id, Receipt.marketplace_id == account.marketplace_id,
                  Receipt.start_date == start, Receipt.end_date == end, Receipt.report_period == "DAY",
                  Receipt.distributor_view == view)
-        query = select(Receipt).where(*scope)
+        query = select(Receipt).where(*scope, Receipt.status != RETURN_EVIDENCE_STATUS)
         if not only_if_missing:
             today = now.replace(hour=0, minute=0, second=0, microsecond=0)
             query = query.where(or_(
-                Receipt.status == "pending",
+                Receipt.status.in_(PENDING_SALES_STATUSES),
                 (Receipt.requested_at >= today) & (
                     ((Receipt.status == "completed") & Receipt.last_error_code.is_(None)) |
                     ((Receipt.status == "failed") & (Receipt.last_error_code == "VENDOR_SOURCING_ONLY"))
@@ -83,11 +86,27 @@ class VendorSalesReceipts:
             except Exception:
                 await self.db.commit()  # release the account lock before handling the provider response
                 raise
-            existing = Receipt(account_id=account.id, marketplace_id=account.marketplace_id, start_date=start,
-                               end_date=end, distributor_view=view, report_period="DAY", report_id=rid,
-                               requested_at=now, sourcing_only=sourcing_only)
-            self.db.add(existing)
-        elif sourcing_only and existing.status == "pending":
+            existing = await self.db.scalar(select(Receipt).where(
+                Receipt.account_id == account.id, Receipt.marketplace_id == account.marketplace_id,
+                Receipt.report_id == rid,
+            ))
+            if existing is None:
+                existing = Receipt(account_id=account.id, marketplace_id=account.marketplace_id, start_date=start,
+                                   end_date=end, distributor_view=view, report_period="DAY", report_id=rid,
+                                   requested_at=now, sourcing_only=sourcing_only)
+                self.db.add(existing)
+            elif (existing.retired_by_candidate_id is not None or existing.start_date != start
+                  or existing.end_date != end or existing.report_period != "DAY" or existing.distributor_view != view):
+                await self.db.commit()
+                raise AmazonAPIError("Reissued Vendor Sales request differs from its stored scope",
+                                     error_code="REPORT_SCOPE_MISMATCH")
+            elif existing.status == RETURN_EVIDENCE_STATUS:
+                # The same immutable document still needs sales processing. Keep
+                # its independently verified returns visible while recovery runs.
+                existing.status = RETURN_REPLAY_STATUS
+                existing.last_error_code = None
+                existing.poll_lease_until = None
+        elif sourcing_only and existing.status in PENDING_SALES_STATUSES:
             existing.sourcing_only = True
         await self.db.commit()
         return existing
@@ -95,8 +114,8 @@ class VendorSalesReceipts:
     async def _mark_error(self, receipt_id, lease, code, terminal=False):
         values = {"last_error_code": code, "last_checked_at": _now()}
         if terminal:
-            values["status"] = "failed"
-        await self.db.execute(update(Receipt).where(Receipt.id == receipt_id, Receipt.retired_by_candidate_id.is_(None), Receipt.status == "pending",
+            values["status"] = case((Receipt.status == RETURN_REPLAY_STATUS, RETURN_EVIDENCE_STATUS), else_="failed")
+        await self.db.execute(update(Receipt).where(Receipt.id == receipt_id, Receipt.retired_by_candidate_id.is_(None), Receipt.status.in_(PENDING_SALES_STATUSES),
                                                     Receipt.poll_lease_until == lease).values(**values))
         await self.db.commit()
 
@@ -109,9 +128,9 @@ class VendorSalesReceipts:
             raise AmazonAPIError("Vendor Sales request previously failed", error_code=receipt.last_error_code)
         now = _now()
         lease = now + timedelta(minutes=5)
-        if receipt.status == "pending":
+        if receipt.status in PENDING_SALES_STATUSES:
             claimed = await self.db.scalar(update(Receipt).where(
-                Receipt.id == receipt.id, Receipt.retired_by_candidate_id.is_(None), Receipt.status == "pending",
+                Receipt.id == receipt.id, Receipt.retired_by_candidate_id.is_(None), Receipt.status.in_(PENDING_SALES_STATUSES),
                 or_(Receipt.poll_lease_until.is_(None), Receipt.poll_lease_until <= now),
             ).values(last_checked_at=now, poll_lease_until=lease).returning(Receipt.id)
               .execution_options(synchronize_session=False))
@@ -157,20 +176,21 @@ class VendorSalesReceipts:
         scope = (current.report_id, current.report_period, current.start_date, current.end_date, current.distributor_view)
         if scope != expected:
             raise AmazonAPIError("Vendor Sales request scope changed during download", error_code="REPORT_SCOPE_MISMATCH")
-        if current.retired_by_candidate_id is not None or current.status != "pending":
+        if current.retired_by_candidate_id is not None or current.status not in PENDING_SALES_STATUSES:
             return None, set(), {}, {}
         current.requested_at = created
-        newer = (await self.db.execute(select(Receipt.distributor_view, Receipt.applied_dates,
+        newer = (await self.db.execute(select(Receipt.status, Receipt.distributor_view, Receipt.applied_dates,
                 Receipt.applied_returns, Receipt.applied_return_totals).where(
             Receipt.account_id == current.account_id, Receipt.marketplace_id == current.marketplace_id,
             Receipt.report_period == current.report_period,
-            Receipt.retired_by_candidate_id.is_(None), Receipt.status == "completed", Receipt.id != current.id, Receipt.requested_at >= created,
+            Receipt.retired_by_candidate_id.is_(None), Receipt.status.in_(("completed", *RETURN_EVIDENCE_STATUSES)), Receipt.id != current.id, Receipt.requested_at >= created,
             Receipt.start_date <= current.end_date, Receipt.end_date >= current.start_date,
         ).order_by(Receipt.requested_at, Receipt.id))).all()
-        protected_days = {day for view, days, _, _ in newer if view == current.distributor_view for day in days}
+        protected_days = {day for status, view, days, _, _ in newer
+                          if status == "completed" and view == current.distributor_view for day in days}
         protected_returns = {}
         protected_totals = {}
-        for _, _, returns, totals in newer:
+        for _, _, _, returns, totals in newer:
             for day, asins in (returns or {}).items():
                 protected_returns.setdefault(day, set()).update(asins)
             protected_totals.update(totals or {})
@@ -181,10 +201,11 @@ class VendorSalesReceipts:
             return receipt.sourcing_only
         manufacturing = (await self.db.scalars(select(Receipt).where(
             Receipt.account_id == receipt.account_id, Receipt.marketplace_id == receipt.marketplace_id,
-            Receipt.retired_by_candidate_id.is_(None), Receipt.distributor_view == "MANUFACTURING", Receipt.report_period == receipt.report_period,
+            Receipt.retired_by_candidate_id.is_(None), Receipt.status != RETURN_EVIDENCE_STATUS,
+            Receipt.distributor_view == "MANUFACTURING", Receipt.report_period == receipt.report_period,
             Receipt.start_date == receipt.start_date, Receipt.end_date == receipt.end_date,
         ).order_by(Receipt.requested_at.desc(), Receipt.id.desc()).limit(1))).first()
-        if manufacturing is not None and manufacturing.status == "pending":
+        if manufacturing is not None and manufacturing.status in PENDING_SALES_STATUSES:
             # The original document's terminal result determines which view owns return counts.
             return None
         return manufacturing is not None and manufacturing.last_error_code == "VENDOR_SOURCING_ONLY"
@@ -192,14 +213,14 @@ class VendorSalesReceipts:
     async def resume(self, account, organization, limit):
         query = select(Receipt).where(
             Receipt.account_id == account.id, Receipt.marketplace_id == account.marketplace_id,
-            Receipt.report_period == "DAY", Receipt.retired_by_candidate_id.is_(None), Receipt.status == "pending",
+            Receipt.report_period == "DAY", Receipt.retired_by_candidate_id.is_(None), Receipt.status.in_(PENDING_SALES_STATUSES),
             or_(Receipt.poll_lease_until.is_(None), Receipt.poll_lease_until <= _now()),
         ).order_by(Receipt.last_checked_at.nullsfirst(), Receipt.requested_at, Receipt.id).limit(limit)
         pending = list((await self.db.scalars(query)).all())
         if not pending:
             return 0
         # Credential failures also yield their place in the recovery queue.
-        await self.db.execute(update(Receipt).where(Receipt.id.in_([r.id for r in pending]), Receipt.retired_by_candidate_id.is_(None), Receipt.status == "pending")
+        await self.db.execute(update(Receipt).where(Receipt.id.in_([r.id for r in pending]), Receipt.retired_by_candidate_id.is_(None), Receipt.status.in_(PENDING_SALES_STATUSES))
                               .values(last_checked_at=_now()))
         await self.db.commit()
         client = self.service._create_sp_api_client(account, organization)
