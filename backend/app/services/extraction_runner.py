@@ -16,7 +16,7 @@ import threading
 from typing import Iterable, List, Optional, Set, Tuple
 from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import (
     AsyncSession,
     async_sessionmaker,
@@ -1172,6 +1172,46 @@ def run_pending_advertising_reports() -> dict:
         return await _with_account(account_id, session_factory, resume)
 
     return _run_per_account_job("Advertising report recovery", resume_one, list_pending_advertising_account_ids)
+
+
+async def list_pending_vendor_sales_account_ids(db: AsyncSession, *, limit: int = 20) -> List[UUID]:
+    """Discover pending Vendor sales requests across reporting windows and organizations."""
+    from app.models.vendor_sales_report import VendorSalesReportRequest as Receipt
+
+    oldest_check = func.min(func.coalesce(Receipt.last_checked_at, Receipt.requested_at))
+    query = (
+        select(AmazonAccount.id)
+        .join(Receipt, Receipt.account_id == AmazonAccount.id)
+        .where(
+            AmazonAccount.is_active.is_(True),
+            AmazonAccount.account_type == AccountType.VENDOR,
+            AmazonAccount.sp_api_refresh_token_encrypted != "",
+            Receipt.marketplace_id == AmazonAccount.marketplace_id,
+            Receipt.report_period == "DAY",
+            Receipt.status == "pending",
+            or_(Receipt.poll_lease_until.is_(None), Receipt.poll_lease_until <= func.now()),
+        )
+        .group_by(AmazonAccount.id)
+        .order_by(oldest_check, AmazonAccount.id)
+        .limit(limit)
+    )
+    return list(await db.scalars(query))
+
+
+def run_pending_vendor_sales_reports() -> dict:
+    """Check stored Vendor report IDs once, independently of the daily sync."""
+    async def resume(db, account):
+        if (not account.is_active or account.account_type != AccountType.VENDOR
+                or not account.sp_api_refresh_token_encrypted):
+            return 0
+        service = DataExtractionService(db)
+        organization = await service._load_organization(account)
+        return await service.resume_vendor_sales_reports(account, organization, limit=4)
+
+    async def resume_one(account_id, session_factory):
+        return await _with_account(account_id, session_factory, resume)
+
+    return _run_per_account_job("Vendor sales report recovery", resume_one, list_pending_vendor_sales_account_ids)
 
 
 async def _sync_economics_one(account_id: UUID, session_factory) -> int:

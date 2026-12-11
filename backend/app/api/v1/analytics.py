@@ -7,8 +7,7 @@ import logging
 import re
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.concurrency import run_in_threadpool
-from sqlalchemy import Date, Integer, Numeric, String, and_, case, cast, column, func, literal, select, text, true
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy import Date, and_, case, cast, func, literal, select, text
 
 from app.api.deps import CurrentOrganization, CurrentSuperuser, CurrentUser, DbSession
 from app.config import settings
@@ -1285,8 +1284,8 @@ async def get_per_product_performance(
 async def _product_performance_page(db, organization_id, start_date, end_date, account_ids,
                                     offset, limit, sort_by, sort_dir, search, asin):
     from app.models.amazon_account import AccountType
-    from app.models.sales_data import SellerAsinPeriod
     from app.services.catalog_service import _CURRENCY_BY_MARKETPLACE
+    from app.services.seller_product_reports import exact_seller_periods, seller_period_products
 
     await _validate_account_ids(db, organization_id, account_ids)
     asin = _normalize_optional_asin(asin)
@@ -1304,19 +1303,7 @@ async def _product_performance_page(db, organization_id, start_date, end_date, a
     seller_ids = accounts_query.where(AmazonAccount.account_type == AccountType.SELLER)
     seller_count = sum(a.account_type == AccountType.SELLER for a in accounts)
     requested_days = max(0, (end_date - start_date).days + 1)
-    daily_coverage = select(SalesData.account_id, func.count().label("days"),
-                            func.min(SalesData.asin_report_at).label("oldest")).where(
-        SalesData.account_id.in_(seller_ids), SalesData.date.between(start_date, end_date),
-        SalesData.asin == DAILY_TOTAL_ASIN, SalesData.asin_report_at.is_not(None),
-    ).group_by(SalesData.account_id).subquery()
-    exact_periods = select(SellerAsinPeriod).outerjoin(
-        daily_coverage, daily_coverage.c.account_id == SellerAsinPeriod.account_id,
-    ).where(
-        SellerAsinPeriod.account_id.in_(seller_ids),
-        SellerAsinPeriod.start_date == start_date, SellerAsinPeriod.end_date == end_date,
-        (func.coalesce(daily_coverage.c.days, 0) < requested_days)
-        | (daily_coverage.c.oldest <= SellerAsinPeriod.captured_at),
-    ).cte("exact_seller_periods")
+    exact_periods = exact_seller_periods(seller_ids, start_date, end_date)
     exact_count, snapshot_time = (await db.execute(select(
         func.count(), func.min(exact_periods.c.captured_at),
     ).select_from(exact_periods))).one()
@@ -1347,16 +1334,11 @@ async def _product_performance_page(db, organization_id, start_date, end_date, a
             *([SalesData.asin == asin] if asin else []),
         )
     )
-    products = func.jsonb_each(exact_periods.c.metrics).table_valued(
-        column("key", String), column("value", JSONB)
-    ).alias("report_products")
-    period = select(
-        products.c.key, products.c.value["units"].astext.cast(Integer),
-        products.c.value["revenue"].astext.cast(Numeric), products.c.value["orders"].astext.cast(Integer),
-        literal(True), literal(True), products.c.value["currency"].astext,
-    ).select_from(exact_periods.join(products, true()))
+    products = seller_period_products(exact_periods).c
+    period = select(products.asin, products.units, products.revenue, products.orders,
+                    literal(True), literal(True), products.currency)
     if asin:
-        period = period.where(products.c.key == asin)
+        period = period.where(products.asin == asin)
     retail = daily.union_all(period).subquery()
 
     currencies = set((await db.scalars(select(retail.c.currency).distinct())).all())

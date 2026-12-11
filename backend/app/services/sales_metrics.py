@@ -28,4 +28,5 @@ def total_order_items_expr():
     from app.models.amazon_account import AccountType, AmazonAccount
 
     seller_ids = select(AmazonAccount.id).where(AmazonAccount.account_type == AccountType.SELLER)
-    return case((func.bool_and(SalesData.account_id.in_(seller_ids)), func.sum(SalesData.total_order_items)))
+    reported_orders = case((SalesData.account_id.in_(seller_ids.correlate(None)), SalesData.total_order_items))
+    return case((func.count(reported_orders) == func.count(), func.sum(SalesData.total_order_items)))

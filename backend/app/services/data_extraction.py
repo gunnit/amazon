@@ -205,6 +205,7 @@ class DataExtractionService:
         self.backfill_windows_skipped: int = 0
         # Reset per sync_vendor_sales_data call; counts months left untouched.
         self.vendor_sales_months_skipped: int = 0
+        self.vendor_sales_windows_pending: int = 0
 
     async def _load_organization(self, account: AmazonAccount):
         """Load the organization for an account."""
@@ -605,6 +606,9 @@ class DataExtractionService:
                     if self.vendor_sales_marketplace_mismatch:
                         warning_messages.append("Amazon rejected the selected marketplace for this Vendor account.")
                         warning_codes.append(VENDOR_MARKETPLACE_MISMATCH)
+                    elif self.vendor_sales_months_skipped and self.vendor_sales_months_skipped == self.vendor_sales_windows_pending:
+                        warning_messages.append("Amazon accepted Vendor Retail sales reports for automatic recovery after processing.")
+                        warning_codes.append("VENDOR_REPORT_PENDING")
                     elif self.vendor_sales_months_skipped:
                         warning_messages.append("Amazon did not supply all requested Vendor Retail sales dates.")
                         warning_codes.append("VENDOR_SALES_INCOMPLETE")
@@ -907,16 +911,15 @@ class DataExtractionService:
 
     # ---- Vendor Sales Data ----
 
-    def _primary_vendor_sales_report(self, client, account, start, end):
-        if account.id not in self._sourcing_only_sales_accounts:
-            try:
-                return client.get_vendor_sales_report(start, end)
-            except AmazonAPIError as exc:
-                if not _requires_sourcing_view(exc):
-                    raise
-                self._sourcing_only_sales_accounts.add(account.id)
-                logger.info("Amazon permits only SOURCING sales reports for %s", account.account_name)
-        return client.get_vendor_sales_report(start, end, distributor_view="SOURCING")
+    async def _load_vendor_sales_document(self, client, account, start, end, view, *, wait, sourcing_only=False):
+        from app.services.vendor_sales_receipts import VendorSalesReceipts
+
+        return await VendorSalesReceipts(self).load(client, account, start, end, view, wait, sourcing_only)
+
+    async def resume_vendor_sales_reports(self, account, organization=None, *, limit=20):
+        from app.services.vendor_sales_receipts import VendorSalesReceipts
+
+        return await VendorSalesReceipts(self).resume(account, organization, limit)
 
     async def sync_vendor_sales_data(
         self,
@@ -933,6 +936,7 @@ class DataExtractionService:
         uniform daily series. Vendor data settles with a few days of lag, so the
         trailing unsettled days are excluded. Missing reports leave gaps available
         for retry. Purchase orders measure wholesale procurement separately."""
+        wait = start_date is not None or end_date is not None
         if not start_date:
             start_date = date.today() - timedelta(days=VENDOR_SYNC_DEFAULT_DAYS)
         if not end_date:
@@ -945,119 +949,151 @@ class DataExtractionService:
 
         self.vendor_sales_marketplace_mismatch = False
         self.vendor_sales_months_skipped = 0
-
-        from app.services.catalog_service import _CURRENCY_BY_MARKETPLACE
+        self.vendor_sales_windows_pending = 0
 
         count = 0
-        windows = _day_windows(start_date, end_date)
-        for window_start, window_end in windows:
-            try:
-                report = self._primary_vendor_sales_report(client, account, window_start, window_end)
-            except AmazonAPIError as exc:
-                logger.warning(
-                    "Vendor sales report unavailable for %s %s..%s, leaving existing rows untouched: %s",
-                    account.account_name, window_start, window_end, exc,
-                )
-                self.vendor_sales_months_skipped += 1
-                if "requested marketplaceid did not match the marketplace associated with the selling partner account" in str(exc).casefold():
-                    self.vendor_sales_marketplace_mismatch = True
-                    break
-                continue
-
+        for window_start, window_end in _day_windows(start_date, end_date):
+            documents = {}
             sourcing_only = account.id in self._sourcing_only_sales_accounts
-            if sourcing_only:
-                ordered_report, shipped_report = {}, report
-            else:
-                ordered_report = report
+            if not sourcing_only:
                 try:
-                    shipped_report = client.get_vendor_sales_report(
-                        window_start, window_end, distributor_view="SOURCING"
-                    )
+                    documents["MANUFACTURING"] = await self._load_vendor_sales_document(
+                        client, account, window_start, window_end, "MANUFACTURING", wait=wait)
                 except AmazonAPIError as exc:
-                    logger.warning("Vendor SOURCING sales report unavailable for %s %s..%s: %s",
-                                   account.account_name, window_start, window_end, exc)
-                    shipped_report = {}
-
-            market_currency = _CURRENCY_BY_MARKETPLACE.get(getattr(account, "marketplace_country", ""))
-            if not market_currency:
-                self.vendor_sales_months_skipped += 1
-                continue
-            reports = [(ordered_report, "MANUFACTURING"), (shipped_report, "SOURCING")]
-            days_by_view = []
-            for source, view in reports:
-                spec = source.get("reportSpecification") or {}
-                if "marketplaceIds" in spec and spec["marketplaceIds"] != [account.marketplace_id]:
+                    if _requires_sourcing_view(exc) or exc.error_code == "VENDOR_SOURCING_ONLY":
+                        sourcing_only = True
+                        self._sourcing_only_sales_accounts.add(account.id)
+                    else:
+                        logger.warning("Vendor sales report unavailable for %s %s..%s: %s",
+                                       account.account_name, window_start, window_end, exc)
+                        self.vendor_sales_months_skipped += 1
+                        if exc.error_code == "VENDOR_REPORT_PENDING":
+                            self.vendor_sales_windows_pending += 1
+                        if (exc.error_code == "VENDOR_MARKETPLACE_MISMATCH" or
+                                "requested marketplaceid did not match the marketplace associated with the selling partner account" in str(exc).casefold()):
+                            self.vendor_sales_marketplace_mismatch = True
+                            break
+                        continue
+            try:
+                documents["SOURCING"] = await self._load_vendor_sales_document(
+                    client, account, window_start, window_end, "SOURCING", wait=wait, sourcing_only=sourcing_only)
+            except AmazonAPIError as exc:
+                logger.warning("Vendor SOURCING report unavailable for %s %s..%s: %s",
+                               account.account_name, window_start, window_end, exc)
+                if exc.error_code == "VENDOR_REPORT_PENDING":
+                    self.vendor_sales_windows_pending += 1
+                elif exc.error_code == "VENDOR_MARKETPLACE_MISMATCH":
                     self.vendor_sales_marketplace_mismatch = True
-                    break
-                options = spec.get("reportOptions") or {}
-                if options.get("reportPeriod", "DAY") != "DAY" or options.get("distributorView", view) != view:
-                    days_by_view.append({})
-                else:
-                    days_by_view.append(_vendor_daily_report(source, window_start, window_end, market_currency, view))
+            amount, complete = await self._store_vendor_sales_documents(account, window_start, window_end, documents, sourcing_only)
+            count += amount
+            if not complete:
+                self.vendor_sales_months_skipped += 1
             if self.vendor_sales_marketplace_mismatch:
-                self.vendor_sales_months_skipped += 1
                 break
-            ordered, shipped = days_by_view
-            complete_dates = shipped.keys() if sourcing_only else ordered.keys() & shipped.keys()
-            if len(complete_dates) < (window_end - window_start).days + 1:
-                self.vendor_sales_months_skipped += 1
-
-            for day in sorted(ordered.keys() | shipped.keys()):
-                day_orders, day_shipments = ordered.get(day, {}), shipped.get(day, {})
-                # A missing ASIN means zero only in a reconciled view. Do not
-                # change the other view's columns when its report was partial.
-                reset = {}
-                if day_orders:
-                    reset.update(units_ordered=0, ordered_product_sales=0, total_order_items=None)
-                if day_shipments:
-                    reset.update(shipped_units=0, shipped_revenue=0, shipped_cogs=0)
-                await self.db.execute(update(SalesData).where(
-                    SalesData.account_id == account.id, SalesData.date == day
-                ).values(**reset))
-                returns_rows = day_shipments if sourcing_only else day_orders
-                return_keys = [asin for asin, row in returns_rows.items()
-                               if asin != DAILY_TOTAL_ASIN and type(row.get("customerReturns")) is int]
-                if return_keys:
-                    await self.db.execute(delete(ReturnData).where(
-                        ReturnData.account_id == account.id, ReturnData.return_date == day, ReturnData.asin.in_(return_keys),
-                    ))
-                for asin in sorted(day_orders.keys() | day_shipments.keys()):
-                    order, shipment = day_orders.get(asin, {}), day_shipments.get(asin, {})
-                    await self._upsert_sales_record({
-                        "account_id": account.id, "date": day, "asin": asin,
-                        "units_ordered": order.get("orderedUnits", 0) if day_orders else None,
-                        "ordered_product_sales": Decimal(str(order.get("orderedRevenue", {}).get("amount", 0))) if day_orders else None,
-                        "units_ordered_b2b": None, "ordered_product_sales_b2b": None, "total_order_items": None,
-                        "currency": market_currency,
-                        "shipped_units": shipment.get("shippedUnits", 0) if day_shipments else None,
-                        "shipped_revenue": Decimal(str(shipment.get("shippedRevenue", {}).get("amount", 0))) if day_shipments else None,
-                        "shipped_cogs": Decimal(str(shipment.get("shippedCogs", {}).get("amount", 0))) if day_shipments else None,
-                    })
-                    count += 1
-                    if asin in return_keys and returns_rows[asin]["customerReturns"] > 0:
-                        await self._upsert_return_record({
-                            "account_id": account.id, "amazon_order_id": None, "asin": asin,
-                            "sku": None, "return_date": day, "quantity": returns_rows[asin]["customerReturns"],
-                            "reason": None, "disposition": None, "detailed_disposition": None,
-                        })
-                if day_orders and not day_shipments:
-                    # A newly ordered ASIN absent from a previously stored
-                    # shipment day must not inflate that day's shipped totals.
-                    stored_shipped_day = select(SalesData.id).where(
-                        SalesData.account_id == account.id, SalesData.date == day,
-                        SalesData.asin == DAILY_TOTAL_ASIN, SalesData.shipped_revenue.is_not(None),
-                    ).correlate(None).exists()
-                    await self.db.execute(update(SalesData).where(
-                        SalesData.account_id == account.id, SalesData.date == day,
-                        SalesData.shipped_revenue.is_(None), stored_shipped_day,
-                    ).values(shipped_revenue=0, shipped_units=0, shipped_cogs=0))
-
-        await self.db.flush()
-        logger.info(
-            f"Synced {count} vendor sales records for {account.account_name} "
-            f"({start_date} to {end_date})"
-        )
         return count
+
+    async def _store_vendor_sales_documents(self, account, window_start, window_end, documents, sourcing_only):
+        from app.services.catalog_service import _CURRENCY_BY_MARKETPLACE
+        from app.services.vendor_sales_receipts import VendorSalesReceipts
+
+        market_currency = _CURRENCY_BY_MARKETPLACE.get(getattr(account, "marketplace_country", ""))
+        queue = VendorSalesReceipts(self)
+        by_view = {}
+        accepted_dates = {}
+        locked = {}
+        protected_returns = set()
+        applied_returns = {}
+        return_view = "SOURCING" if sourcing_only else "MANUFACTURING"
+        for view, (receipt, document, timestamp) in documents.items():
+            spec = document.get("reportSpecification") or {}
+            if "marketplaceIds" in spec and spec["marketplaceIds"] != [account.marketplace_id]:
+                self.vendor_sales_marketplace_mismatch = True
+                return 0, False
+            opts = spec.get("reportOptions") or {}
+            if not market_currency or opts.get("reportPeriod", "DAY") != "DAY" or opts.get("distributorView", view) != view:
+                return 0, False
+            days = _vendor_daily_report(document, window_start, window_end, market_currency, view)
+            accepted_dates[view] = set(days)
+            if receipt is not None:
+                current, protected, newer_returns = await queue.lock_snapshot(account, receipt, timestamp)
+                if view == return_view:
+                    protected_returns = newer_returns
+                if current is None:
+                    days = {}
+                else:
+                    locked[view] = current
+                    days = {day: rows for day, rows in days.items() if day.isoformat() not in protected}
+            by_view[view] = days
+
+        ordered, shipped = by_view.get("MANUFACTURING", {}), by_view.get("SOURCING", {})
+        complete_dates = accepted_dates.get("SOURCING", set())
+        if not sourcing_only:
+            complete_dates = complete_dates & accepted_dates.get("MANUFACTURING", set())
+        count = 0
+        for day in sorted(ordered.keys() | shipped.keys()):
+            day_orders, day_shipments = ordered.get(day, {}), shipped.get(day, {})
+            # A missing ASIN means zero only in a reconciled view. Do not
+            # change the other view's columns when its report was partial.
+            reset = {}
+            if day_orders:
+                reset.update(units_ordered=0, ordered_product_sales=0, total_order_items=None)
+            if day_shipments:
+                reset.update(shipped_units=0, shipped_revenue=0, shipped_cogs=0)
+            await self.db.execute(update(SalesData).where(
+                SalesData.account_id == account.id, SalesData.date == day
+            ).values(**reset))
+            returns_rows = day_shipments if sourcing_only else day_orders
+            return_keys = [asin for asin, row in returns_rows.items()
+                           if asin != DAILY_TOTAL_ASIN and type(row.get("customerReturns")) is int
+                           and (day.isoformat(), asin) not in protected_returns]
+            if return_keys:
+                applied_returns[day.isoformat()] = sorted(return_keys)
+                await self.db.execute(delete(ReturnData).where(
+                    ReturnData.account_id == account.id, ReturnData.return_date == day, ReturnData.asin.in_(return_keys),
+                ))
+            for asin in sorted(day_orders.keys() | day_shipments.keys()):
+                order, shipment = day_orders.get(asin, {}), day_shipments.get(asin, {})
+                await self._upsert_sales_record({
+                    "account_id": account.id, "date": day, "asin": asin,
+                    "units_ordered": order.get("orderedUnits", 0) if day_orders else None,
+                    "ordered_product_sales": Decimal(str(order.get("orderedRevenue", {}).get("amount", 0))) if day_orders else None,
+                    "units_ordered_b2b": None, "ordered_product_sales_b2b": None, "total_order_items": None,
+                    "currency": market_currency,
+                    "shipped_units": shipment.get("shippedUnits", 0) if day_shipments else None,
+                    "shipped_revenue": Decimal(str(shipment.get("shippedRevenue", {}).get("amount", 0))) if day_shipments else None,
+                    "shipped_cogs": Decimal(str(shipment.get("shippedCogs", {}).get("amount", 0))) if day_shipments else None,
+                })
+                count += 1
+                if asin in return_keys and returns_rows[asin]["customerReturns"] > 0:
+                    await self._upsert_return_record({
+                        "account_id": account.id, "amazon_order_id": None, "asin": asin,
+                        "sku": None, "return_date": day, "quantity": returns_rows[asin]["customerReturns"],
+                        "reason": None, "disposition": None, "detailed_disposition": None,
+                    })
+            if day_orders and not day_shipments:
+                # A newly ordered ASIN absent from a previously stored
+                # shipment day must not inflate that day's shipped totals.
+                stored_shipped_day = select(SalesData.id).where(
+                    SalesData.account_id == account.id, SalesData.date == day,
+                    SalesData.asin == DAILY_TOTAL_ASIN, SalesData.shipped_revenue.is_not(None),
+                ).correlate(None).exists()
+                await self.db.execute(update(SalesData).where(
+                    SalesData.account_id == account.id, SalesData.date == day,
+                    SalesData.shipped_revenue.is_(None), stored_shipped_day,
+                ).values(shipped_revenue=0, shipped_units=0, shipped_cogs=0))
+
+        expected = (window_end - window_start).days + 1
+        for view, receipt in locked.items():
+            receipt.applied_dates = sorted(day.isoformat() for day in by_view[view])
+            if view == return_view:
+                receipt.applied_returns = applied_returns
+                receipt.sourcing_only = sourcing_only
+            receipt.status = "completed" if accepted_dates[view] else "failed"
+            receipt.last_error_code = None if len(accepted_dates[view]) == expected else "VENDOR_SALES_INCOMPLETE"
+        await self.db.flush()
+        if any(source[0] is not None for source in documents.values()):
+            await self.db.commit()
+        return count, len(complete_dates) == expected
 
     async def backfill_vendor_sales_data(
         self,

@@ -125,7 +125,7 @@ _stub_table_module(
 )
 
 exceptions_module = types.ModuleType("app.core.exceptions")
-exceptions_module.AmazonAPIError = type("AmazonAPIError", (Exception,), {})
+exceptions_module.AmazonAPIError = type("AmazonAPIError", (Exception,), {"error_code": None})
 sys.modules["app.core.exceptions"] = exceptions_module
 
 DATA_EXTRACTION_SPEC = spec_from_file_location(
@@ -155,6 +155,7 @@ class FakeDb:
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("immediate_vendor_documents")
 async def test_vendor_marketplace_mismatch_skips_purchase_orders_and_preserves_history(monkeypatch):
     service = DATA_EXTRACTION_MODULE.DataExtractionService(FakeDb())
     failure = DATA_EXTRACTION_MODULE.AmazonAPIError(
@@ -176,6 +177,7 @@ async def test_vendor_marketplace_mismatch_skips_purchase_orders_and_preserves_h
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("immediate_vendor_documents")
 async def test_vendor_sales_preserves_retail_history_when_only_purchase_orders_exist(monkeypatch):
     db = FakeDb()
     service = DATA_EXTRACTION_MODULE.DataExtractionService(db)
@@ -222,6 +224,7 @@ async def test_vendor_sales_preserves_retail_history_when_only_purchase_orders_e
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("immediate_vendor_documents")
 async def test_vendor_sales_clears_marketplace_warning_when_diagnostic_succeeds(monkeypatch):
     db = FakeDb()
     service = DATA_EXTRACTION_MODULE.DataExtractionService(db)

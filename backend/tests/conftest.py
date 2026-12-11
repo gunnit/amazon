@@ -78,3 +78,19 @@ def pytest_collectreport(report):
     before = _snapshots.pop(report.nodeid, None)
     if before is not None:
         _restore(before)
+
+@pytest.fixture
+def immediate_vendor_documents(monkeypatch, request):
+    """Supply the existing report fixtures at the document boundary for importer tests."""
+    module = request.module
+    cls = (module.DATA_EXTRACTION_MODULE.DataExtractionService if hasattr(module, "DATA_EXTRACTION_MODULE")
+           else module.DataExtractionService)
+
+    async def load(self, client, account, start, end, view, *, wait, sourcing_only=False):
+        if view == "MANUFACTURING":
+            document = client.get_vendor_sales_report(start, end)
+        else:
+            document = client.get_vendor_sales_report(start, end, distributor_view=view)
+        return None, document, None
+
+    monkeypatch.setattr(cls, "_load_vendor_sales_document", load)

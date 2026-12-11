@@ -1,0 +1,132 @@
+import os
+from datetime import date, datetime, timedelta, timezone
+from types import SimpleNamespace
+from unittest.mock import Mock
+from uuid import uuid4
+
+import pytest
+from sqlalchemy import delete, select
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+from app.core.amazon.sp_api_client import SPAPIClient
+from app.core.exceptions import AmazonAPIError
+
+
+def test_vendor_report_checks_original_id_without_requesting_or_waiting():
+    client = object.__new__(SPAPIClient)
+    client.marketplace = SimpleNamespace(marketplace_id="M")
+    client._reports_api = Mock(return_value=Mock())
+    client._get_report_status = Mock(return_value={"reportId": "7", "reportType": "GET_VENDOR_SALES_REPORT",
+                                                    "marketplaceIds": ["M"], "processingStatus": "IN_QUEUE"})
+    assert client.check_vendor_sales_report("7", date(2026, 8, 1), date(2026, 8, 1), "SOURCING") is None
+    client._get_report_status.assert_called_once_with(client._reports_api.return_value, "7")
+
+
+def test_vendor_document_with_wrong_distributor_view_is_rejected():
+    client = object.__new__(SPAPIClient)
+    client.marketplace = SimpleNamespace(marketplace_id="M")
+    client._reports_api = Mock()
+    day = date(2026, 8, 1)
+    client._get_report_status = Mock(return_value={"reportId": "7", "reportType": "GET_VENDOR_SALES_REPORT",
+        "marketplaceIds": ["M"], "processingStatus": "DONE", "createdTime": "2026-08-03T00:00:00Z",
+        "reportDocumentId": "document"})
+    client._download_report_document = Mock(return_value={"reportSpecification": {"marketplaceIds": ["M"],
+        "reportType": "GET_VENDOR_SALES_REPORT", "dataStartTime": str(day), "dataEndTime": str(day),
+        "reportOptions": {"distributorView": "MANUFACTURING", "sellingProgram": "RETAIL", "reportPeriod": "DAY"}},
+        "salesAggregate": [], "salesByAsin": []})
+    with pytest.raises(AmazonAPIError, match="scope"):
+        client.check_vendor_sales_report("7", day, day, "SOURCING")
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(not os.getenv("TEST_DATABASE_URL"), reason="requires PostgreSQL")
+async def test_receipts_outlive_rolled_window_preserve_other_view_and_are_idempotent():
+    from app.models.amazon_account import AccountType, AmazonAccount
+    from app.models.sales_data import SalesData
+    from app.models.returns_data import ReturnData
+    from app.models.user import Organization
+    from app.models.vendor_sales_report import VendorSalesReportRequest as Receipt
+    from app.services.data_extraction import DataExtractionService, DAILY_TOTAL_ASIN
+
+    engine = create_async_engine(os.environ["TEST_DATABASE_URL"])
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    org_id = uuid4()
+    day = date(2026, 8, 1)
+    stamp = datetime(2026, 8, 3, 10, tzinfo=timezone.utc)
+    ready = {}
+    provider = Mock()
+    provider.marketplace = SimpleNamespace(marketplace_id="market")
+    provider.request_vendor_sales_report.side_effect = lambda start, end, view: view + "-test"
+    provider.check_vendor_sales_report.side_effect = lambda rid, *_: ready.get(rid)
+    try:
+        async with factory() as db:
+            db.add(Organization(id=org_id, name="Synthetic", slug=str(org_id)))
+            account = AmazonAccount(organization_id=org_id, account_name="Example", marketplace_id="market",
+                                    marketplace_country="IT", account_type=AccountType.VENDOR,
+                                    sp_api_refresh_token_encrypted="configured")
+            db.add(account)
+            await db.commit()
+            aid = account.id
+            svc = DataExtractionService(db)
+            with pytest.raises(AmazonAPIError, match="queued"):
+                await svc._load_vendor_sales_document(provider, account, day, day, "MANUFACTURING", wait=False)
+
+        # A separate worker can discover both accepted IDs before a single row exists.
+        async with factory() as db:
+            receipts = list((await db.scalars(select(Receipt).where(Receipt.account_id == aid))).all())
+            assert {(r.distributor_view, r.marketplace_id, r.start_date, r.end_date, r.status) for r in receipts} == {
+                (v, "market", day, day, "pending") for v in ("MANUFACTURING", "SOURCING")}
+            account = await db.get(AmazonAccount, aid)
+            svc = DataExtractionService(db)
+            svc._create_sp_api_client = lambda *_: provider
+            order = {"startDate": str(day), "endDate": str(day), "orderedUnits": 3,
+                     "orderedRevenue": {"amount": 30, "currencyCode": "EUR"}}
+            ready["MANUFACTURING-test"] = ({"salesAggregate": [order], "salesByAsin": [dict(order, asin="A", customerReturns=5)]}, stamp)
+            shipped = {"startDate": str(day), "endDate": str(day), "shippedUnits": 0,
+                       "shippedRevenue": {"amount": 0, "currencyCode": "EUR"}, "shippedCogs": {"amount": 0, "currencyCode": "EUR"}}
+            ready["SOURCING-test"] = ({"salesAggregate": [shipped], "salesByAsin": [dict(shipped, asin="A", customerReturns=1)]}, stamp)
+            await svc.resume_vendor_sales_reports(account)
+            await svc.resume_vendor_sales_reports(account)
+            assert all(r.status == "completed" for r in (await db.scalars(select(Receipt).where(Receipt.account_id == aid))))
+            total = (await db.scalars(select(SalesData).where(SalesData.account_id == aid, SalesData.asin == DAILY_TOTAL_ASIN))).one()
+            assert (total.units_ordered, total.shipped_units) == (3, 0)
+            assert await db.scalar(select(ReturnData.quantity).where(ReturnData.account_id == aid)) == 5
+
+            # The next date has a newer ordered source but no confirmed shipment.
+            next_day = day + timedelta(days=1)
+            manufacturing = Receipt(account_id=aid, marketplace_id="market", report_id="earlier-order",
+                                    distributor_view="MANUFACTURING", report_period="DAY", start_date=next_day,
+                                    end_date=next_day, requested_at=stamp, status="pending")
+            db.add(manufacturing)
+            await db.commit()
+            order2 = dict(order, startDate=str(next_day), endDate=str(next_day))
+            await svc._store_vendor_sales_documents(account, next_day, next_day, {
+                "MANUFACTURING": (manufacturing, {"salesAggregate": [order2], "salesByAsin": [dict(order2, asin="A", customerReturns=7)]}, stamp),
+            }, False)
+            # The older sourcing-only view must fill genuine shipped zeroes while retaining those newer returns.
+            stale = Receipt(account_id=aid, marketplace_id="market", report_id="stale-source",
+                            distributor_view="SOURCING", report_period="DAY", start_date=next_day, end_date=next_day,
+                            requested_at=stamp - timedelta(days=1), sourcing_only=True)
+            db.add(stale)
+            await db.commit()
+            shipped2 = dict(shipped, startDate=str(next_day), endDate=str(next_day))
+            ready["stale-source"] = ({"salesAggregate": [shipped2], "salesByAsin": [dict(shipped2, asin="A", customerReturns=0)]},
+                                     stamp - timedelta(days=1))
+            await svc.resume_vendor_sales_reports(account)
+            assert await db.scalar(select(ReturnData.quantity).where(ReturnData.account_id == aid, ReturnData.return_date == next_day)) == 7
+            assert await db.scalar(select(SalesData.shipped_units).where(SalesData.account_id == aid, SalesData.date == next_day,
+                                                                         SalesData.asin == DAILY_TOTAL_ASIN)) == 0
+            assert await svc.resume_vendor_sales_reports(account) == 0
+            # A recovered MANUFACTURING request already has a verified older-day companion for this range.
+            delayed = Receipt(account_id=aid, marketplace_id="market", report_id="delayed-order",
+                              distributor_view="MANUFACTURING", report_period="DAY", start_date=next_day,
+                              end_date=next_day, requested_at=stamp, status="pending")
+            db.add(delayed)
+            await db.commit()
+            await svc.resume_vendor_sales_reports(account)
+            assert provider.request_vendor_sales_report.call_count == 2
+    finally:
+        async with factory() as db:
+            await db.execute(delete(Organization).where(Organization.id == org_id))
+            await db.commit()
+        await engine.dispose()

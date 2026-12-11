@@ -46,6 +46,7 @@ async def test_empty_child_period_requires_an_explicit_zero_summary_for_every_da
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("immediate_vendor_documents")
 async def test_partial_vendor_refresh_preserves_shipped_values_and_missing_dates(monkeypatch):
     service = DataExtractionService(FakeDb())
     day = {"startDate": "2026-03-01", "endDate": "2026-03-01", "orderedUnits": 3,
@@ -140,6 +141,7 @@ async def test_single_day_window_writes_per_asin_rows(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("immediate_vendor_documents")
 async def test_vendor_asin_day_missing_from_sourcing_is_shipped_zero(monkeypatch):
     """Per-ASIN shipped sums must equal the sentinel shipped total: an ASIN-day
     the SOURCING report omitted shipped nothing, it is not unknown."""
@@ -231,6 +233,7 @@ def test_display_expressions_treat_zero_shipped_as_real():
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("immediate_vendor_documents")
 async def test_sourcing_only_vendor_uses_reported_shipped_days_and_keeps_orders_unknown(monkeypatch):
     service = DataExtractionService(FakeDb())
     account = SimpleNamespace(id=uuid4(), account_name="Vendor", marketplace_country="GB")
@@ -331,6 +334,7 @@ def test_incomplete_sourcing_day_cannot_reset_existing_shipments(case):
     assert _vendor_day_rows([aggregate], detail, date(2026, 3, 1), date(2026, 3, 3), "GBP", shipped=True) == ([], [])
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("immediate_vendor_documents")
 async def test_successful_vendor_report_with_another_marketplace_never_updates_account(monkeypatch):
     service = DataExtractionService(FakeDb())
     account = SimpleNamespace(id=uuid4(), account_name="Vendor", marketplace_country="IT", marketplace_id="ONE")

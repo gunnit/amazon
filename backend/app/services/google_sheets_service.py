@@ -11,13 +11,14 @@ from urllib.parse import urlencode
 from uuid import UUID, uuid4
 
 import httpx
-from sqlalchemy import and_, func, select
+from sqlalchemy import and_, case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.orm import aliased
 
 from app.config import settings
 from app.core.security import decrypt_value, encrypt_value
 from app.models.advertising import AdvertisingCampaign, AdvertisingMetrics
-from app.models.amazon_account import AmazonAccount
+from app.models.amazon_account import AccountType, AmazonAccount
 from app.models.forecast import Forecast
 from app.models.google_sheets import (
     GoogleSheetsConnection,
@@ -1076,6 +1077,18 @@ class GoogleSheetsService:
         start_date: date,
         end_date: date,
     ) -> dict[str, Any]:
+        day_total = aliased(SalesData)
+        vendor = AmazonAccount.account_type == AccountType.VENDOR
+        source = case(
+            (vendor & SalesData.shipped_revenue.is_not(None), "Vendor shipped"),
+            (vendor & SalesData.ordered_product_sales.is_not(None), "Vendor customer orders"),
+            (vendor, "Unavailable"),
+            (day_total.asin_report_at.is_not(None), "Seller daily ASIN report"),
+            else_="Seller orders (provisional)",
+        ).label("source")
+        # Vendor Retail Analytics has no order-item count. Historical rows may
+        # contain units in that column, which must not be used to calculate AOV.
+        orders = case((~vendor, SalesData.total_order_items))
         result = await self.db.execute(
             select(
                 SalesData.date,
@@ -1084,10 +1097,16 @@ class GoogleSheetsService:
                 func.max(Product.title).label("title"),
                 func.sum(display_units_expr()).label("units"),
                 func.sum(display_revenue_expr()).label("revenue"),
-                func.sum(SalesData.total_order_items).label("orders"),
+                case((func.count(orders) == func.count(), func.sum(orders))).label("orders"),
                 SalesData.currency,
+                source,
             )
             .select_from(SalesData)
+            .join(AmazonAccount, AmazonAccount.id == SalesData.account_id)
+            .outerjoin(day_total, and_(
+                day_total.account_id == SalesData.account_id, day_total.date == SalesData.date,
+                day_total.asin == DAILY_TOTAL_ASIN,
+            ))
             .outerjoin(
                 Product,
                 and_(
@@ -1101,27 +1120,27 @@ class GoogleSheetsService:
                 SalesData.date >= start_date,
                 SalesData.date <= end_date,
             )
-            .group_by(SalesData.date, SalesData.asin, SalesData.sku, SalesData.currency)
-            .order_by(SalesData.date.desc(), SalesData.asin, SalesData.currency)
+            .group_by(SalesData.date, SalesData.asin, SalesData.sku, SalesData.currency, source)
+            .order_by(SalesData.date.desc(), SalesData.asin, SalesData.currency, source)
         )
         rows = []
         for row in result.all():
-            revenue = float(row.revenue or 0)
-            orders = int(row.orders or 0)
+            revenue = float(row.revenue) if row.revenue is not None else None
             rows.append(
                 {
                     "Date": row.date,
                     "ASIN": row.asin,
                     "SKU": row.sku or "",
                     "Title": row.title or "",
-                    "Units": int(row.units or 0),
+                    "Units": row.units,
                     "Revenue": revenue,
-                    "Orders": orders,
-                    "AOV": revenue / orders if orders else 0,
+                    "Orders": row.orders,
+                    "AOV": revenue / row.orders if revenue is not None and row.orders else None,
                     "Currency": row.currency,
+                    "Source": row.source,
                 }
             )
-        headers = ["Date", "ASIN", "SKU", "Title", "Units", "Revenue", "Orders", "AOV", "Currency"]
+        headers = ["Date", "ASIN", "SKU", "Title", "Units", "Revenue", "Orders", "AOV", "Currency", "Source"]
         return {"sheet_title": SHEET_TITLES["sales"], "headers": headers, "rows": rows}
 
     async def _collect_inventory_sheet(
@@ -1353,13 +1372,15 @@ class GoogleSheetsService:
         account_ids = [a.id for a in accounts]
         sales = await service._sales_summary(account_ids, start_date, end_date)
         prior_sales = await service._sales_summary(account_ids, prev_start, prev_end)
+        retail_coverage = f"{sales['reported_account_days']}/{sales['expected_account_days']} account-days"
+        comparable = all(period["reported_account_days"] == period["expected_account_days"] for period in (sales, prior_sales))
         for label, key in (("Units", "units"), ("Orders", "orders")):
-            append(label, sales[key], prior_sales[key])
+            append(label, sales[key], prior_sales[key], coverage=retail_coverage, comparable=comparable)
         for currency in sorted(sales["by_currency"].keys() | prior_sales["by_currency"].keys()):
             current = sales["by_currency"].get(currency, {})
             previous = prior_sales["by_currency"].get(currency, {})
             for label, key in (("Revenue", "revenue"), ("Average Order Value", "average_order_value")):
-                append(label, current.get(key), previous.get(key), currency)
+                append(label, current.get(key), previous.get(key), currency, coverage=retail_coverage, comparable=comparable)
 
         currency_accounts = {}
         for account in accounts:

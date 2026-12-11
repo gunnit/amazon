@@ -146,7 +146,7 @@ async def test_sales_trend_rows_multi_month_returns_more_than_one_row():
 
 
 @pytest.mark.asyncio
-async def test_sales_trend_rows_zero_fills_sparse_data():
+async def test_sales_trend_rows_preserve_missing_periods():
     # Only February carries data; the chart must still show 6 categories.
     session = _FakeAsyncSession([[_trend_row(date(2026, 2, 1), 500.0, 5, 4)]])
     service = ExportService(session)  # type: ignore[arg-type]
@@ -158,8 +158,8 @@ async def test_sales_trend_rows_zero_fills_sparse_data():
     assert len(rows) == 6
     revenues = {r["report_date"]: r["revenue"] for r in rows}
     assert revenues[date(2026, 2, 1)] == 500.0
-    assert revenues[date(2026, 1, 1)] == 0.0
-    assert revenues[date(2026, 6, 1)] == 0.0
+    assert revenues[date(2026, 1, 1)] is None
+    assert revenues[date(2026, 6, 1)] is None
 
 
 @pytest.mark.asyncio
@@ -221,17 +221,18 @@ class _FakeExportService:
             "average_selling_price": 38.46,
             "units_per_order": 1.5,
             "active_asins": 12,
+            "reported_account_days": 9, "expected_account_days": 10,
         }
 
     async def _sales_trend_rows(self, account_ids, start_date, end_date, group_by):
         return [
-            {"report_date": bucket, "revenue": float(i * 100), "currency": "EUR"}
+            {"report_date": bucket, "revenue": float(i * 100), "currency": "EUR", "data_source": "daily_report"}
             for i, bucket in enumerate(_trend_period_buckets(start_date, end_date, group_by))
         ]
 
     async def _sales_product_rows(self, account_ids, start_date, end_date):
         return [
-            {"asin": f"B0{i:08d}", "title": f"Product {i}", "units": i, "revenue": float(i * 10), "currency": "EUR"}
+            {"asin": f"B0{i:08d}", "title": f"Product {i}", "units": i, "revenue": float(i * 10), "currency": "EUR", "data_source": "seller_provisional"}
             for i in range(1, 16)
         ]
 
@@ -374,15 +375,30 @@ def test_powerpoint_withholds_products_when_they_exceed_the_account_total():
     assert "Product 15" not in text
 
 
+def test_powerpoint_keeps_exact_period_products_when_daily_totals_are_partial():
+    class ExactPeriod(_UnreconciledExportService):
+        async def _sales_product_rows(self, *args):
+            return [dict(row, data_source="seller_period") for row in await super()._sales_product_rows(*args)]
+    prs, _, _ = _run_powerpoint_endpoint(_load_exports_module(), _OkRecService, ExactPeriod)
+    assert "Product 15" in _slide_text(prs)
+    assert "9/10" in _slide_text(prs)
+
+
 def test_powerpoint_uses_vendor_labels_for_vendor_accounts():
     exports = _load_exports_module()
 
     class _VendorExportService(_FakeExportService):
         account_type = "vendor"
 
+        async def _sales_summary(self, *args):
+            summary = await super()._sales_summary(*args)
+            summary["orders"] = summary["units_per_order"] = summary["average_order_value"] = None
+            summary["by_currency"]["EUR"]["average_order_value"] = None
+            return summary
+
     prs, _, _ = _run_powerpoint_endpoint(exports, _OkRecService, _VendorExportService)
     text = _slide_text(prs)
-    assert "Articoli Ordinati" in text
+    assert "Articoli Ordinati" not in text
     assert "Valore Medio Ordine" not in text
     assert "Vendor Central" in text
 
@@ -394,14 +410,15 @@ async def test_sales_exports_keep_currency_in_summary_trends_and_product_shares(
     day = date(2026, 8, 1)
     scopes = [uuid4(), uuid4()]
     with create_engine("sqlite://").begin() as connection:
-        connection.exec_driver_sql("CREATE TABLE amazon_accounts (id TEXT, account_name TEXT)")
+        connection.exec_driver_sql("CREATE TABLE amazon_accounts (id TEXT, account_name TEXT, account_type TEXT)")
+        connection.exec_driver_sql("CREATE TABLE seller_asin_periods (account_id TEXT, start_date DATE, end_date DATE, captured_at TEXT, metrics TEXT)")
         connection.exec_driver_sql("CREATE TABLE products (account_id TEXT, asin TEXT, sku TEXT, title TEXT, brand TEXT, category TEXT)")
         connection.exec_driver_sql("CREATE TABLE sales_data (account_id TEXT, date DATE, asin TEXT, sku TEXT, currency TEXT, "
-                                   "ordered_product_sales REAL, shipped_revenue REAL, units_ordered INT, shipped_units INT, total_order_items INT)")
+                                   "ordered_product_sales REAL, shipped_revenue REAL, units_ordered INT, shipped_units INT, total_order_items INT, asin_report_at TEXT)")
         for account, currency, amount in zip(scopes, ("EUR", "GBP"), (17, 29)):
-            connection.exec_driver_sql("INSERT INTO amazon_accounts VALUES (?, 'Example')", (account.hex,))
+            connection.exec_driver_sql("INSERT INTO amazon_accounts VALUES (?, 'Example', 'SELLER')", (account.hex,))
             for asin in [DAILY_TOTAL_ASIN, "A"]:
-                connection.exec_driver_sql("INSERT INTO sales_data VALUES (?,?,?,?,?,?,?,?,?,?)",
+                connection.exec_driver_sql("INSERT INTO sales_data VALUES (?,?,?,?,?,?,?,?,?,?,NULL)",
                                            (account.hex, day, asin, "SKU", currency, amount, None, 2, None, 1))
         service = ExportService(SimpleNamespace(execute=AsyncMock(side_effect=connection.execute)))
         summary = await service._sales_summary(scopes, day, day)

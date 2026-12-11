@@ -1788,6 +1788,57 @@ class SPAPIClient:
         logger.info(f"Vendor purchase orders returned {len(all_orders)} orders")
         return all_orders
 
+    def request_vendor_sales_report(self, start: date, end: date, view: str) -> str:
+        """Submit a DAY report without waiting for the processing queue."""
+        body = self._create_report_request(
+            self._reports_api(), reportType="GET_VENDOR_SALES_REPORT", dataStartTime=start.isoformat(),
+            dataEndTime=end.isoformat(), marketplaceIds=[self.marketplace.marketplace_id],
+            reportOptions={"reportPeriod": "DAY", "sellingProgram": "RETAIL", "distributorView": view},
+        )
+        if not body.get("reportId"):
+            raise AmazonAPIError("No ID for Vendor Sales report", error_code="REPORT_CREATE_FAILED")
+        return str(body["reportId"])
+
+    def check_vendor_sales_report(self, report_id: str, start: date, end: date, view: str):
+        """Check once and return the validated document and Amazon creation timestamp."""
+        api = self._reports_api()
+        state = self._get_report_status(api, report_id)
+        market = [self.marketplace.marketplace_id]
+        if (state.get("reportId") != report_id or state.get("reportType") != "GET_VENDOR_SALES_REPORT"
+                or state.get("marketplaceIds") != market
+                or ("dataStartTime" in state and self._parse_report_date(state["dataStartTime"]) != start)
+                or ("dataEndTime" in state and self._parse_report_date(state["dataEndTime"]) != end)):
+            raise AmazonAPIError("Unexpected Vendor Sales report scope", error_code="REPORT_SCOPE_MISMATCH")
+        status = state.get("processingStatus")
+        if status in {"IN_QUEUE", "IN_PROGRESS"}:
+            return None
+        if status in {"FATAL", "CANCELLED"}:
+            reason = self._describe_failed_report(api, state)
+            raise AmazonAPIError(f"Vendor Sales report {status}: {reason}", error_code=f"REPORT_{status}")
+        if status != "DONE" or not state.get("reportDocumentId"):
+            raise AmazonAPIError("Unexpected Vendor Sales report status", error_code="REPORT_STATUS_INVALID")
+        try:
+            document = self._report_json_payload(self._download_report_document(api, state["reportDocumentId"]))
+        except (ValueError, UnicodeError) as exc:
+            raise AmazonAPIError("Unreadable Vendor Sales document", error_code="REPORT_DOCUMENT_INVALID") from exc
+        spec = document.get("reportSpecification") or {}
+        if not isinstance(spec, dict) or not isinstance(spec.get("reportOptions"), dict):
+            raise AmazonAPIError("Missing Vendor Sales document scope", error_code="REPORT_SCOPE_MISMATCH")
+        opts = spec["reportOptions"]
+        if (spec.get("marketplaceIds") != market or spec.get("reportType") != "GET_VENDOR_SALES_REPORT"
+                or self._parse_report_date(spec.get("dataStartTime")) != start
+                or self._parse_report_date(spec.get("dataEndTime")) != end
+                or opts.get("reportPeriod") != "DAY" or opts.get("distributorView") != view
+                or opts.get("sellingProgram") != "RETAIL"):
+            raise AmazonAPIError("Unexpected Vendor Sales document scope", error_code="REPORT_SCOPE_MISMATCH")
+        try:
+            created = datetime.fromisoformat(state["createdTime"].replace("Z", "+00:00"))
+            if created.tzinfo is None:
+                raise ValueError
+        except (KeyError, ValueError, TypeError, AttributeError) as exc:
+            raise AmazonAPIError("Missing Vendor Sales creation time", error_code="REPORT_STATUS_INVALID") from exc
+        return document, created
+
     @with_throttle_retry(max_retries=3, base_delay=2.0)
     def get_vendor_sales_report(
         self,
