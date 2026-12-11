@@ -28,7 +28,7 @@ from app.models.strategic_recommendation import StrategicRecommendation
 from app.services.ai_analysis_service import build_lang_instruction
 from app.services.ads_attribution import console_sales
 from app.services.data_extraction import DAILY_TOTAL_ASIN
-from app.services.sales_metrics import display_revenue_expr, display_units_expr
+from app.services.sales_metrics import display_revenue_expr, display_units_expr, has_display_sale
 from app.services.granularity import Granularity, resolve_granularity
 
 logger = logging.getLogger(__name__)
@@ -635,6 +635,7 @@ class StrategicRecommendationsService:
                 SalesData.date >= start_date,
                 SalesData.date <= today,
                 SalesData.asin != DAILY_TOTAL_ASIN,
+                has_display_sale(),
             )
             .group_by(SalesData.account_id)
         )
@@ -749,6 +750,7 @@ class StrategicRecommendationsService:
                 SalesData.asin != DAILY_TOTAL_ASIN,
             )
             .group_by(SalesData.asin)
+            .having(func.count(display_revenue_expr()) > 0)
             .order_by(func.sum(display_revenue_expr()).desc())
             .limit(5)
         )
@@ -762,7 +764,10 @@ class StrategicRecommendationsService:
 
         # Assemble per-account entries
         for account in accounts:
-            sales = sales_by_account.get(account.id, {"revenue": 0.0, "units": 0, "orders": 0})
+            sales = sales_by_account.get(account.id)
+            if sales is None:
+                missing = None if account.account_type == AccountType.VENDOR else 0
+                sales = {"revenue": missing, "units": missing, "orders": missing}
             ads = ads_by_account.get(account.id, {})
             snapshot["accounts"].append(
                 {
@@ -1082,6 +1087,7 @@ class StrategicRecommendationsService:
             select(func.max(SalesData.date)).where(
                 SalesData.account_id.in_(account_ids),
                 SalesData.asin != DAILY_TOTAL_ASIN,
+                has_display_sale(),
             )
         )
         return result.scalar()

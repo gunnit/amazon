@@ -13,7 +13,7 @@ from app.models.product import Product, BSRHistory
 from app.services.data_extraction import DAILY_TOTAL_ASIN
 from app.services.ads_attribution import complete_sum, console_sales
 from app.services.granularity import Granularity, granularity_for_account_types
-from app.services.sales_metrics import display_revenue_expr, display_units_expr
+from app.services.sales_metrics import display_revenue_expr, display_units_expr, has_display_sale
 
 
 class AnalyticsService:
@@ -65,6 +65,7 @@ class AnalyticsService:
             )
             .where(
                 SalesData.account_id.in_(account_ids),
+                has_display_sale(),
                 SalesData.asin == DAILY_TOTAL_ASIN,
                 SalesData.date >= start_date,
                 SalesData.date <= end_date,
@@ -77,6 +78,7 @@ class AnalyticsService:
             select(func.count(func.distinct(SalesData.asin)))
             .where(
                 SalesData.account_id.in_(account_ids),
+                has_display_sale(),
                 SalesData.asin != DAILY_TOTAL_ASIN,
                 SalesData.date >= start_date,
                 SalesData.date <= end_date,
@@ -144,6 +146,7 @@ class AnalyticsService:
             select(SalesData.date, value_expr.label("value"))
             .where(
                 SalesData.account_id.in_(account_ids),
+                has_display_sale(),
                 SalesData.asin == DAILY_TOTAL_ASIN,
                 SalesData.date >= start_date,
                 SalesData.date <= end_date,
@@ -185,6 +188,7 @@ class AnalyticsService:
             )
             .where(
                 SalesData.account_id.in_(account_ids),
+                has_display_sale(),
                 SalesData.asin != DAILY_TOTAL_ASIN,
                 SalesData.date >= start_date,
                 SalesData.date <= end_date,
@@ -414,7 +418,7 @@ class AnalyticsService:
         # A target ASIN may have no activity in an otherwise observed product report.
         source = SalesData.asin != DAILY_TOTAL_ASIN if by_asin else SalesData.asin == DAILY_TOTAL_ASIN
         observed = select(SalesData.account_id, SalesData.date.label("report_date")).where(
-            SalesData.account_id.in_(account_ids), SalesData.date.between(previous_start, date_to), source,
+            SalesData.account_id.in_(account_ids), SalesData.date.between(previous_start, date_to), source, has_display_sale(),
         ).distinct().subquery()
         row = (await self.db.execute(select(
             func.count().filter(observed.c.report_date >= date_from).label("current_days"),
@@ -613,6 +617,7 @@ class AnalyticsService:
             )
             .where(
                 SalesData.account_id.in_(account_ids),
+                has_display_sale(),
                 SalesData.asin == DAILY_TOTAL_ASIN,
                 SalesData.date >= date_from,
                 SalesData.date <= date_to,
@@ -691,6 +696,7 @@ class AnalyticsService:
                 )
                 .where(
                     SalesData.account_id.in_(account_ids),
+                    has_display_sale(),
                     SalesData.asin == asin,
                     SalesData.date >= date_from,
                     SalesData.date <= date_to,
@@ -773,6 +779,7 @@ class AnalyticsService:
             )
             .where(
                 SalesData.account_id.in_(account_ids),
+                has_display_sale(),
                 SalesData.asin != DAILY_TOTAL_ASIN,
                 SalesData.date >= date_from,
                 SalesData.date <= date_to,

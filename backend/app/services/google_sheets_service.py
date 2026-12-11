@@ -1095,8 +1095,12 @@ class GoogleSheetsService:
                 SalesData.asin,
                 SalesData.sku,
                 func.max(Product.title).label("title"),
-                func.sum(display_units_expr()).label("units"),
-                func.sum(display_revenue_expr()).label("revenue"),
+                # This detailed sheet names the source on every row and groups by it.
+                # Preserve separately identified ordered figures here.
+                func.sum(case((vendor & SalesData.shipped_revenue.is_(None), SalesData.units_ordered),
+                              else_=display_units_expr())).label("units"),
+                func.sum(case((vendor & SalesData.shipped_revenue.is_(None), SalesData.ordered_product_sales),
+                              else_=display_revenue_expr())).label("revenue"),
                 case((func.count(orders) == func.count(), func.sum(orders))).label("orders"),
                 SalesData.currency,
                 source,

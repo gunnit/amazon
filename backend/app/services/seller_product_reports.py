@@ -6,7 +6,7 @@ from app.models.amazon_account import AccountType, AmazonAccount
 from app.models.sales_data import SalesData, SellerAsinPeriod
 from app.services.catalog_service import _CURRENCY_BY_MARKETPLACE
 from app.services.data_extraction import DAILY_TOTAL_ASIN
-from app.services.sales_metrics import display_revenue_expr, display_units_expr
+from app.services.sales_metrics import display_revenue_expr, display_units_expr, has_display_sale
 
 
 def exact_seller_periods(seller_ids, start, end):
@@ -50,8 +50,7 @@ async def export_product_source(db, account_ids, start, end):
         marker.c.asin == DAILY_TOTAL_ASIN, marker.c.asin_report_at.is_not(None),
     ).exists()
     source = case(
-        (AmazonAccount.account_type == AccountType.VENDOR,
-         case((SalesData.shipped_revenue.is_not(None), "vendor_shipped"), else_="vendor_ordered")),
+        (AmazonAccount.account_type == AccountType.VENDOR, "vendor_shipped"),
         (reported, "seller_daily"), else_="seller_provisional",
     )
     daily = select(
@@ -61,6 +60,7 @@ async def export_product_source(db, account_ids, start, end):
         SalesData.currency, source.label("data_source"),
     ).join(AmazonAccount, AmazonAccount.id == SalesData.account_id).where(
         SalesData.account_id.in_(account_ids), SalesData.asin != DAILY_TOTAL_ASIN,
+        has_display_sale(),
         SalesData.date.between(start, end),
     )
     # Most arbitrary date ranges have no period receipt. Avoid expanding JSON

@@ -38,7 +38,11 @@ async def test_vendor_order_fields_and_real_export_formats():
                 for asin in [DAILY_TOTAL_ASIN, "B0EXAMPLE1"]:
                     db.add(SalesData(account_id=account.id, date=day, asin=asin, units_ordered=units,
                                      ordered_product_sales=amount, total_order_items=order_items, currency="GBP",
+                                     shipped_units=units if account is vendor else None,
+                                     shipped_revenue=amount if account is vendor else None,
                                      asin_report_at=datetime.now(timezone.utc) if account is seller and asin == DAILY_TOTAL_ASIN else None))
+            db.add(SalesData(account_id=vendor.id, date=day, asin="B0ORDONLY1", units_ordered=1,
+                             ordered_product_sales=99, currency="GBP"))
             await db.flush()
             service = ExportService(db)
             ids = [seller.id, vendor.id]
@@ -81,7 +85,8 @@ async def test_vendor_order_fields_and_real_export_formats():
             assert next(row[1] for row in legacy_summary if row[0] == "Report coverage (account-days)") == "2/4"
             detail = list(legacy["Sales Data"].values)
             assert list(detail[0]) == ["Date", "ASIN", "SKU", "Units Ordered", "Revenue", "Orders", "Currency", "Source"]
-            assert any(row[5] is None and row[-1] == "Vendor customer orders" for row in detail[1:])
+            assert any(row[1] == "B0ORDONLY1" and row[3:6] == (1, 99, None)
+                       and row[-1] == "Vendor customer orders" for row in detail[1:])
             assert any(row[5] == 1 and row[-1] == "Seller orders (provisional)" for row in detail[1:])
 
             zipped, _ = await service.generate_csv_package(org.id, "sales", day, day, ids)

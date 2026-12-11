@@ -14,7 +14,7 @@ from app.models.order import Order, OrderItem
 from app.models.scheduled_report import ScheduledReport, ScheduledReportRun
 from app.models.sales_data import SalesData
 from app.services.data_extraction import DAILY_TOTAL_ASIN
-from app.services.sales_metrics import display_revenue_expr, display_units_expr, total_order_items_expr
+from app.services.sales_metrics import display_revenue_expr, display_units_expr, has_display_sale, total_order_items_expr
 from app.models.inventory import InventoryData
 from app.models.product import Product
 from app.models.advertising import AdvertisingCampaign, AdvertisingMetrics
@@ -224,6 +224,7 @@ async def get_sales_aggregated(
         .where(
             SalesData.account_id.in_(accounts_query),
             SalesData.asin == DAILY_TOTAL_ASIN,
+            has_display_sale(),
             SalesData.date >= start_date,
             SalesData.date <= end_date,
         )

@@ -40,7 +40,7 @@ from app.models.brand_analysis import AsinOfferSnapshot
 from app.models.product import Product
 from app.models.sales_data import SalesData
 from app.services.data_extraction import DAILY_TOTAL_ASIN
-from app.services.sales_metrics import display_revenue_expr, display_units_expr
+from app.services.sales_metrics import display_revenue_expr, display_units_expr, has_display_sale
 from app.services.brand_analysis_service import (
     BrandAnalysisDataError,
     InsufficientDataError,
@@ -137,6 +137,7 @@ class AmazonAccountDataSource:
                     SalesData.date >= start,
                     SalesData.date <= end,
                     SalesData.asin != DAILY_TOTAL_ASIN,
+                    has_display_sale(),
                 )
             )
             .group_by(SalesData.asin)
@@ -476,6 +477,7 @@ class AmazonAccountDataSource:
                     SalesData.date >= start,
                     SalesData.date <= end,
                     SalesData.asin != DAILY_TOTAL_ASIN,
+                    has_display_sale(),
                 )
             )
         )
@@ -501,7 +503,7 @@ class AmazonAccountDataSource:
         }
 
     async def _scope_ever_sold(self, scope_asins: set[str]) -> bool:
-        """Whether this account has any sales_data row for the scope, in any year."""
+        """Whether the account has a reported sale or shipment observation for this scope."""
         if self._scope_ever_sold_cache is None:
             result = await self.db.execute(
                 select(SalesData.asin)
@@ -509,6 +511,7 @@ class AmazonAccountDataSource:
                     and_(
                         SalesData.account_id == self.account_id,
                         SalesData.asin.in_(sorted(scope_asins)),
+                        has_display_sale(),
                     )
                 )
                 .limit(1)

@@ -40,7 +40,7 @@ from app.services.catalog_service import _marketplace_currency
 from app.services.data_extraction import DAILY_TOTAL_ASIN
 from app.services.quarterly_report.deck import t
 from app.services.product_scope import product_scope_conditions
-from app.services.sales_metrics import display_revenue_expr, display_units_expr
+from app.services.sales_metrics import display_revenue_expr, display_units_expr, has_display_sale
 
 Provenance = Literal["actual", "estimated"]
 
@@ -293,6 +293,7 @@ async def fetch_daily_sales(db, account_ids: list[UUID], start: date, end: date,
         )
         .where(
             SalesData.account_id.in_(account_ids),
+            has_display_sale(),
             SalesData.date >= start,
             SalesData.date <= end,
         )
@@ -326,6 +327,7 @@ async def fetch_asin_sales(db, account_ids: list[UUID], start: date, end: date,
         .where(
             SalesData.account_id.in_(account_ids),
             SalesData.asin != DAILY_TOTAL_ASIN,
+            has_display_sale(),
             SalesData.date >= start,
             SalesData.date <= end,
         )
