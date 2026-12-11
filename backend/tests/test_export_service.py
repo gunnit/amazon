@@ -205,7 +205,7 @@ class _FakeExportService:
     def __init__(self, db):
         self.db = db
         self.account = SimpleNamespace(
-            id=uuid4(), account_name="Acme IT", account_type=self.account_type
+            id=uuid4(), account_name="Acme IT", account_type=self.account_type, marketplace_country="IT"
         )
 
     async def _get_accounts(self, org_id, account_ids):
@@ -213,6 +213,7 @@ class _FakeExportService:
 
     async def _sales_summary(self, account_ids, start_date, end_date):
         return {
+            "by_currency": {"EUR": {"revenue": 12345.67, "average_order_value": 58.79, "average_selling_price": 38.46}},
             "revenue": 12345.67,
             "units": 321,
             "orders": 210,
@@ -230,7 +231,7 @@ class _FakeExportService:
 
     async def _sales_product_rows(self, account_ids, start_date, end_date):
         return [
-            {"asin": f"B0{i:08d}", "title": f"Product {i}", "units": i, "revenue": float(i * 10)}
+            {"asin": f"B0{i:08d}", "title": f"Product {i}", "units": i, "revenue": float(i * 10), "currency": "EUR"}
             for i in range(1, 16)
         ]
 
@@ -349,7 +350,7 @@ class _UnreconciledExportService(_FakeExportService):
 
     async def _sales_summary(self, account_ids, start_date, end_date):
         summary = await super()._sales_summary(account_ids, start_date, end_date)
-        summary["revenue"] = 1073.95
+        summary["revenue"] = summary["by_currency"]["EUR"]["revenue"] = 1073.95
         return summary
 
 
@@ -384,3 +385,53 @@ def test_powerpoint_uses_vendor_labels_for_vendor_accounts():
     assert "Articoli Ordinati" in text
     assert "Valore Medio Ordine" not in text
     assert "Vendor Central" in text
+
+@pytest.mark.asyncio
+async def test_sales_exports_keep_currency_in_summary_trends_and_product_shares():
+    from unittest.mock import AsyncMock
+    from sqlalchemy import create_engine
+
+    day = date(2026, 8, 1)
+    scopes = [uuid4(), uuid4()]
+    with create_engine("sqlite://").begin() as connection:
+        connection.exec_driver_sql("CREATE TABLE amazon_accounts (id TEXT, account_name TEXT)")
+        connection.exec_driver_sql("CREATE TABLE products (account_id TEXT, asin TEXT, sku TEXT, title TEXT, brand TEXT, category TEXT)")
+        connection.exec_driver_sql("CREATE TABLE sales_data (account_id TEXT, date DATE, asin TEXT, sku TEXT, currency TEXT, "
+                                   "ordered_product_sales REAL, shipped_revenue REAL, units_ordered INT, shipped_units INT, total_order_items INT)")
+        for account, currency, amount in zip(scopes, ("EUR", "GBP"), (17, 29)):
+            connection.exec_driver_sql("INSERT INTO amazon_accounts VALUES (?, 'Example')", (account.hex,))
+            for asin in [DAILY_TOTAL_ASIN, "A"]:
+                connection.exec_driver_sql("INSERT INTO sales_data VALUES (?,?,?,?,?,?,?,?,?,?)",
+                                           (account.hex, day, asin, "SKU", currency, amount, None, 2, None, 1))
+        service = ExportService(SimpleNamespace(execute=AsyncMock(side_effect=connection.execute)))
+        summary = await service._sales_summary(scopes, day, day)
+        assert summary["revenue"] is None and summary["units"] == 4 and summary["orders"] == 2
+        for rows in [
+            await service._sales_trend_rows(scopes, day, day, "day"),
+            await service._sales_product_rows(scopes, day, day),
+            await service._sales_category_rows(scopes, day, day),
+        ]:
+            assert {(r["currency"], r["revenue"]) for r in rows} == {("EUR", 17), ("GBP", 29)}
+            assert all(r.get("revenue_share", 100) == 100 for r in rows)
+        accounts = [SimpleNamespace(id=account, account_name="Example") for account in scopes]
+        collected = await service._collect_sales_data(accounts, day, day, "day", "en", False)
+        revenue = [r for r in collected["summary_rows"] if r["metric"] == service._text("en", "revenue_confirmed")]
+        assert {(r["unit"], r["current_value"]) for r in revenue} == {("EUR", 17), ("GBP", 29)}
+
+def test_powerpoint_keeps_native_kpis_and_trend_charts_per_currency():
+    class MixedExport(_FakeExportService):
+        async def _sales_summary(self, *args):
+            summary = await super()._sales_summary(*args)
+            summary["by_currency"]["GBP"] = {"revenue": 29, "average_order_value": 29, "average_selling_price": 29}
+            summary.update(revenue=None, average_order_value=None, average_selling_price=None)
+            return summary
+
+        async def _sales_trend_rows(self, *args):
+            rows = await super()._sales_trend_rows(*args)
+            return rows + [dict(row, currency="GBP", revenue=29) for row in rows]
+
+    prs, _, _ = _run_powerpoint_endpoint(_load_exports_module(), _OkRecService, MixedExport)
+    content = _slide_text(prs)
+    assert "GBP" in content and "EUR" in content
+    charts = [shape.chart for slide in prs.slides for shape in slide.shapes if shape.has_chart]
+    assert len(charts) == 2

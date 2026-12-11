@@ -27,7 +27,7 @@ async def main():
         )
         await db.commit()
         print(f"records written: {count}")
-        print(f"fallback used: {svc.vendor_sales_used_po_fallback}")
+        print(f"marketplace mismatch: {svc.vendor_sales_marketplace_mismatch}")
         print(f"windows skipped: {svc.vendor_sales_months_skipped}")
 
 

@@ -32,7 +32,8 @@ class DashboardKPIs(BaseModel):
     accounts_synced: int
     period_start: date
     period_end: date
-    currency: str = "EUR"
+    currency: str | None = None
+    missing_retail_marketplaces: list[str] = Field(default_factory=list)
     ads_data_from: Optional[date] = None
     ads_data_until: Optional[date] = None
 
@@ -134,6 +135,7 @@ class ComparisonDailyPoint(BaseModel):
 
 
 class ComparisonResponse(BaseModel):
+    currency: str | None = None
     """Period-over-period comparison response."""
     preset: Optional[str] = None
     category: Optional[str] = None
@@ -185,6 +187,8 @@ class AdsVsOrganicAsinBreakdownItem(BaseModel):
 
 class AdsVsOrganicResponse(BaseModel):
     """Ads vs organic analytics response."""
+    currency: str | None = None
+    currencies: list[str] = Field(default_factory=list)
     summary: AdsVsOrganicSummary
     time_series: List[AdsVsOrganicTimeSeriesPoint]
     asin_breakdown: Optional[List[AdsVsOrganicAsinBreakdownItem]] = None
@@ -211,14 +215,14 @@ class ProductPerformance(BaseModel):
     sku: Optional[str]
     total_units: int
     estimated_units: int = 0
-    estimated_revenue: Decimal = Decimal(0)
-    total_revenue: Decimal
+    estimated_revenue: Decimal | None = None
+    total_revenue: Decimal | None
     total_orders: Optional[int]
     avg_price: Optional[Decimal]
     current_bsr: Optional[int]
     bsr_change: Optional[int]
-    revenue_share: float
-    ad_spend: float = 0.0
+    revenue_share: float | None
+    ad_spend: float | None = None
     ad_sales: float | None = 0.0
     acos: Optional[float] = None
     roas: Optional[float] = None
@@ -238,6 +242,7 @@ class ProductPerformance(BaseModel):
 
 class TopPerformers(BaseModel):
     """Top performing products."""
+    currency: str | None = None
     by_revenue: List[ProductPerformance]
     by_units: List[ProductPerformance]
     by_growth: List[ProductPerformance]
@@ -245,6 +250,7 @@ class TopPerformers(BaseModel):
 
 class PaginatedProductPerformance(BaseModel):
     """Paginated product performance for the full catalog table."""
+    currency: str | None = None
     items: List[ProductPerformance]
     total: int
     offset: int
@@ -330,13 +336,16 @@ class AdvertisingRecommendation(BaseModel):
 
 class AdvertisingInsights(BaseModel):
     """Advertising performance insights."""
-    total_spend: Decimal
-    total_sales: Decimal
+    coverage: Literal["none", "partial", "full"] = "none"
+    currency: str | None = None
+    currencies: list[str] = Field(default_factory=list)
+    total_spend: Decimal | None
+    total_sales: Decimal | None
     total_impressions: int
     total_clicks: int
-    overall_roas: Decimal
-    overall_acos: Decimal
-    overall_ctr: Decimal
+    overall_roas: Decimal | None
+    overall_acos: Decimal | None
+    overall_ctr: Decimal | None
     campaigns: List[Dict[str, Any]] = Field(default_factory=list)
     top_campaigns: List[Dict[str, Any]]
     underperforming_campaigns: List[Dict[str, Any]]
@@ -504,12 +513,12 @@ class TodayMetricsResponse(BaseModel):
     a like-for-like comparison.
     """
     as_of: str
-    revenue: float = 0
+    revenue: float | None = None
     units: int = 0
     orders: int = 0
     currency: Optional[str] = None
     last_order_at: Optional[str] = None
-    yesterday_revenue: float = 0
+    yesterday_revenue: float | None = None
     yesterday_units: int = 0
     yesterday_orders: int = 0
 

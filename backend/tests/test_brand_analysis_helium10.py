@@ -126,16 +126,60 @@ def test_unknown_market_is_a_clear_error():
         asyncio.run(source.fetch_year(2025))
 
 
+def test_missing_provider_amount_does_not_make_zero_sales():
+    item = _item(3, 60.0, 3)
+    item.pop("totalRevenue")
+    client = FakeClient(years={2025: [item, _item(4, 99.0, 5)]})
+    with pytest.raises(BrandAnalysisDataError, match="totalRevenue"):
+        asyncio.run(_source(client).fetch_year(2025))
+
+
+def test_non_euro_market_uses_provider_marketplace_and_currency():
+    metrics = _deck_metrics()
+    metrics["prospect"]["source"].update(marketplace="US", currency="USD", market_id=73)
+    rendered = validate_pptx_bytes(build_brand_analysis_pptx(metrics, {}, language="it"))
+    content = "\n".join(rendered["slide_texts"])
+    assert "Amazon.com" in content
+    assert "USD" in content
+    assert "Amazon.it" not in content and "€" not in content
+
+
+def test_unmatched_custom_brand_cannot_inherit_the_selected_market_total():
+    from app.services.brand_analysis_service import mt360_brand_scope
+    before = asyncio.run(_source().fetch_year(2024))
+    after = asyncio.run(_source().fetch_year(2025))
+    with pytest.raises(BrandAnalysisDataError, match="brand"):
+        mt360_brand_scope(before, after, "Unrelated brand", "Example market")
+    _, _, scope = mt360_brand_scope(before, after, "Example market", "Example market")
+    assert scope == "market"
+    before.rows = before.rows[before.rows["brand"] != "Testbrand"]
+    one, two, scope = mt360_brand_scope(before, after, "Testbrand", "Example market")
+    assert scope == "brand" and one.empty and len(two) == 4
+
+
+def test_whole_market_deck_labels_all_brands_and_omits_brand_specific_buy_box_claims():
+    metrics = _deck_metrics()
+    metrics["prospect"]["source"].update(scope="market", marketplace="IT", currency="EUR", market_name="Example")
+    result = validate_pptx_bytes(build_brand_analysis_pptx(metrics, {}, language="it"))
+    assert "tutti i marchi" in result["slide_texts"][0].lower()
+    assert all("Buy Box del marchio o di Amazon su" not in slide for slide in result["slide_texts"])
+    from app.services.brand_analysis_service import build_fallback_narrative, build_metric_source_registry
+    narrative = build_fallback_narrative(metrics, "it")
+    assert "tutti i marchi" in narrative["overview"]
+    assert "€" in narrative["overview"]
+    assert build_metric_source_registry(metrics, "helium10_mt360")["total_revenue_2025"]["quality"] == "estimated"
+
+
 def test_year_without_sales_is_a_clear_error():
     source = _source(FakeClient(years={2025: [_item(1, 0.0, 0)]}))
     with pytest.raises(BrandAnalysisDataError, match="no 2025 sales"):
         asyncio.run(source.fetch_year(2025))
 
 
-def test_brand_rows_keep_the_brand_or_the_whole_market():
+def test_brand_rows_only_include_verified_labels():
     parsed = asyncio.run(_source().fetch_year(2025))
     assert set(brand_rows(parsed.rows, "testbrand")["brand"]) == {"Testbrand"}
-    assert len(brand_rows(parsed.rows, "Nobrand")) == len(parsed.rows)
+    assert brand_rows(parsed.rows, "Nobrand").empty
 
 
 def _deck_metrics(language="it"):

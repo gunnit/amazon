@@ -16,13 +16,13 @@ import { CHART_NEUTRAL, CHART_PRIMARY } from '@/lib/chart-theme'
 import { useTranslation } from '@/i18n'
 import type { ComparisonDailyPoint, ComparisonMetric, ComparisonResponse } from '@/types'
 
-function formatMetricValue(metric: ComparisonMetric, value: number | null) {
+function formatMetricValue(metric: ComparisonMetric, value: number | null, currency?: string | null) {
   if (value == null) {
     return '—'
   }
 
   if (metric.format === 'currency') {
-    return formatCurrency(value)
+    return currency ? formatCurrency(value, currency) : '—'
   }
 
   if (metric.format === 'percent') {
@@ -73,8 +73,8 @@ function formatChartDate(value: string | null) {
   return value ? formatDate(value) : '—'
 }
 
-function formatChartRevenue(value: number | null) {
-  return value == null ? '—' : formatCurrency(value)
+function formatChartRevenue(value: number | null, currency?: string | null) {
+  return value == null || !currency ? '—' : formatCurrency(value, currency)
 }
 
 export function PeriodComparisonCard({
@@ -180,7 +180,7 @@ export function PeriodComparisonCard({
                     <div className="mt-2 flex items-center justify-between gap-3">
                       <p className="text-3xl font-semibold tracking-tight text-foreground tabular-nums">
                         {isAvailable
-                          ? formatMetricValue(metric, metric.current_value)
+                          ? formatMetricValue(metric, metric.current_value, comparison?.currency)
                           : isAdsMetricWithoutCoverage
                             ? t('comparison.valueNotAvailable')
                             : '—'}
@@ -194,7 +194,7 @@ export function PeriodComparisonCard({
                       <p className="mt-2 text-xs text-muted-foreground">
                         {t('comparison.vsLabel')}{' '}
                         <span className="font-medium text-foreground/80 tabular-nums">
-                          {formatMetricValue(metric, metric.previous_value)}
+                          {formatMetricValue(metric, metric.previous_value, comparison?.currency)}
                         </span>
                       </p>
                     ) : (
@@ -246,12 +246,12 @@ export function PeriodComparisonCard({
                                 <div>
                                   <p className="font-medium" style={{ color: CHART_PRIMARY }}>{t('comparison.period1Label')}</p>
                                   <p className="text-muted-foreground">{formatChartDate(point.period_1_date)}</p>
-                                  <p className="text-foreground">{formatChartRevenue(point.period_1_revenue)}</p>
+                                  <p className="text-foreground">{formatChartRevenue(point.period_1_revenue, comparison?.currency)}</p>
                                 </div>
                                 <div>
                                   <p className="font-medium" style={{ color: CHART_NEUTRAL }}>{t('comparison.period2Label')}</p>
                                   <p className="text-muted-foreground">{formatChartDate(point.period_2_date)}</p>
-                                  <p className="text-foreground">{formatChartRevenue(point.period_2_revenue)}</p>
+                                  <p className="text-foreground">{formatChartRevenue(point.period_2_revenue, comparison?.currency)}</p>
                                 </div>
                               </div>
                             </div>

@@ -4,6 +4,7 @@ from __future__ import annotations
 import csv
 import io
 import zipfile
+from collections import defaultdict
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import Any, Literal, Optional
@@ -18,6 +19,7 @@ from app.models.inventory import InventoryData
 from app.models.product import Product
 from app.models.sales_data import SalesData
 from app.services.ads_attribution import console_sales, console_units
+from app.services.catalog_service import _marketplace_currency
 from app.services.data_extraction import DAILY_TOTAL_ASIN
 from app.services.sales_metrics import display_revenue_expr, display_units_expr
 
@@ -56,6 +58,10 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "revenue": "Revenue",
         "orders": "Orders",
         "currency": "Currency",
+        "report_coverage": "Report coverage",
+        "coverage_full": "Complete",
+        "coverage_partial": "Partial",
+        "coverage_none": "No reports",
         "average_order_value": "Average Order Value",
         "average_selling_price": "Average Selling Price",
         "units_per_order": "Units per Order",
@@ -171,6 +177,10 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "revenue": "Fatturato",
         "orders": "Ordini",
         "currency": "Valuta",
+        "report_coverage": "Copertura dei report",
+        "coverage_full": "Completa",
+        "coverage_partial": "Parziale",
+        "coverage_none": "Nessun report",
         "average_order_value": "Valore Medio Ordine",
         "average_selling_price": "Prezzo Medio Vendita",
         "units_per_order": "Unità per Ordine",
@@ -284,7 +294,7 @@ def _round(value: float, digits: int = 2) -> float:
 
 def _percent_change(current: Optional[float], previous: Optional[float]) -> Optional[float]:
     """Compute percentage change from previous to current."""
-    if previous is None:
+    if previous is None or current is None:
         return None
     if previous == 0:
         return 100.0 if current and current > 0 else 0.0
@@ -585,6 +595,9 @@ class ExportService:
                 if note_key:
                     start_row = self._write_sheet_note(ws, renderer, len(cols), lang, note_key)
                 money_formats = {c: EUR_MONEY_FORMAT for c in cols if c in _MONEY_COLUMNS}
+                if "currency" in cols and {r.get("currency") for r in sheet_info["rows"]} != {"EUR"}:
+                    # Each row carries its native ISO currency in the currency column.
+                    money_formats = {key: "#,##0.00" for key in money_formats}
                 renderer.write_data_sheet(
                     ws, sheet_info["rows"], cols, hdrs, start_row=start_row,
                     number_formats=money_formats,
@@ -696,22 +709,22 @@ class ExportService:
                 )
             )
 
+        current_money = current_summary["by_currency"]
+        previous_money = previous_summary["by_currency"] if previous_summary else {}
+        for currency in sorted(current_money.keys() | previous_money.keys()):
+            for label, field in (("revenue_confirmed", "revenue"), ("average_order_value", "average_order_value"),
+                                 ("average_selling_price", "average_selling_price")):
+                current = current_money.get(currency, {}).get(field)
+                previous = previous_money.get(currency, {}).get(field)
+                summary_rows.append(self._metric_row(lang, "performance", label, current, previous,
+                                                     _percent_change(current, previous), currency))
         summary_rows.extend([
-            self._metric_row(lang, "performance", "revenue_confirmed", current_summary["revenue"],
-                             previous_summary["revenue"] if previous_summary else "",
-                             _percent_change(current_summary["revenue"], previous_summary["revenue"]) if previous_summary else None, "currency_unit"),
             self._metric_row(lang, "performance", "units", current_summary["units"],
                              previous_summary["units"] if previous_summary else "",
                              _percent_change(float(current_summary["units"]), float(previous_summary["units"])) if previous_summary else None, "units_unit"),
             self._metric_row(lang, "performance", "orders", current_summary["orders"],
                              previous_summary["orders"] if previous_summary else "",
                              _percent_change(float(current_summary["orders"]), float(previous_summary["orders"])) if previous_summary else None, "orders_unit"),
-            self._metric_row(lang, "performance", "average_order_value", current_summary["average_order_value"],
-                             previous_summary["average_order_value"] if previous_summary else "",
-                             _percent_change(current_summary["average_order_value"], previous_summary["average_order_value"]) if previous_summary else None, "currency_unit"),
-            self._metric_row(lang, "performance", "average_selling_price", current_summary["average_selling_price"],
-                             previous_summary["average_selling_price"] if previous_summary else "",
-                             _percent_change(current_summary["average_selling_price"], previous_summary["average_selling_price"]) if previous_summary else None, "currency_unit"),
             self._metric_row(lang, "performance", "units_per_order", current_summary["units_per_order"],
                              previous_summary["units_per_order"] if previous_summary else "",
                              _percent_change(current_summary["units_per_order"], previous_summary["units_per_order"]) if previous_summary else None, "units_unit"),
@@ -835,11 +848,14 @@ class ExportService:
         prev_start, prev_end = _previous_period(start_date, end_date)
         current_summary = await self._advertising_summary(account_ids, start_date, end_date)
         previous_summary = await self._advertising_summary(account_ids, prev_start, prev_end) if include_comparison else None
+        if previous_summary and (current_summary["coverage"] != "full" or previous_summary["coverage"] != "full"):
+            previous_summary = None
         campaign_rows = await self._advertising_daily_rows(account_ids, start_date, end_date)
         rollup_rows = await self._advertising_rollup_rows(account_ids, start_date, end_date)
 
         summary_rows = [
             self._metric_row(lang, "metadata", "report_type", self._text(lang, "advertising_report")),
+            self._metric_row(lang, "metadata", "report_coverage", self._text(lang, "coverage_" + current_summary["coverage"])),
             self._metric_row(lang, "metadata", "period_start", start_date),
             self._metric_row(lang, "metadata", "period_end", end_date),
             self._metric_row(lang, "metadata", "generated_at", datetime.utcnow()),
@@ -856,10 +872,10 @@ class ExportService:
         summary_rows.extend([
             self._metric_row(lang, "advertising", "spend", current_summary["spend"],
                              previous_summary["spend"] if previous_summary else "",
-                             _percent_change(current_summary["spend"], previous_summary["spend"]) if previous_summary else None, "currency_unit"),
+                             _percent_change(current_summary["spend"], previous_summary["spend"]) if previous_summary else None, current_summary["currency"] or ""),
             self._metric_row(lang, "advertising", "attributed_sales", current_summary["attributed_sales"],
                              previous_summary["attributed_sales"] if previous_summary else "",
-                             _percent_change(current_summary["attributed_sales"], previous_summary["attributed_sales"]) if previous_summary else None, "currency_unit"),
+                             _percent_change(current_summary["attributed_sales"], previous_summary["attributed_sales"]) if previous_summary else None, current_summary["currency"] or ""),
             self._metric_row(lang, "advertising", "attributed_units", current_summary["attributed_units"],
                              previous_summary["attributed_units"] if previous_summary else "",
                              _percent_change(float(current_summary["attributed_units"]), float(previous_summary["attributed_units"])) if previous_summary else None, "units_unit"),
@@ -874,7 +890,7 @@ class ExportService:
                              _percent_change(current_summary["ctr"], previous_summary["ctr"]) if previous_summary else None, "percent_unit"),
             self._metric_row(lang, "advertising", "cpc", current_summary["cpc"],
                              previous_summary["cpc"] if previous_summary else "",
-                             _percent_change(current_summary["cpc"], previous_summary["cpc"]) if previous_summary else None, "currency_unit"),
+                             _percent_change(current_summary["cpc"], previous_summary["cpc"]) if previous_summary else None, current_summary["currency"] or ""),
             self._metric_row(lang, "advertising", "acos", current_summary["acos"],
                              previous_summary["acos"] if previous_summary else "",
                              _percent_change(current_summary["acos"], previous_summary["acos"]) if previous_summary else None, "percent_unit"),
@@ -887,7 +903,7 @@ class ExportService:
         ])
 
         summary_columns = ["section", "metric", "current_value", "previous_value", "change_percent", "unit", "notes"]
-        daily_columns = [
+        daily_columns = ["currency",
             "report_date", "account_name", "campaign_id", "campaign_name", "campaign_type",
             "campaign_state", "daily_budget", "impressions", "clicks", "spend",
             "attributed_sales", "attributed_units", "ctr", "cpc", "acos", "roas",
@@ -992,112 +1008,12 @@ class ExportService:
         include_comparison: bool,
     ) -> list[tuple[str, bytes]]:
         """Build the sales report ZIP contents."""
-        account_ids = self._account_ids(accounts)
-        prev_start, prev_end = _previous_period(start_date, end_date)
-        current_summary = await self._sales_summary(account_ids, start_date, end_date)
-        previous_summary = await self._sales_summary(account_ids, prev_start, prev_end) if include_comparison else None
-        trend_rows = await self._sales_trend_rows(account_ids, start_date, end_date, group_by)
-        product_rows = await self._sales_product_rows(account_ids, start_date, end_date)
-        category_rows = await self._sales_category_rows(account_ids, start_date, end_date)
-
-        summary_rows = [
-            self._metric_row(lang, "metadata", "report_type", self._text(lang, "sales_report")),
-            self._metric_row(lang, "metadata", "period_start", start_date),
-            self._metric_row(lang, "metadata", "period_end", end_date),
-            self._metric_row(lang, "metadata", "generated_at", datetime.utcnow()),
-            self._metric_row(lang, "metadata", "account_name", self._accounts_label(accounts, lang)),
-            self._metric_row(lang, "metadata", "group_by", self._text(lang, group_by)),
-        ]
-
-        if include_comparison:
-            summary_rows.append(
-                self._metric_row(
-                    lang,
-                    "metadata",
-                    "comparison_basis",
-                    f"{prev_start.isoformat()} -> {prev_end.isoformat()}",
-                    notes_key="summary_notes_sales",
-                )
-            )
-
-        summary_rows.extend(
-            [
-                self._metric_row(
-                    lang,
-                    "performance",
-                    "revenue_confirmed",
-                    current_summary["revenue"],
-                    previous_summary["revenue"] if previous_summary else "",
-                    _percent_change(current_summary["revenue"], previous_summary["revenue"]) if previous_summary else None,
-                    "currency_unit",
-                ),
-                self._metric_row(
-                    lang,
-                    "performance",
-                    "units",
-                    current_summary["units"],
-                    previous_summary["units"] if previous_summary else "",
-                    _percent_change(float(current_summary["units"]), float(previous_summary["units"])) if previous_summary else None,
-                    "units_unit",
-                ),
-                self._metric_row(
-                    lang,
-                    "performance",
-                    "orders",
-                    current_summary["orders"],
-                    previous_summary["orders"] if previous_summary else "",
-                    _percent_change(float(current_summary["orders"]), float(previous_summary["orders"])) if previous_summary else None,
-                    "orders_unit",
-                ),
-                self._metric_row(
-                    lang,
-                    "performance",
-                    "average_order_value",
-                    current_summary["average_order_value"],
-                    previous_summary["average_order_value"] if previous_summary else "",
-                    _percent_change(current_summary["average_order_value"], previous_summary["average_order_value"]) if previous_summary else None,
-                    "currency_unit",
-                ),
-                self._metric_row(
-                    lang,
-                    "performance",
-                    "average_selling_price",
-                    current_summary["average_selling_price"],
-                    previous_summary["average_selling_price"] if previous_summary else "",
-                    _percent_change(current_summary["average_selling_price"], previous_summary["average_selling_price"]) if previous_summary else None,
-                    "currency_unit",
-                ),
-                self._metric_row(
-                    lang,
-                    "performance",
-                    "units_per_order",
-                    current_summary["units_per_order"],
-                    previous_summary["units_per_order"] if previous_summary else "",
-                    _percent_change(current_summary["units_per_order"], previous_summary["units_per_order"]) if previous_summary else None,
-                    "units_unit",
-                ),
-                self._metric_row(
-                    lang,
-                    "catalog",
-                    "active_asins",
-                    current_summary["active_asins"],
-                    previous_summary["active_asins"] if previous_summary else "",
-                    _percent_change(float(current_summary["active_asins"]), float(previous_summary["active_asins"])) if previous_summary else None,
-                    "count_unit",
-                ),
-            ]
-        )
-
-        summary_rows.append(
-            self._metric_row(lang, "metadata", "data_sources", "", notes_key="note_per_asin_totals")
-        )
-
-        return [
-            ("00_summary.csv", self._csv_bytes(summary_rows, ["section", "metric", "current_value", "previous_value", "change_percent", "unit", "notes"], lang)),
-            ("01_daily_trend.csv", self._csv_bytes(trend_rows, ["report_date", "revenue", "units", "orders", "average_order_value", "average_selling_price", "units_per_order", "currency"], lang)),
-            ("02_product_performance.csv", self._csv_bytes(product_rows, ["account_name", "asin", "skus", "title", "brand", "category", "units", "revenue", "orders", "average_selling_price", "revenue_share", "currency"], lang)),
-            ("03_category_breakdown.csv", self._csv_bytes(category_rows, ["category", "revenue", "units", "orders", "average_order_value", "average_selling_price", "revenue_share", "currency"], lang)),
-        ]
+        data = await self._collect_sales_data(accounts, start_date, end_date, group_by, lang, include_comparison)
+        files = [("00_summary.csv", self._csv_bytes(data["summary_rows"], data["summary_columns"], lang))]
+        filenames = ("01_daily_trend.csv", "02_product_performance.csv", "03_category_breakdown.csv")
+        for filename, sheet in zip(filenames, data["sheets"], strict=True):
+            files.append((filename, self._csv_bytes(sheet["rows"], sheet["columns"], lang)))
+        return files
 
     async def _build_inventory_package(
         self,
@@ -1238,11 +1154,14 @@ class ExportService:
         prev_start, prev_end = _previous_period(start_date, end_date)
         current_summary = await self._advertising_summary(account_ids, start_date, end_date)
         previous_summary = await self._advertising_summary(account_ids, prev_start, prev_end) if include_comparison else None
+        if previous_summary and (current_summary["coverage"] != "full" or previous_summary["coverage"] != "full"):
+            previous_summary = None
         campaign_rows = await self._advertising_daily_rows(account_ids, start_date, end_date)
         rollup_rows = await self._advertising_rollup_rows(account_ids, start_date, end_date)
 
         summary_rows = [
             self._metric_row(lang, "metadata", "report_type", self._text(lang, "advertising_report")),
+            self._metric_row(lang, "metadata", "report_coverage", self._text(lang, "coverage_" + current_summary["coverage"])),
             self._metric_row(lang, "metadata", "period_start", start_date),
             self._metric_row(lang, "metadata", "period_end", end_date),
             self._metric_row(lang, "metadata", "generated_at", datetime.utcnow()),
@@ -1269,7 +1188,7 @@ class ExportService:
                     current_summary["spend"],
                     previous_summary["spend"] if previous_summary else "",
                     _percent_change(current_summary["spend"], previous_summary["spend"]) if previous_summary else None,
-                    "currency_unit",
+                    current_summary["currency"] or "",
                 ),
                 self._metric_row(
                     lang,
@@ -1278,7 +1197,7 @@ class ExportService:
                     current_summary["attributed_sales"],
                     previous_summary["attributed_sales"] if previous_summary else "",
                     _percent_change(current_summary["attributed_sales"], previous_summary["attributed_sales"]) if previous_summary else None,
-                    "currency_unit",
+                    current_summary["currency"] or "",
                 ),
                 self._metric_row(
                     lang,
@@ -1323,7 +1242,7 @@ class ExportService:
                     current_summary["cpc"],
                     previous_summary["cpc"] if previous_summary else "",
                     _percent_change(current_summary["cpc"], previous_summary["cpc"]) if previous_summary else None,
-                    "currency_unit",
+                    current_summary["currency"] or "",
                 ),
                 self._metric_row(
                     lang,
@@ -1354,7 +1273,7 @@ class ExportService:
             ]
         )
 
-        daily_columns = [
+        daily_columns = ["currency",
             "report_date",
             "account_name",
             "campaign_id",
@@ -1384,7 +1303,8 @@ class ExportService:
         """Aggregate summary sales metrics from daily total rows."""
         if not account_ids:
             return {
-                "revenue": 0.0,
+                "by_currency": {},
+                "revenue": None,
                 "units": 0,
                 "orders": 0,
                 "average_order_value": 0.0,
@@ -1395,6 +1315,7 @@ class ExportService:
 
         totals_query = (
             select(
+                SalesData.currency,
                 func.sum(display_revenue_expr()).label("revenue"),
                 func.sum(display_units_expr()).label("units"),
                 func.sum(SalesData.total_order_items).label("orders"),
@@ -1406,7 +1327,7 @@ class ExportService:
                 SalesData.date <= end_date,
             )
         )
-        totals_row = (await self.db.execute(totals_query)).one()
+        totals = (await self.db.execute(totals_query.group_by(SalesData.currency))).all()
 
         # "Active" must mean sold, not merely present: a catalogued ASIN with zero
         # units all period is not an active ASIN.
@@ -1426,16 +1347,25 @@ class ExportService:
             await self.db.execute(select(func.count()).select_from(sold_asins_subq))
         ).scalar() or 0
 
-        revenue = _round(_as_float(totals_row.revenue))
-        units = _as_int(totals_row.units)
-        orders = _as_int(totals_row.orders)
-
+        by_currency = {}
+        for row in totals:
+            if row.currency:
+                revenue = _as_float(row.revenue)
+                by_currency[row.currency] = {
+                    "revenue": _round(revenue),
+                    "average_order_value": _round(_safe_divide(revenue, _as_int(row.orders))),
+                    "average_selling_price": _round(_safe_divide(revenue, _as_int(row.units))),
+                }
+        native = next(iter(by_currency.values())) if len(totals) == len(by_currency) == 1 else {}
+        units = sum(_as_int(row.units) for row in totals)
+        orders = sum(_as_int(row.orders) for row in totals)
         return {
-            "revenue": revenue,
+            "by_currency": by_currency,
+            "revenue": native.get("revenue"),
             "units": units,
             "orders": orders,
-            "average_order_value": _round(_safe_divide(revenue, orders)),
-            "average_selling_price": _round(_safe_divide(revenue, units)),
+            "average_order_value": native.get("average_order_value"),
+            "average_selling_price": native.get("average_selling_price"),
             "units_per_order": _round(_safe_divide(units, orders)),
             "active_asins": int(active_asins),
         }
@@ -1470,7 +1400,7 @@ class ExportService:
                     func.sum(display_revenue_expr()).label("revenue"),
                     func.sum(display_units_expr()).label("units"),
                     func.sum(SalesData.total_order_items).label("orders"),
-                    func.max(SalesData.currency).label("currency"),
+                    SalesData.currency,
                 )
                 .where(
                     SalesData.account_id.in_(account_ids),
@@ -1478,8 +1408,8 @@ class ExportService:
                     SalesData.date >= start_date,
                     SalesData.date <= end_date,
                 )
-                .group_by(period_expr)
-                .order_by(period_expr)
+                .group_by(period_expr, SalesData.currency)
+                .order_by(period_expr, SalesData.currency)
             )
 
         rows = (await self.db.execute(_build_query(True))).all()
@@ -1488,27 +1418,27 @@ class ExportService:
         if not rows:
             rows = (await self.db.execute(_build_query(False))).all()
 
-        by_period: dict[date, Any] = {row.report_date: row for row in rows}
-        currency = next((row.currency for row in rows if row.currency), "EUR")
-
+        by_period = {(row.report_date, row.currency): row for row in rows}
+        currencies = sorted({row.currency for row in rows if row.currency})
         output: list[dict[str, Any]] = []
         for bucket in _trend_period_buckets(start_date, end_date, group_by):
-            row = by_period.get(bucket)
-            revenue = _as_float(row.revenue) if row is not None else 0.0
-            units = _as_int(row.units) if row is not None else 0
-            orders = _as_int(row.orders) if row is not None else 0
-            output.append(
-                {
-                    "report_date": bucket,
-                    "revenue": _round(revenue),
-                    "units": units,
-                    "orders": orders,
-                    "average_order_value": _round(_safe_divide(revenue, orders)),
-                    "average_selling_price": _round(_safe_divide(revenue, units)),
-                    "units_per_order": _round(_safe_divide(units, orders)),
-                    "currency": currency,
-                }
-            )
+            for currency in currencies:
+                row = by_period.get((bucket, currency))
+                revenue = _as_float(row.revenue) if row is not None else 0.0
+                units = _as_int(row.units) if row is not None else 0
+                orders = _as_int(row.orders) if row is not None else 0
+                output.append(
+                    {
+                        "report_date": bucket,
+                        "revenue": _round(revenue),
+                        "units": units,
+                        "orders": orders,
+                        "average_order_value": _round(_safe_divide(revenue, orders)),
+                        "average_selling_price": _round(_safe_divide(revenue, units)),
+                        "units_per_order": _round(_safe_divide(units, orders)),
+                        "currency": currency,
+                    }
+                )
         return output
 
     async def _sales_product_rows(
@@ -1524,6 +1454,7 @@ class ExportService:
         sku_expr = func.coalesce(SalesData.sku, Product.sku)
         query = (
             select(
+                SalesData.account_id,
                 AmazonAccount.account_name.label("account_name"),
                 SalesData.asin.label("asin"),
                 sku_expr.label("sku"),
@@ -1533,7 +1464,7 @@ class ExportService:
                 func.sum(display_units_expr()).label("units"),
                 func.sum(display_revenue_expr()).label("revenue"),
                 func.sum(SalesData.total_order_items).label("orders"),
-                func.max(SalesData.currency).label("currency"),
+                SalesData.currency,
             )
             .select_from(SalesData)
             .join(AmazonAccount, AmazonAccount.id == SalesData.account_id)
@@ -1551,7 +1482,7 @@ class ExportService:
                 SalesData.date <= end_date,
             )
             .group_by(
-                AmazonAccount.account_name,
+                SalesData.account_id, SalesData.currency, AmazonAccount.account_name,
                 SalesData.asin,
                 sku_expr,
                 Product.title,
@@ -1566,10 +1497,9 @@ class ExportService:
         # The same ASIN can surface on multiple rows (e.g. an empty SKU plus a
         # real SKU coming from the catalog join). Aggregate by account+ASIN so the
         # client never counts a product twice, and list its SKUs in one column.
-        grouped: dict[tuple[str, str], dict[str, Any]] = {}
-        order: list[tuple[str, str]] = []
+        grouped = {}
         for row in rows:
-            key = (row.account_name, row.asin)
+            key = (row.account_id, row.asin, row.currency)
             entry = grouped.get(key)
             if entry is None:
                 entry = {
@@ -1582,10 +1512,9 @@ class ExportService:
                     "units": 0,
                     "revenue": 0.0,
                     "orders": 0,
-                    "currency": row.currency or "EUR",
+                    "currency": row.currency,
                 }
                 grouped[key] = entry
-                order.append(key)
             if row.sku:
                 entry["skus"].add(row.sku)
             entry["units"] += _as_int(row.units)
@@ -1594,10 +1523,12 @@ class ExportService:
             if not entry["title"] and row.title:
                 entry["title"] = row.title
 
-        total_revenue = sum(entry["revenue"] for entry in grouped.values())
+        by_currency = defaultdict(float)
+        for entry in grouped.values():
+            by_currency[entry["currency"]] += entry["revenue"]
         merged = sorted(
-            (grouped[key] for key in order),
-            key=lambda e: (-e["revenue"], e["asin"]),
+            grouped.values(),
+            key=lambda e: (e["currency"] or "", -e["revenue"], e["asin"]),
         )
         output: list[dict[str, Any]] = []
         for entry in merged:
@@ -1615,7 +1546,7 @@ class ExportService:
                     "revenue": _round(revenue),
                     "orders": entry["orders"],
                     "average_selling_price": _round(_safe_divide(revenue, units)),
-                    "revenue_share": _round(_safe_divide(revenue * 100, total_revenue)),
+                    "revenue_share": _round(_safe_divide(revenue * 100, by_currency[entry["currency"]])),
                     "currency": entry["currency"],
                 }
             )
@@ -1638,7 +1569,7 @@ class ExportService:
                 func.sum(display_units_expr()).label("units"),
                 func.sum(display_revenue_expr()).label("revenue"),
                 func.sum(SalesData.total_order_items).label("orders"),
-                func.max(SalesData.currency).label("currency"),
+                SalesData.currency,
             )
             .select_from(SalesData)
             .outerjoin(
@@ -1654,12 +1585,14 @@ class ExportService:
                 SalesData.date >= start_date,
                 SalesData.date <= end_date,
             )
-            .group_by(category_expr)
-            .order_by(func.sum(display_revenue_expr()).desc())
+            .group_by(category_expr, SalesData.currency)
+            .order_by(SalesData.currency, func.sum(display_revenue_expr()).desc())
         )
 
         rows = (await self.db.execute(query)).all()
-        total_revenue = sum(_as_float(row.revenue) for row in rows)
+        by_currency = defaultdict(float)
+        for row in rows:
+            by_currency[row.currency] += _as_float(row.revenue)
         output: list[dict[str, Any]] = []
         for row in rows:
             revenue = _as_float(row.revenue)
@@ -1673,8 +1606,8 @@ class ExportService:
                     "orders": orders,
                     "average_order_value": _round(_safe_divide(revenue, orders)),
                     "average_selling_price": _round(_safe_divide(revenue, units)),
-                    "revenue_share": _round(_safe_divide(revenue * 100, total_revenue)),
-                    "currency": row.currency or "EUR",
+                    "revenue_share": _round(_safe_divide(revenue * 100, by_currency[row.currency])),
+                    "currency": row.currency,
                 }
             )
         return output
@@ -1801,8 +1734,10 @@ class ExportService:
             return {
                 "impressions": 0,
                 "clicks": 0,
-                "spend": 0.0,
-                "attributed_sales": 0.0,
+                "coverage": "none",
+                "currency": None,
+                "spend": None,
+                "attributed_sales": None,
                 "attributed_units": 0,
                 "ctr": 0.0,
                 "cpc": 0.0,
@@ -1810,6 +1745,10 @@ class ExportService:
                 "roas": 0.0,
                 "active_campaigns": 0,
             }
+
+        from app.services.analytics_service import AnalyticsService
+        coverage, _ = await AnalyticsService(self.db)._ads_period_coverage(
+            account_ids, start_date, end_date, start_date, by_asin=False)
 
         campaign_ids_query = select(AdvertisingCampaign.id).where(AdvertisingCampaign.account_id.in_(account_ids))
         totals_query = (
@@ -1828,6 +1767,10 @@ class ExportService:
             )
         )
         row = (await self.db.execute(totals_query)).one()
+        countries = (await self.db.execute(select(AmazonAccount.marketplace_country).distinct()
+                                            .where(AmazonAccount.id.in_(account_ids)))).scalars().all()
+        currencies = {_marketplace_currency(country) for country in countries}
+        currency = next(iter(currencies)) if len(currencies) == 1 else None
 
         impressions = _as_int(row.impressions)
         clicks = _as_int(row.clicks)
@@ -1837,13 +1780,15 @@ class ExportService:
         return {
             "impressions": impressions,
             "clicks": clicks,
-            "spend": spend,
-            "attributed_sales": sales,
+            "coverage": coverage,
+            "currency": currency,
+            "spend": spend if currency and coverage != "none" else None,
+            "attributed_sales": sales if currency and coverage != "none" else None,
             "attributed_units": _as_int(row.units),
-            "ctr": _round(_safe_divide(clicks * 100, impressions)),
-            "cpc": _round(_safe_divide(spend, clicks)),
-            "acos": _round(_safe_divide(spend * 100, sales)),
-            "roas": _round(_safe_divide(sales, spend)),
+            "ctr": _round(clicks * 100 / impressions) if impressions else None,
+            "cpc": _round(spend / clicks) if currency and clicks else None,
+            "acos": _round(spend * 100 / sales) if currency and sales else None,
+            "roas": _round(sales / spend) if currency and spend else None,
             "active_campaigns": _as_int(row.campaigns),
         }
 
@@ -1860,6 +1805,7 @@ class ExportService:
         query = (
             select(
                 AdvertisingMetrics.date.label("report_date"),
+                AmazonAccount.marketplace_country,
                 AmazonAccount.account_name.label("account_name"),
                 AdvertisingCampaign.campaign_id.label("campaign_id"),
                 AdvertisingCampaign.campaign_name.label("campaign_name"),
@@ -1898,6 +1844,7 @@ class ExportService:
 
         query = (
             select(
+                AmazonAccount.marketplace_country,
                 AmazonAccount.account_name.label("account_name"),
                 AdvertisingCampaign.campaign_id.label("campaign_id"),
                 AdvertisingCampaign.campaign_name.label("campaign_name"),
@@ -1919,6 +1866,8 @@ class ExportService:
                 AdvertisingMetrics.date <= end_date,
             )
             .group_by(
+                AmazonAccount.id,
+                AmazonAccount.marketplace_country,
                 AmazonAccount.account_name,
                 AdvertisingCampaign.campaign_id,
                 AdvertisingCampaign.campaign_name,
@@ -1941,6 +1890,7 @@ class ExportService:
 
         data = {
             "account_name": row.account_name,
+            "currency": _marketplace_currency(row.marketplace_country),
             "campaign_id": row.campaign_id,
             "campaign_name": row.campaign_name or "",
             "campaign_type": row.campaign_type or "",
@@ -1951,10 +1901,10 @@ class ExportService:
             "spend": _round(spend),
             "attributed_sales": _round(sales),
             "attributed_units": _as_int(row.attributed_units),
-            "ctr": _round(_safe_divide(clicks * 100, impressions)),
-            "cpc": _round(_safe_divide(spend, clicks)),
-            "acos": _round(_safe_divide(spend * 100, sales)),
-            "roas": _round(_safe_divide(sales, spend)),
+            "ctr": _round(clicks * 100 / impressions) if impressions else None,
+            "cpc": _round(spend / clicks) if clicks else None,
+            "acos": _round(spend * 100 / sales) if sales else None,
+            "roas": _round(sales / spend) if spend else None,
         }
         if include_date:
             data["report_date"] = row.report_date

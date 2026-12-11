@@ -133,6 +133,8 @@ const SECTION_BY_CODE: Record<string, number> = {
   SellingApiTemporarilyUnavailableException: 4,
   seller_mismatch: 5,
   MISSING_ADVERTISING_PROFILE: 6,
+  VENDOR_MARKETPLACE_MISMATCH: 7,
+  VENDOR_SALES_INCOMPLETE: 8,
 }
 
 /** Anchor only when the page really declares that section; a dead #hash would just no-op. */

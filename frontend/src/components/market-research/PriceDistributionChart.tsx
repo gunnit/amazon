@@ -1,3 +1,4 @@
+import { useContext } from 'react'
 import {
   BarChart,
   Bar,
@@ -11,21 +12,21 @@ import {
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { CHART_PRIMARY } from '@/lib/chart-theme'
 import { useTranslation } from '@/i18n'
-import { formatEurCompact, usablePrices } from '@/lib/market-research'
+import { ResearchMarketplace, formatMarketPrice, usablePrices } from '@/lib/market-research'
 import type { MarketSearchResult } from '@/types'
 
 interface PriceDistributionChartProps {
   results: MarketSearchResult[]
 }
 
-function buildBuckets(prices: number[]): { label: string; count: number; midpoint: number }[] {
+function buildBuckets(prices: number[], marketplace: string | null): { label: string; count: number; midpoint: number }[] {
   if (prices.length === 0) return []
 
   const min = Math.min(...prices)
   const max = Math.max(...prices)
 
   if (min === max) {
-    return [{ label: formatEurCompact(min), count: prices.length, midpoint: min }]
+    return [{ label: formatMarketPrice(Math.round(min), marketplace), count: prices.length, midpoint: min }]
   }
 
   const range = max - min
@@ -40,7 +41,7 @@ function buildBuckets(prices: number[]): { label: string; count: number; midpoin
       i === bucketCount - 1 ? p >= lo && p <= hi : p >= lo && p < hi
     ).length
     buckets.push({
-      label: `${formatEurCompact(lo)}-${formatEurCompact(hi)}`,
+      label: `${formatMarketPrice(Math.round(lo), marketplace)}-${formatMarketPrice(Math.round(hi), marketplace)}`,
       count,
       midpoint: (lo + hi) / 2,
     })
@@ -50,12 +51,13 @@ function buildBuckets(prices: number[]): { label: string; count: number; midpoin
 }
 
 export default function PriceDistributionChart({ results }: PriceDistributionChartProps) {
+  const marketplace = useContext(ResearchMarketplace)
   const { t } = useTranslation()
   const prices = usablePrices(results)
 
   if (prices.length < 2) return null
 
-  const data = buildBuckets(prices)
+  const data = buildBuckets(prices, marketplace)
   const avgPrice = prices.reduce((a, b) => a + b, 0) / prices.length
 
   return (

@@ -9,7 +9,7 @@ from sqlalchemy import Column, MetaData, Table, Uuid, create_engine
 from sqlalchemy.orm import Session
 
 from app.models.advertising import (
-    AdvertisingCampaign, AdvertisingKeywordMetrics, AdvertisingMetrics, AdvertisingMetricsByAsin,
+    AdvertisingCampaign, AdvertisingKeywordMetrics, AdvertisingMetrics, AdvertisingMetricsByAsin, AdvertisingReportRequest,
 )
 from app.models.amazon_account import AccountType, AmazonAccount
 from app.services.campaign_detail import load_campaign_detail
@@ -21,7 +21,7 @@ def campaign_engine():
     metadata = MetaData()
     Table("organizations", metadata, Column("id", Uuid, primary_key=True))
     for model in (AmazonAccount, AdvertisingCampaign, AdvertisingMetrics,
-                  AdvertisingMetricsByAsin, AdvertisingKeywordMetrics):
+                  AdvertisingMetricsByAsin, AdvertisingKeywordMetrics, AdvertisingReportRequest):
         table = model.__table__.to_metadata(metadata)
         for column in table.c:
             if isinstance(column.type, Uuid):
@@ -177,6 +177,100 @@ async def test_import_vendor_conversions_preserves_both_attribution_windows():
 
 
 @pytest.mark.asyncio
+async def test_mixed_currency_insights_and_exports_keep_each_campaign_in_native_currency():
+    from app.api.v1.analytics import get_advertising_insights
+    from app.services.export_service import ExportService
+
+    day, org = date(2026, 8, 1), uuid4()
+    with Session(campaign_engine()) as session:
+        db = SimpleNamespace(execute=AsyncMock(side_effect=session.execute))
+        accounts = []
+        for i, country in enumerate(["GB", "DE"], 1):
+            account = AmazonAccount(organization_id=org, account_name="Brand", account_type=AccountType.SELLER,
+                                    marketplace_id=str(i), marketplace_country=country)
+            session.add(account)
+            session.flush()
+            accounts.append(account.id)
+            campaign = AdvertisingCampaign(account_id=account.id, campaign_id="7", campaign_type="SP",
+                                           campaign_name="Same", state="enabled")
+            session.add(campaign)
+            session.flush()
+            session.add(AdvertisingMetrics(id=i, campaign_id=campaign.id, date=day, clicks=1, cost=10,
+                                           attributed_sales_7d=20))
+            session.flush()
+        read = await get_advertising_insights(None, SimpleNamespace(id=org), db, day, day, None)
+        assert read.total_spend is None and read.total_sales is None and read.overall_acos is None
+        assert read.total_clicks == 2 and {row["currency"] for row in read.campaigns} == {"EUR", "GBP"}
+        one = await get_advertising_insights(None, SimpleNamespace(id=org), db, day, day, [accounts[0]])
+        assert one.total_spend == 10 and one.currency == "GBP"
+        export = ExportService(db)
+        assert (await export._advertising_summary(accounts, day, day))["spend"] is None
+        for read in [export._advertising_daily_rows, export._advertising_rollup_rows]:
+            rows = await read(accounts, day, day)
+            assert {(row["currency"], row["spend"]) for row in rows} == {("GBP", 10), ("EUR", 10)}
+        from sqlalchemy import select
+        from app.services.google_sheets_service import GoogleSheetsService
+        sheet = await GoogleSheetsService(db)._collect_advertising_sheet(select(AmazonAccount.id), day, day)
+        assert len(sheet["rows"]) == 2
+        assert {(r["Currency"], r["Spend"]) for r in sheet["rows"]} == {("GBP", 10), ("EUR", 10)}
+        import csv
+        import io
+        from zipfile import ZipFile
+        from openpyxl import load_workbook
+        workbook, _ = await export.generate_excel_bundle(org, ["advertising"], day, day, account_ids=accounts)
+        ws = load_workbook(io.BytesIO(workbook))["Campaign Rollup"]
+        header = next(row for row in ws if any(cell.value == "Spend" for cell in row))
+        columns = {cell.value: cell.column for cell in header}
+        assert {ws.cell(r, columns["Currency"]).value for r in range(header[0].row + 1, ws.max_row + 1)} == {"GBP", "EUR"}
+        assert all(ws.cell(r,columns["Spend"]).value == 10 and "€" not in ws.cell(r,columns["Spend"]).number_format
+                   for r in range(header[0].row + 1, ws.max_row + 1))
+        zipped, _ = await export.generate_csv_package(org, "advertising", day, day, account_ids=accounts)
+        with ZipFile(io.BytesIO(zipped)) as archive:
+            rows = list(csv.DictReader(io.StringIO(archive.read("02_campaign_rollup.csv").decode("utf-8-sig"))))
+            assert {r["Currency"] for r in rows} == {"EUR", "GBP"}
+
+
+
+@pytest.mark.asyncio
+async def test_pending_report_cannot_certify_format_coverage_from_another_campaign():
+    from app.services.analytics_service import AnalyticsService
+
+    from datetime import datetime, timezone, timedelta
+    day = date(2026, 8, 1)
+    with Session(campaign_engine()) as session:
+        db = SimpleNamespace(execute=AsyncMock(side_effect=session.execute))
+        a = AmazonAccount(organization_id=uuid4(),account_name="Example",account_type=AccountType.SELLER,
+                          marketplace_id="X", marketplace_country="IT",advertising_profile_id="p")
+        session.add(a)
+        session.flush()
+        c = AdvertisingCampaign(account_id=a.id,campaign_id="7",campaign_type="SP")
+        session.add(c)
+        session.flush()
+        session.add(AdvertisingMetrics(id=1,campaign_id=c.id,date=day,cost=4))
+        stamp = datetime(2026,8,2,tzinfo=timezone.utc)
+        for kind,state in [("sp_campaigns","completed"),("sd_campaigns","pending")]:
+            session.add(AdvertisingReportRequest(account_id=a.id,profile_id="p",report_id=kind,report_type=kind,
+                                                 start_date=day,end_date=day,status=state,requested_at=stamp))
+        session.flush()
+        service = AnalyticsService(db)
+        assert (await service._ads_period_coverage([a.id],day,day,day-timedelta(days=1), by_asin=False))[0] == "partial"
+        # A newer completed revision and a real empty SB report prove this day.
+        for kind in ["sd_campaigns", "sb_campaigns"]:
+            session.add(AdvertisingReportRequest(account_id=a.id, profile_id="p", report_id=kind+"-next",
+                                                 report_type=kind, start_date=day, end_date=day,
+                                                 status="completed", requested_at=stamp+timedelta(days=1)))
+        session.flush()
+        assert (await service._ads_period_coverage([a.id], day, day, day-timedelta(days=1), by_asin=False))[0] == "full"
+        session.delete(session.query(AdvertisingMetrics).one())
+        session.flush()
+        from app.api.v1.analytics import get_advertising_insights
+        empty = await get_advertising_insights(None, SimpleNamespace(id=a.organization_id), db, day, day, None)
+        assert empty.coverage == "full" and empty.total_spend == 0 and empty.currency == "EUR"
+        assert empty.overall_ctr is None and empty.overall_roas is None
+
+
+
+@pytest.mark.asyncio
 async def test_campaign_list_uses_each_advertisers_console_window_for_period_totals():
     from app.api.v1.analytics import get_advertising_insights
 
@@ -208,6 +302,11 @@ async def test_campaign_list_uses_each_advertisers_console_window_for_period_tot
             detail = await load_campaign_detail(db, org, account.id, str(index), day, day)
             assert detail.totals.sales == expected
         result = await get_advertising_insights(None, SimpleNamespace(id=org), db, day, day, None)
+        from app.api.v1.reports import get_advertising_data
+        daily_rows = await get_advertising_data(None, SimpleNamespace(id=org), db, day, day, None, None, 100, 0)
+        vendor = next(r for r in daily_rows if r.campaign_id == "1")
+        assert vendor.attributed_sales == 14 and vendor.attributed_sales_7d == 7
+        assert vendor.roas == 14 and vendor.currency == "EUR"
         assert result.total_sales == 28
         assert {c["campaign_id"]: c["sales"] for c in result.campaigns} == {"1": 14, "2": 7, "3": 7}
         assert (await AnalyticsService(db).compute_advertising_metrics(accounts, day, day))["sales"] == 28

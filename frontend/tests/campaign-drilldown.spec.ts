@@ -14,7 +14,7 @@ const metrics = {
   spend: '25', sales: '100', clicks: 50, impressions: 2000, ctr: '2.5', cpc: '0.5',
   roas: '4', acos: '25', orders: null, units: 8, conversion_rate: null,
 }
-const campaign = { ...metrics, account_id: account, campaign_id: campaignId, campaign_name: name, campaign_type: 'sponsoredProducts', state: 'enabled' }
+const campaign = { ...metrics, account_id: account, campaign_id: campaignId, campaign_name: name, campaign_type: 'sponsoredProducts', state: 'enabled', currency: 'EUR' }
 const brandKeywordRow = {
   keyword: brandKeyword, match_type: 'PHRASE', observed_days: 3,
   impressions: 1800, clicks: 40, spend: '20', sales: '110', units: 3, orders: 2,
@@ -56,7 +56,7 @@ test.beforeEach(async ({ page }) => {
         })) })
       case '/api/v1/analytics/advertising':
         return route.fulfill({ json: {
-          total_impressions: 2000, total_spend: 25, total_sales: 100,
+          currency: 'EUR', currencies: ['EUR'], coverage: 'full', total_impressions: 2000, total_spend: 25, total_sales: 100,
           top_campaigns: [campaign], underperforming_campaigns: [], recommendations: [],
           campaigns: [campaign, ...Array.from({ length: 24 }, (_, i) => ({
             ...campaign, campaign_id: String(i + 10), campaign_name: `Campaign ${i + 1}`,
@@ -99,6 +99,22 @@ test.beforeEach(async ({ page }) => {
 test.afterEach(async ({ page }) => {
   expect(browserErrors.get(page)).toEqual([])
   await expect(page.locator('vite-error-overlay')).toHaveCount(0)
+})
+
+test('mixed-currency campaign rows keep their native amounts and withhold the combined spend', async ({ page }) => {
+  const campaigns = [campaign, { ...campaign, account_id: otherAccount, campaign_name: 'British campaign', currency: 'GBP' }]
+  await page.route('**/api/v1/analytics/advertising?*', route => route.fulfill({ json: {
+    currency: null, currencies: ['EUR', 'GBP'], coverage: 'partial',
+    total_spend: null, total_sales: null, overall_acos: null, overall_roas: null,
+    total_impressions: 4000, total_clicks: 100, overall_ctr: 2.5,
+    campaigns, top_campaigns: [], underperforming_campaigns: campaigns,
+    recommendations: [{ code: 'mixed_currency', message: 'Select one currency.' }],
+  } }))
+  await page.goto('/advertising')
+  await expect(page.getByText('Spesa Totale', { exact: true }).locator('..')).toContainText('—')
+  await expect(page.getByRole('row', { name: /British campaign/ })).toContainText('£')
+  await expect(page.getByRole('row', { name: /Private brand campaign/ })).toContainText('€')
+  await expect(page.getByText(/I report Amazon Ads coprono solo parte/)).toBeVisible()
 })
 
 test('masked campaign drill-down preserves dates, metrics and keyword match types across navigation and refresh', async ({ page }) => {

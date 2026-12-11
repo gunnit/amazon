@@ -5,6 +5,16 @@ export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs))
 }
 
+const marketCurrencies: Record<string, string> = {
+  IT: 'EUR', DE: 'EUR', FR: 'EUR', ES: 'EUR', NL: 'EUR', BE: 'EUR', IE: 'EUR',
+  UK: 'GBP', GB: 'GBP', US: 'USD', CA: 'CAD', MX: 'MXN', JP: 'JPY', IN: 'INR',
+  AU: 'AUD', BR: 'BRL', SE: 'SEK', PL: 'PLN', TR: 'TRY', AE: 'AED', SG: 'SGD',
+  SA: 'SAR', EG: 'EGP', ZA: 'ZAR',
+}
+export function marketCurrency(country?: string | null): string | undefined {
+  return marketCurrencies[(country || '').toUpperCase()]
+}
+
 export function formatCurrency(value: number, currency: string = 'EUR'): string {
   return new Intl.NumberFormat('it-IT', {
     style: 'currency',

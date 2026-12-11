@@ -147,13 +147,13 @@ function getChartAxisMax(values: number[]): number {
   return Math.ceil(maxValue * 1.1)
 }
 
-function formatAxisCurrency(value: number): string {
+function formatAxisCurrency(value: number, currency = 'EUR'): string {
   const absoluteValue = Math.abs(value)
 
   if (absoluteValue >= 1000) {
     return new Intl.NumberFormat('en-US', {
       style: 'currency',
-      currency: 'EUR',
+      currency,
       notation: 'compact',
       maximumFractionDigits: absoluteValue >= 10000 ? 0 : 1,
     })
@@ -163,7 +163,7 @@ function formatAxisCurrency(value: number): string {
 
   return new Intl.NumberFormat('en-US', {
     style: 'currency',
-    currency: 'EUR',
+    currency,
     maximumFractionDigits: 0,
   }).format(value)
 }
@@ -703,12 +703,15 @@ function PanoramicaTab({
       ? t('reports.granularity.daily')
       : '—'
 
-  const topProductsChartData = (topPerformers?.by_revenue || []).slice(0, 5).map((product) => ({
+  const topCurrency = topPerformers?.currency
+  const topMetric = topCurrency ? 'total_revenue' : 'total_units'
+  const topProducts = topCurrency ? topPerformers?.by_revenue : topPerformers?.by_units
+  const topProductsChartData = (topProducts || []).slice(0, 5).map((product) => ({
     ...product,
     displayLabel: truncateLabel(product.title || product.asin, 22),
   }))
   const topProductsAxisMax = getChartAxisMax(
-    topProductsChartData.map((product) => Number(product.total_revenue) || 0)
+    topProductsChartData.map((product) => Number(product[topMetric]) || 0)
   )
 
   if (overviewLoading) {
@@ -974,7 +977,7 @@ function PanoramicaTab({
 
       <Card>
         <CardHeader>
-          <CardTitle>{t('analytics.topProducts')}</CardTitle>
+          <CardTitle>{t(topCurrency ? 'analytics.topProducts' : 'analytics.topProductsByUnits')}</CardTitle>
           <CardDescription>{t('analytics.topProductsDesc')}</CardDescription>
         </CardHeader>
         <CardContent>
@@ -993,7 +996,7 @@ function PanoramicaTab({
                     tickCount={6}
                     axisLine={false}
                     tickLine={false}
-                    tickFormatter={(value) => formatAxisCurrency(Number(value))}
+                    tickFormatter={(value) => topCurrency ? formatAxisCurrency(Number(value), topCurrency) : formatNumber(Number(value))}
                   />
                   <YAxis
                     type="category"
@@ -1012,12 +1015,12 @@ function PanoramicaTab({
                       return product.title ? `${product.title} (${product.asin})` : product.asin
                     }}
                     formatter={(value: number) => [
-                      formatCurrency(Number(value)),
-                      t('common.revenue'),
+                      topCurrency ? formatCurrency(Number(value), topCurrency) : formatNumber(Number(value)),
+                      t(topCurrency ? 'common.revenue' : 'common.units'),
                     ]}
                   />
                   <Bar
-                    dataKey="total_revenue"
+                    dataKey={topMetric}
                     fill={BAR_H_FILL}
                     radius={[0, 4, 4, 0]}
                     maxBarSize={26}
@@ -1809,6 +1812,8 @@ function AdsVsOrganicTab({
     adsScopedAccounts.length > 0 &&
     adsScopedAccounts.every((account) => resolveAdsState(account) !== 'ok')
 
+  const currency = adsVsOrganicData?.currency
+  const formatSalesAmount = (value: number) => currency ? formatCurrency(value, currency) : '—'
   const adsDataFrom = adsVsOrganicData?.ads_data_from
   const adsDataUntil = adsVsOrganicData?.ads_data_until
   const retail = adsVsOrganicData?.retail_coverage
@@ -1826,7 +1831,6 @@ function AdsVsOrganicTab({
     ? splitComparisonLabel
     : undefined
 
-  const advertisingCurrency = 'EUR'
 
   const campaignTotals = advertisingData?.campaigns || []
   const lastCampaignPage = Math.max(0, Math.ceil(campaignTotals.length / CAMPAIGN_PAGE_SIZE) - 1)
@@ -1905,32 +1909,33 @@ function AdsVsOrganicTab({
           </AlertDescription>
         </Alert>
       )}
+      {(adsVsOrganicData?.currencies?.length ?? 0) > 1 && <Alert><AlertDescription>{t('advertising.mixedCurrency')}</AlertDescription></Alert>}
       <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
         <AdsVsOrganicKpiCard
           label={t('analytics.totalSales')}
           metric={hasRetailReports ? adsVsOrganicData?.summary.total_sales : undefined}
-          formatter={formatCurrency}
+          formatter={formatSalesAmount}
           comparisonLabel={retailComparisonLabel}
           partial={retail === 'partial'}
         />
         <AdsVsOrganicKpiCard
           label={t('analytics.adSpend')}
           metric={hasAdsReports ? adsVsOrganicData?.summary.ad_spend : undefined}
-          formatter={formatCurrency}
+          formatter={formatSalesAmount}
           comparisonLabel={adsComparisonLabel}
           partial={ads === 'partial'}
         />
         <AdsVsOrganicKpiCard
           label={t('analytics.advertisingSales')}
           metric={hasAdsReports ? adsVsOrganicData?.summary.ad_sales : undefined}
-          formatter={formatCurrency}
+          formatter={formatSalesAmount}
           comparisonLabel={adsComparisonLabel}
           partial={ads === 'partial'}
         />
         <AdsVsOrganicKpiCard
           label={t('analytics.organicSales')}
           metric={hasAdsSplit ? adsVsOrganicData?.summary.organic_sales : undefined}
-          formatter={formatCurrency}
+          formatter={formatSalesAmount}
           comparisonLabel={splitComparisonLabel}
         />
         <AdsVsOrganicKpiCard
@@ -1990,12 +1995,12 @@ function AdsVsOrganicTab({
                       tickCount={6}
                       axisLine={false}
                       tickLine={false}
-                      tickFormatter={(value) => formatAxisCurrency(Number(value))}
+                      tickFormatter={(value) => currency ? formatAxisCurrency(Number(value), currency) : "—"}
                     />
                     <Tooltip
                       labelFormatter={(_label, payload) => payload?.[0]?.payload?.displayDate || ''}
                       formatter={(value: number, name: string) => [
-                        formatCurrency(Number(value)),
+                        formatSalesAmount(Number(value)),
                         name,
                       ]}
                     />
@@ -2098,8 +2103,8 @@ function AdsVsOrganicTab({
                         <td className="py-3 px-4">
                           <CampaignLink accountId={campaign.account_id} campaignId={campaign.campaign_id} name={campaign.campaign_name} dateRange={dateRange} />
                         </td>
-                        <td className="py-3 px-4 text-right">{formatCurrency(Number(campaign.spend), advertisingCurrency)}</td>
-                        <td className="py-3 px-4 text-right">{campaign.sales == null ? '-' : formatCurrency(Number(campaign.sales), advertisingCurrency)}</td>
+                        <td className="py-3 px-4 text-right">{formatCurrency(Number(campaign.spend), campaign.currency)}</td>
+                        <td className="py-3 px-4 text-right">{campaign.sales == null ? '-' : formatCurrency(Number(campaign.sales), campaign.currency)}</td>
                         <td className="py-3 px-4 text-right">{formatNumber(campaign.impressions)}</td>
                         <td className="py-3 px-4 text-right">{formatNumber(campaign.clicks)}</td>
                         <td className="py-3 px-4 text-right">

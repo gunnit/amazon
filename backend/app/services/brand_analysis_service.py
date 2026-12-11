@@ -553,11 +553,20 @@ def brand_matches(candidate: Any, target: Any) -> bool:
 
 
 def brand_rows(rows: pd.DataFrame, brand_name: str) -> pd.DataFrame:
-    """Rows of the given brand, or all rows when none of them match it."""
-    if rows is None or rows.empty or "brand" not in rows.columns:
-        return rows
+    """Only rows attributed by the source to the requested brand."""
+    if rows.empty or "brand" not in rows.columns:
+        return rows.iloc[0:0].copy()
     mask = rows["brand"].apply(lambda value: brand_matches(value, brand_name))
-    return rows[mask].copy() if bool(mask.any()) else rows
+    return rows[mask].copy()
+
+
+def mt360_brand_scope(before, after, brand_name, market_name):
+    matched_before, matched_after = brand_rows(before.rows, brand_name), brand_rows(after.rows, brand_name)
+    if not matched_before.empty or not matched_after.empty:
+        return matched_before, matched_after, "brand"
+    if market_name and brand_name.strip().casefold() == market_name.strip().casefold():
+        return before.rows, after.rows, "market"
+    raise BrandAnalysisDataError("No products in this Helium 10 market match the requested brand.")
 
 
 NORMALIZED_ALIASES = {
@@ -1005,19 +1014,19 @@ def build_metric_source_registry(metrics: dict[str, Any], source_name: str) -> d
             "limitation": market.get("limitation"),
         },
         "search_purchase_share": {
-            "preferred_source": "Brand Analytics Search Query/Catalog Performance",
+            "preferred_source": "Amazon Brand Analytics Search Terms report",
             "fallback_sources": [],
             "required_fields": ["search purchase share"],
             "quality": "proxy" if market.get("search_purchase_share") is not None else "unavailable",
-            "formula": "Brand Analytics search purchase share; never used as revenue share",
+            "formula": "mean of the owned top-clicked ASIN conversion shares summed per measured department and term, never used as revenue share",
             "limitation": market.get("search_share_limitation"),
         },
         "search_click_share": {
-            "preferred_source": "Brand Analytics Search Query/Catalog Performance",
+            "preferred_source": "Amazon Brand Analytics Search Terms report",
             "fallback_sources": [],
             "required_fields": ["search click share"],
             "quality": "proxy" if market.get("search_click_share") is not None else "unavailable",
-            "formula": "Brand Analytics click share",
+            "formula": "mean of the owned top-clicked ASIN click shares summed per measured department and term",
             "limitation": market.get("search_share_limitation"),
         },
         "search_cart_add_share": {
@@ -1117,6 +1126,15 @@ def build_metric_source_registry(metrics: dict[str, Any], source_name: str) -> d
                 "formula": "deterministic calculation; see metric_provenance formula",
             },
         )
+    if source_name == HELIUM10_MODE:
+        for key in ("total_revenue_2024", "total_revenue_2025", "total_units_sold_2025",
+                    "yoy_percent", "average_price_per_asin", "top_5_revenue_share", "top_10_revenue_share",
+                    "revenue_by_subcategory", "average_revenue_per_active_asin", "market_revenue_share"):
+            item = registry[key]
+            item["preferred_source"] = "Helium 10 Market Tracker 360 estimates"
+            item["fallback_sources"] = []
+            if item["quality"] != "unavailable":
+                item["quality"] = "estimated"
     return registry
 
 
@@ -1540,8 +1558,8 @@ def calculate_brand_metrics(
         )
         and (mask24 is not None or mask25 is not None)
     )
-    df24 = market_df24[mask24].copy() if can_filter_external_market and mask24 is not None else market_df24.copy()
-    df25 = market_df25[mask25].copy() if can_filter_external_market and mask25 is not None else market_df25.copy()
+    df24 = brand_rows(market_df24, brand_name) if can_filter_external_market else market_df24.copy()
+    df25 = brand_rows(market_df25, brand_name) if can_filter_external_market else market_df25.copy()
 
     previous_by_asin = {
         row.asin: float(row.revenue or 0)
@@ -1874,7 +1892,7 @@ def calculate_brand_metrics(
         search_click_share = brand_analytics_signal.get("aggregate_click_share")
         search_purchase_share = brand_analytics_signal.get("aggregate_conversion_share")
         search_cart_add_share = brand_analytics_signal.get("aggregate_cart_add_share")
-        for term in (brand_analytics_signal.get("terms") or [])[:25]:
+        for term in brand_analytics_signal.get("terms") or []:
             if not (isinstance(term, dict) and term.get("search_term")):
                 continue
             top_clicked: list[dict[str, Any]] = []
@@ -1888,7 +1906,7 @@ def calculate_brand_metrics(
                         "product_title": entry.get("product_title"),
                         "click_share": entry.get("click_share"),
                         "conversion_share": entry.get("conversion_share"),
-                        "is_brand_asin": entry.get("asin") in asin_set_2025,
+                        "is_brand_asin": entry.get("is_brand_asin", entry.get("asin") in asin_set_2025),
                     }
                 )
             top_click_is_competitor = bool(top_clicked) and not top_clicked[0]["is_brand_asin"]
@@ -1896,9 +1914,12 @@ def calculate_brand_metrics(
                 terms_with_competitor_top_click = (terms_with_competitor_top_click or 0) + (
                     1 if top_click_is_competitor else 0
                 )
+            if len(brand_analytics_terms) >= 25:
+                continue
             brand_analytics_terms.append(
                 {
                     "search_term": term.get("search_term"),
+                    "department": term.get("department"),
                     "search_frequency_rank": term.get("search_frequency_rank"),
                     "top_clicked_asins": top_clicked,
                     "top_click_is_competitor": top_click_is_competitor if top_clicked else None,
@@ -2114,7 +2135,15 @@ def build_fallback_narrative(metrics: dict[str, Any], language: str = "en") -> d
     from app.services.brand_analysis.deck.format import real_category as _real_category
 
     it = str(language or "").lower().startswith("it")
-    fmtr = Formatter(language)
+    source = (metrics.get("prospect") or {}).get("source") or {}
+    fmtr = Formatter(language, source.get("currency") if source.get("kind") == HELIUM10_MODE else "EUR")
+    if source.get("scope") == "market":
+        market_name = source.get("market_name") or metrics["brand_name"]
+        value = fmtr.currency(metrics.get("total_revenue_2025"))
+        overview = (f"Nel mercato {market_name}, Helium 10 stima vendite per {value} nel 2025 per tutti i marchi."
+                    if it else f"Helium 10 estimates {value} in 2025 sales across all brands in the {market_name} market.")
+        return {"overview": overview, "strengths": [], "weaknesses": [], "approach_pillars": [], "roadmap": [],
+                "conclusions": {"current_situation": [overview], "strengths": [], "plan": [], "urgency": []}}
     brand = metrics["brand_name"]
     top_category = _real_category((metrics.get("revenue_by_subcategory") or [{}])[0].get("subcategory"))
     decline_subcat = _real_category((metrics.get("subcategory_with_largest_decline") or {}).get("subcategory"))
@@ -2355,7 +2384,8 @@ class BrandAnalysisNarrativeService:
         provenance: Optional[dict[str, Any]] = None,
         limitations: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
-        if not self.api_key:
+        source = (metrics.get("prospect") or {}).get("source") or {}
+        if not self.api_key or source.get("scope") == "market":
             return build_fallback_narrative(metrics, language)
 
         try:
@@ -2382,6 +2412,7 @@ Limitations and N/A reasons:
 {_prompt_json(limitations or {}, list_cap=8, str_cap=200)}
 
 Never convert search proxy metrics into revenue market share. Never infer historical Buy Box owner from a current snapshot. Never invent competitor revenue or market size.
+If prospect.source.scope is market, use the selected market as the subject. Its revenues and units cover all brands in that market, and brand ownership and brand-specific shares are unavailable.
 When market_analysis carries Brand Analytics search metrics (search_click_share, search_purchase_share, search_term_competitors), weave search visibility into the overview, strengths or weaknesses — especially terms where a competitor wins the top click.
 growth_projection_scenarios.basis tells you whether the scenario bands are derived from the brand's actual YoY history or are illustrative defaults; describe them accordingly and never call illustrative bands a forecast.
 
@@ -3545,18 +3576,17 @@ def process_brand_analysis_job(job_id: str) -> None:
                     from app.services.brand_analysis.prospect import build_prospect_metrics
 
                     rows_2024, rows_2025 = parsed_2024.rows, parsed_2025.rows
+                    source = {"kind": parsed_2025.source_name}
                     if parsed_2025.source_name == HELIUM10_MODE:
-                        # A Market Tracker 360 market can mix brands: keep the
-                        # analysed brand when it is there, else the whole market.
-                        rows_2024 = brand_rows(rows_2024, job.brand_name)
-                        rows_2025 = brand_rows(rows_2025, job.brand_name)
+                        details = adapter.describe()["details"]
+                        rows_2024, rows_2025, scope = mt360_brand_scope(
+                            parsed_2024, parsed_2025, job.brand_name, details.get("market_name")
+                        )
+                        source.update(details, scope=scope)
                     metrics["prospect"] = build_prospect_metrics(
                         rows_2024, rows_2025, brand_name=job.brand_name
                     )
-                    metrics["prospect"]["source"] = {
-                        "kind": parsed_2025.source_name,
-                        "market_name": (adapter.describe().get("details") or {}).get("market_name"),
-                    }
+                    metrics["prospect"]["source"] = source
                 completeness = assess_data_completeness(parsed_2024, parsed_2025)
                 metrics["data_completeness"] = completeness
                 metrics["capability_matrix"] = capability_matrix

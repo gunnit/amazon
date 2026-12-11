@@ -9,10 +9,11 @@ import logging
 import re
 import time
 from datetime import date, datetime, timedelta, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Optional, List, Dict, Any
 from urllib.parse import quote, unquote
 
+from app.core.amazon.catalog_metrics import catalog_fields, catalog_reference_price
 from app.core.amazon.aplus import summarize_aplus_documents
 
 try:
@@ -1158,17 +1159,28 @@ class SPAPIClient:
         return response.payload
 
     @with_throttle_retry(max_retries=3, base_delay=2.0)
+    def get_catalog_metrics_batch(self, asins: list[str]) -> dict[str, dict]:
+        """Amazon Catalog Items accepts up to 20 comma-separated ASINs per request."""
+        if not asins:
+            return {}
+        if len(asins) > 20:
+            raise ValueError("Catalog Items supports at most 20 identifiers")
+        requested = {asin for asin in asins if re.fullmatch(r"[A-Z0-9]{10}", asin)}
+        if not requested:
+            return {}
+        response = self._catalog_api().search_catalog_items(
+            identifiers=",".join(sorted(requested)), identifiersType="ASIN",
+            marketplaceIds=self.marketplace.marketplace_id, pageSize=20,
+            includedData="summaries,attributes,salesRanks,classifications",
+        )
+        return {row["asin"]: row for row in (response.payload or {}).get("items", [])
+                if isinstance(row, dict) and row.get("asin") in requested}
+
+    @with_throttle_retry(max_retries=3, base_delay=2.0)
     def get_competitive_pricing(self, asin: str) -> Optional[Decimal]:
         """Get competitive pricing for a product."""
         try:
             if self.is_vendor:
-                catalog_payload = self.get_catalog_item_details(asin)
-                if catalog_payload:
-                    return self._extract_catalog_price_amount(catalog_payload)
-                logger.debug(
-                    "Skipping pricing lookup for %s because Product Pricing API is seller-only",
-                    asin,
-                )
                 return None
 
             api = self._products_api()
@@ -1184,9 +1196,6 @@ class SPAPIClient:
             if price is not None:
                 return price
 
-            catalog_payload = self.get_catalog_item_details(asin)
-            if catalog_payload:
-                return self._extract_catalog_price_amount(catalog_payload)
             return None
         except SellingApiRequestThrottledException:
             raise
@@ -1194,9 +1203,6 @@ class SPAPIClient:
             raise
         except Exception as e:
             logger.warning(f"Failed to get competitive pricing for {asin}: {e}")
-            catalog_payload = self.get_catalog_item_details(asin)
-            if catalog_payload:
-                return self._extract_catalog_price_amount(catalog_payload)
             return None
 
     @staticmethod
@@ -1335,87 +1341,54 @@ class SPAPIClient:
 
         return prices
 
-    def _extract_price_amount(self, payload: Any) -> Optional[Decimal]:
-        """Extract a representative price from Product Pricing payloads."""
-        candidates: List[Decimal] = []
-
-        def add_amount(container: Optional[Dict[str, Any]]):
-            if not isinstance(container, dict):
-                return
-            amount = container.get("Amount")
-            if amount is None:
-                return
+    @staticmethod
+    def _extract_price_amount(payload: Any) -> Optional[Decimal]:
+        """New consumer offer, preferring the featured offer's delivered price."""
+        def amount(money):
+            if not isinstance(money, dict):
+                return None
             try:
-                candidates.append(Decimal(str(amount)))
-            except Exception:
-                return
+                value = Decimal(str(money.get("Amount")))
+            except InvalidOperation:
+                return None
+            return value if value.is_finite() and value >= 0 else None
 
-        def add_price_node(node: Any):
-            if not isinstance(node, dict):
-                return
+        def prices(rows):
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                condition = row.get("condition") or row.get("Condition") or "New"
+                if str(condition).lower() != "new" or str(row.get("CompetitivePriceId", "1")) != "1":
+                    continue
+                if str(row.get("offerType") or row.get("OfferType") or "B2C").upper() == "B2B":
+                    continue
+                price = row.get("Price") or row
+                if not isinstance(price, dict):
+                    continue
+                value = amount(price.get("LandedPrice"))
+                if value is None:
+                    value = amount(price.get("ListingPrice"))
+                    if value is not None:
+                        value += amount(price.get("Shipping")) or Decimal(0)
+                if value is not None and value > 0:
+                    yield value
 
-            # Prefer landed price when present, then listing/buying price.
-            add_amount(node.get("LandedPrice"))
-            add_amount(node.get("ListingPrice"))
-            add_amount(node.get("BuyingPrice"))
-            add_amount(node.get("price"))
-
-            price_node = node.get("Price")
-            if isinstance(price_node, dict):
-                add_amount(price_node.get("LandedPrice"))
-                add_amount(price_node.get("ListingPrice"))
-                if price_node.get("Amount") is not None:
-                    add_amount({"Amount": price_node.get("Amount")})
-
-            shipping = node.get("Shipping")
-            listing = node.get("ListingPrice")
-            if isinstance(listing, dict) and isinstance(shipping, dict):
-                listing_amount = listing.get("Amount")
-                shipping_amount = shipping.get("Amount")
-                if listing_amount is not None and shipping_amount is not None:
-                    try:
-                        candidates.append(
-                            Decimal(str(listing_amount)) + Decimal(str(shipping_amount))
-                        )
-                    except Exception:
-                        pass
-
-        def walk(node: Any):
-            if isinstance(node, list):
-                for item in node:
-                    walk(item)
-                return
-            if not isinstance(node, dict):
-                return
-
-            add_price_node(node)
-
-            for key in (
-                "CompetitivePrices",
-                "LowestPrices",
-                "BuyBoxPrices",
-                "Offers",
-                "price",
-                "Price",
-            ):
-                value = node.get(key)
+        for entry in payload if isinstance(payload, list) else [payload]:
+            if not isinstance(entry, dict):
+                continue
+            body = entry.get("payload") or entry
+            if not isinstance(body, dict):
+                continue
+            summary = body.get("Summary") or {}
+            offers = body.get("Offers") or []
+            competitive = (body.get("Product") or body).get("CompetitivePricing") or {}
+            winners = [o for o in offers if isinstance(o, dict) and o.get("IsBuyBoxWinner") is True]
+            for group in (summary.get("BuyBoxPrices") or [], winners, competitive.get("CompetitivePrices") or [],
+                          summary.get("LowestPrices") or [], offers):
+                value = min(prices(group), default=None)
                 if value is not None:
-                    walk(value)
-
-            product = node.get("Product")
-            if isinstance(product, dict):
-                walk(product)
-
-            competitive = node.get("CompetitivePricing")
-            if isinstance(competitive, dict):
-                walk(competitive)
-
-            summary = node.get("Summary")
-            if isinstance(summary, dict):
-                walk(summary)
-
-        walk(payload)
-        return candidates[0] if candidates else None
+                    return value
+        return None
 
     @staticmethod
     def _extract_offer_snapshot(payload: Any) -> Dict[str, Any]:
@@ -1445,46 +1418,31 @@ class SPAPIClient:
         for offer in offers:
             if not isinstance(offer, dict):
                 continue
-            if offer.get("IsBuyBoxWinner") or offer.get("isBuyBoxWinner"):
+            if offer.get("IsBuyBoxWinner") is True or offer.get("isBuyBoxWinner") is True:
                 buy_box_offer = offer
                 break
-        if buy_box_offer is None and offers:
-            buy_box_offer = offers[0] if isinstance(offers[0], dict) else None
 
         if buy_box_offer:
             seller = (
                 buy_box_offer.get("SellerId")
                 or buy_box_offer.get("sellerId")
-                or buy_box_offer.get("SellerSKU")
-                or buy_box_offer.get("sellerSku")
             )
-            ships_from = buy_box_offer.get("ShipsFrom") if isinstance(buy_box_offer.get("ShipsFrom"), dict) else {}
             seller_name = (
                 buy_box_offer.get("SellerName")
                 or buy_box_offer.get("sellerName")
-                or ships_from.get("Country")
             )
             fulfillment_channel = (
                 buy_box_offer.get("FulfillmentChannel")
                 or buy_box_offer.get("fulfillmentChannel")
-                or buy_box_offer.get("SubCondition")
-                or buy_box_offer.get("subCondition")
             )
-            is_fba = None
-            if fulfillment_channel:
-                normalized = str(fulfillment_channel).upper()
-                is_fba = "AMAZON" in normalized or normalized == "AFN"
-            price = None
-            price_candidates: List[Decimal] = []
-            for key in ("LandedPrice", "ListingPrice", "BuyingPrice"):
-                node = buy_box_offer.get(key)
-                if isinstance(node, dict) and node.get("Amount") is not None:
-                    try:
-                        price_candidates.append(Decimal(str(node.get("Amount"))))
-                    except Exception:
-                        pass
-            if price_candidates:
-                price = price_candidates[0]
+            is_fba = buy_box_offer.get("IsFulfilledByAmazon")
+            if not isinstance(is_fba, bool):
+                is_fba = None
+                if fulfillment_channel:
+                    channel = str(fulfillment_channel).upper()
+                    if channel in {"AMAZON", "AFN", "MERCHANT", "MFN"}:
+                        is_fba = channel in {"AMAZON", "AFN"}
+            price = SPAPIClient._extract_price_amount({"Offers": [buy_box_offer]})
 
             snapshot.update(
                 {
@@ -1628,62 +1586,7 @@ class SPAPIClient:
 
     def _extract_catalog_price_amount(self, payload: Any) -> Optional[Decimal]:
         """Extract a representative price from Catalog Items attributes."""
-        candidates: List[Decimal] = []
-
-        def add_candidate(raw_value: Any):
-            if raw_value is None:
-                return
-
-            normalized = raw_value
-            if isinstance(raw_value, str):
-                normalized = raw_value.strip()
-                if not normalized:
-                    return
-                if normalized.count(",") == 1 and normalized.count(".") == 0:
-                    normalized = normalized.replace(",", ".")
-                if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", normalized):
-                    return
-
-            try:
-                amount = Decimal(str(normalized))
-            except Exception:
-                return
-
-            if not amount.is_finite() or amount <= 0:
-                return
-            candidates.append(amount)
-
-        def walk(node: Any, *, price_context: bool = False):
-            if isinstance(node, list):
-                for item in node:
-                    walk(item, price_context=price_context)
-                return
-
-            if isinstance(node, dict):
-                if price_context:
-                    add_candidate(node.get("value_with_tax"))
-                    add_candidate(node.get("value"))
-                    add_candidate(node.get("amount"))
-                    add_candidate(node.get("Amount"))
-
-                for key, value in node.items():
-                    normalized_key = str(key).lower().replace("-", "_")
-                    walk(value, price_context=price_context or ("price" in normalized_key))
-                return
-
-        if isinstance(payload, dict):
-            attributes = payload.get("attributes")
-            if isinstance(attributes, dict):
-                # Prefer the explicit list price (MSRP) over whatever other
-                # price-shaped attribute the generic walk happens to hit
-                # first — attribute order in the payload is not meaningful.
-                for key in ("list_price", "listPrice"):
-                    walk(attributes.get(key), price_context=True)
-                    if candidates:
-                        return candidates[0]
-
-        walk(payload)
-        return candidates[0] if candidates else None
+        return catalog_reference_price(payload or {}, self.marketplace.marketplace_id)
 
     @with_throttle_retry(max_retries=3, base_delay=3.0)
     def search_competitor_asins(
@@ -1712,28 +1615,16 @@ class SPAPIClient:
                 if asin == source_asin:
                     continue  # skip the source product
 
-                summaries = item.get("summaries", [])
-                summary = summaries[0] if summaries else {}
-                brand = summary.get("brand", "")
+                fields = catalog_fields(item, self.marketplace.marketplace_id)
+                brand = fields["brand"]
 
                 # Optionally skip same-brand products
                 if source_brand and brand and brand.lower() == source_brand.lower():
                     continue
 
-                bsr = None
-                for rank_list in item.get("salesRanks", []):
-                    for rank in rank_list.get("ranks", []):
-                        if rank.get("link") is None:
-                            bsr = rank.get("value")
-                            break
-                    if bsr is not None:
-                        break
-
                 result = {
                     "asin": asin,
-                    "title": summary.get("itemName"),
-                    "brand": brand or None,
-                    "bsr": bsr,
+                    **fields,
                     "classifications": item.get("classifications", []),
                     "salesRanks": item.get("salesRanks", []),
                 }
@@ -1741,7 +1632,9 @@ class SPAPIClient:
 
             # Rank by sales signal before truncating: keyword relevance order
             # returns lookalike titles; BSR order returns actual competitors.
-            results.sort(key=lambda r: r["bsr"] if r["bsr"] is not None else float("inf"))
+            departments = {r["bsr_category"] for r in results if r["bsr"] is not None}
+            if len(departments) == 1 and None not in departments:
+                results.sort(key=lambda r: r["bsr"] if r["bsr"] is not None else float("inf"))
             results = results[:max_results]
 
             logger.info(
@@ -1805,34 +1698,10 @@ class SPAPIClient:
                         continue
                     seen_asins.add(asin)
 
-                    summaries = item.get("summaries", [])
-                    summary = summaries[0] if summaries else {}
-
-                    # Extract BSR
-                    bsr = None
-                    sales_ranks = item.get("salesRanks", [])
-                    for rank_list in sales_ranks:
-                        for rank in rank_list.get("ranks", []):
-                            if rank.get("link") is None:
-                                bsr = rank.get("value")
-                                break
-                        if bsr is not None:
-                            break
-
-                    # Extract category
-                    category = None
-                    classifications = item.get("classifications", [])
-                    if classifications:
-                        category = classifications[0].get("displayName")
-
-                    price = self._extract_catalog_price_amount(item)
                     result = {
                         "asin": asin,
-                        "title": summary.get("itemName"),
-                        "brand": summary.get("brand") or None,
-                        "category": category,
-                        "price": float(price) if price is not None else None,
-                        "bsr": bsr,
+                        **catalog_fields(item, self.marketplace.marketplace_id),
+                        "price": None,  # Current offer prices come from Product Pricing.
                     }
                     results.append(result)
 
@@ -1936,7 +1805,7 @@ class SPAPIClient:
         settles with a few days of lag, so the caller must exclude the most
         recent unsettled days.
 
-        distributorView selects MANUFACTURING (ordered / sell-in, the default) or
+        distributorView selects MANUFACTURING (customer orders, the default) or
         SOURCING (shipped / sell-through, matches Vendor Central "Ricavi spediti")."""
         report_data = self.request_and_download_report(
             report_type="GET_VENDOR_SALES_REPORT",
@@ -2013,7 +1882,7 @@ class SPAPIClient:
         *,
         report_period: str = "WEEK",
         keep_asins: Optional[set] = None,
-        max_terms: int = 1000,
+        max_terms: Optional[int] = 1000,
     ) -> Dict[str, Any]:
         """Fetch the Brand Analytics Search Terms report (brand-owner only).
 
@@ -2032,20 +1901,32 @@ class SPAPIClient:
         The window must match ``report_period``: WEEK windows align to whole
         Amazon reporting weeks; the caller is responsible for passing an aligned
         range or Amazon returns FATAL."""
-        import tempfile
-
         document_meta = self._request_report_document_meta(
             report_type="GET_BRAND_ANALYTICS_SEARCH_TERMS_REPORT",
             start_date=start_date,
             end_date=end_date,
             report_options={"reportPeriod": report_period},
         )
+        return self.read_brand_search_document(document_meta, start_date, end_date, report_period, keep_asins, max_terms)
+
+    def read_brand_search_document(self, document_meta, start_date, end_date, report_period, keep_asins, max_terms):
+        """Check the provider's report scope before parsing a new or previously completed document."""
+        import ijson
+        import tempfile
+
         with tempfile.TemporaryFile("w+b") as fh:
             size = self._stream_report_document_to_file(document_meta, fh)
             logger.info(
                 "Brand Analytics search terms document streamed: %.1f MB", size / 1e6
             )
             fh.seek(0)
+            spec = next(ijson.items(fh, "reportSpecification"), {})
+            if (spec.get("marketplaceIds") != [self.marketplace.marketplace_id]
+                    or spec.get("reportType") != "GET_BRAND_ANALYTICS_SEARCH_TERMS_REPORT"
+                    or (spec.get("reportOptions") or {}).get("reportPeriod") != report_period
+                    or str(spec.get("dataStartTime"))[:10] != start_date.isoformat()
+                    or str(spec.get("dataEndTime"))[:10] != end_date.isoformat()):
+                raise AmazonAPIError("Search Terms report scope does not match the request", error_code="INVALID_SEARCH_TERMS_REPORT")
             return self._parse_brand_analytics_search_terms_stream(
                 fh, keep_asins=keep_asins, max_terms=max_terms
             )
@@ -2056,7 +1937,7 @@ class SPAPIClient:
         fh,
         *,
         keep_asins: Optional[set] = None,
-        max_terms: int = 1000,
+        max_terms: Optional[int] = 1000,
     ) -> Dict[str, Any]:
         """Incrementally parse a search-terms report document from a file.
 
@@ -2064,45 +1945,79 @@ class SPAPIClient:
         ``terms_scanned``; memory stays constant regardless of document size."""
         import ijson
 
-        keep = {str(a).upper() for a in keep_asins} if keep_asins else None
-        terms: List[Dict[str, Any]] = []
-        click_shares: List[float] = []
-        conversion_shares: List[float] = []
-        scanned = 0
+        fh.seek(0)
+        paths = {"dataByDepartmentAndSearchTerm", "dataByAsin", "searchTerms"}
+        prefix = next((p for p, event, _ in ijson.parse(fh) if event == "start_array" and p in paths), None)
+        if prefix is None:
+            raise AmazonAPIError("Search Terms report has no rows collection", error_code="INVALID_SEARCH_TERMS_REPORT")
 
-        for prefix in (
-            "dataByDepartmentAndSearchTerm.item",
-            "dataByAsin.item",
-            "searchTerms.item",
-        ):
+        def records():
             fh.seek(0)
-            for record in ijson.items(fh, prefix):
-                scanned += 1
-                parsed = cls._parse_search_term_record(record)
-                if not parsed:
-                    continue
-                if keep is not None and not (
-                    {entry["asin"] for entry in parsed["top_clicked_asins"]} & keep
-                ):
-                    continue
-                for entry in parsed["top_clicked_asins"]:
-                    if entry["click_share"] is not None:
-                        click_shares.append(entry["click_share"])
-                    if entry["conversion_share"] is not None:
-                        conversion_shares.append(entry["conversion_share"])
-                if len(terms) < max_terms:
-                    terms.append(parsed)
-            if scanned:
-                break
+            return ijson.items(fh, f"{prefix}.item")
 
-        return {
-            "source": "brand_analytics_search_terms",
-            "term_count": len(terms),
-            "terms_scanned": scanned,
-            "terms": terms,
-            "aggregate_click_share": cls._mean_share(click_shares),
-            "aggregate_conversion_share": cls._mean_share(conversion_shares),
-        }
+        return cls._group_search_terms(records, keep_asins, max_terms)
+
+    @classmethod
+    def _group_search_terms(cls, records, keep_asins, max_terms):
+        # Amazon emits one row per clicked ASIN. Its rows need not be adjacent.
+        # First identify the small owned set, then collect all its peers without
+        # materializing the marketplace-wide report.
+        keep = None if keep_asins is None else {str(asin).upper() for asin in keep_asins}
+        groups = {}
+        scanned = 0
+        def key(row):
+            return (cls._normalize_text_label(row.get("departmentName")), cls._normalize_text_label(row.get("searchTerm") or row.get("search_term")))
+
+        for row in records():
+            scanned += 1
+            if not isinstance(row, dict):
+                continue
+            if keep is not None:
+                flat_asin = row.get("clickedAsin")
+                if flat_asin:
+                    if str(flat_asin).upper() not in keep:
+                        continue
+                elif not any(str(row.get(f"clickedAsin{i}") or row.get(f"#{i}ClickedItemAsin") or "").upper() in keep
+                             for i in (1, 2, 3)):
+                    continue
+            elif max_terms is not None and len(groups) >= max_terms:
+                break
+            group_key = key(row)
+            if group_key[1]:
+                groups[group_key] = {}
+
+        for row in records():
+            if not isinstance(row, dict):
+                continue
+            group = groups.get(key(row))
+            if group is None:
+                continue
+            parsed = cls._parse_search_term_record(row)
+            if parsed and parsed["top_clicked_asins"]:
+                if not group:
+                    group.update(parsed, top_clicked_asins={})
+                for entry in parsed["top_clicked_asins"]:
+                    if keep is not None:
+                        entry["is_brand_asin"] = entry["asin"] in keep
+                    group["top_clicked_asins"][entry["rank"]] = entry
+
+        totals = {"click_share": [], "conversion_share": []}
+        terms = []
+        for group in groups.values():
+            if not group:
+                continue
+            clicked = group["top_clicked_asins"]
+            group["top_clicked_asins"] = [clicked[rank] for rank in sorted(clicked)]
+            own = [entry for entry in clicked.values() if keep is None or entry["asin"] in keep]
+            for field, values in totals.items():
+                if own and all(entry[field] is not None for entry in own):
+                    values.append(sum(entry[field] for entry in own))
+            terms.append(group)
+        terms.sort(key=lambda t: (t["search_frequency_rank"] or float("inf"), t["department"] or "", t["search_term"]))
+        terms = terms[:max_terms]
+        return {"source": "brand_analytics_search_terms", "terms_scanned": scanned, "term_count": len(terms),
+                "terms": terms, "aggregate_click_share": cls._mean_share(totals["click_share"]),
+                "aggregate_conversion_share": cls._mean_share(totals["conversion_share"])}
 
     @with_throttle_retry(max_retries=3, base_delay=2.0)
     def get_brand_analytics_market_basket(
@@ -2135,27 +2050,7 @@ class SPAPIClient:
             or payload.get("searchTerms")
             or []
         )
-        terms: List[Dict[str, Any]] = []
-        click_shares: List[float] = []
-        conversion_shares: List[float] = []
-        for record in records:
-            parsed = cls._parse_search_term_record(record)
-            if not parsed:
-                continue
-            for entry in parsed["top_clicked_asins"]:
-                if entry["click_share"] is not None:
-                    click_shares.append(entry["click_share"])
-                if entry["conversion_share"] is not None:
-                    conversion_shares.append(entry["conversion_share"])
-            terms.append(parsed)
-
-        return {
-            "source": "brand_analytics_search_terms",
-            "term_count": len(terms),
-            "terms": terms,
-            "aggregate_click_share": cls._mean_share(click_shares),
-            "aggregate_conversion_share": cls._mean_share(conversion_shares),
-        }
+        return cls._group_search_terms(lambda: iter(records), None, None)
 
     @classmethod
     def _parse_search_term_record(cls, record: Any) -> Optional[Dict[str, Any]]:
@@ -2168,6 +2063,13 @@ class SPAPIClient:
         if not term:
             return None
         top_asins: List[Dict[str, Any]] = []
+        flat = cls._normalize_asin(record.get("clickedAsin"))
+        if flat:
+            rank = cls._parse_int(record.get("clickShareRank"))
+            if rank and rank > 0:
+                top_asins.append({"rank": rank, "asin": flat, "product_title": cls._normalize_text_label(record.get("clickedItemName")),
+                                  "click_share": cls._coerce_share(record.get("clickShare")),
+                                  "conversion_share": cls._coerce_share(record.get("conversionShare"))})
         for slot in (1, 2, 3):
             asin = cls._normalize_asin(record.get(f"clickedAsin{slot}") or record.get(f"#{slot}ClickedItemAsin"))
             if not asin:
@@ -2180,10 +2082,10 @@ class SPAPIClient:
                         record.get(f"clickedItemName{slot}") or record.get(f"#{slot}ProductTitle")
                     ),
                     "click_share": cls._coerce_share(
-                        record.get(f"clickShare{slot}") or record.get(f"#{slot}ClickShare")
+                        record.get(f"clickShare{slot}", record.get(f"#{slot}ClickShare"))
                     ),
                     "conversion_share": cls._coerce_share(
-                        record.get(f"conversionShare{slot}") or record.get(f"#{slot}ConversionShare")
+                        record.get(f"conversionShare{slot}", record.get(f"#{slot}ConversionShare"))
                     ),
                 }
             )

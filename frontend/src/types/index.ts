@@ -292,19 +292,20 @@ export interface DashboardKPIs {
   accounts_synced: number
   period_start: string
   period_end: string
-  currency: string
+  currency: string | null
+  missing_retail_marketplaces?: string[]
   ads_data_from?: string | null
   ads_data_until?: string | null
 }
 
 export interface TodayMetrics {
   as_of: string
-  revenue: number
+  revenue: number | null
   units: number
   orders: number
   currency: string | null
   last_order_at: string | null
-  yesterday_revenue: number
+  yesterday_revenue: number | null
   yesterday_units: number
   yesterday_orders: number
 }
@@ -349,6 +350,7 @@ export interface ComparisonDailyPoint {
 }
 
 export interface ComparisonResponse {
+  currency?: string | null
   preset: 'mom' | 'qoq' | 'yoy' | null
   category: string | null
   period_1: ComparisonPeriod
@@ -391,6 +393,8 @@ export interface AdsVsOrganicAsinBreakdownItem {
 }
 
 export interface AdsVsOrganicResponse {
+  currency: string | null
+  currencies: string[]
   summary: AdsVsOrganicSummary
   time_series: AdsVsOrganicTimeSeriesPoint[]
   asin_breakdown: AdsVsOrganicAsinBreakdownItem[] | null
@@ -412,16 +416,17 @@ export interface AdsVsOrganicResponse {
 export interface TopPerformerData {
   asin: string
   title: string | null
-  total_revenue: number
+  total_revenue: string | number | null
   total_units: number
-  total_orders: number
-  ad_spend: number
+  total_orders: number | null
+  ad_spend: number | null
   ad_sales: number | null
   acos: number | null
   roas: number | null
 }
 
 export interface TopPerformersResponse {
+  currency: string | null
   by_revenue: TopPerformerData[]
   by_units: TopPerformerData[]
   by_growth: TopPerformerData[]
@@ -433,14 +438,14 @@ export interface PerProductPerformanceItem {
   sku: string | null
   total_units: number
   estimated_units?: number
-  estimated_revenue?: number | string
-  total_revenue: string | number
+  estimated_revenue?: number | string | null
+  total_revenue: string | number | null
   total_orders: number | null
   avg_price: string | number | null
   current_bsr: number | null
   bsr_change: number | null
-  revenue_share: number
-  ad_spend: number
+  revenue_share: number | null
+  ad_spend: number | null
   ad_sales: number | null
   acos: number | null
   roas: number | null
@@ -456,6 +461,7 @@ export interface PerProductPerformanceItem {
 }
 
 export interface PaginatedProductPerformance {
+  currency: string | null
   items: PerProductPerformanceItem[]
   total: number
   offset: number
@@ -617,11 +623,13 @@ export interface SalesData {
   date: string
   asin: string
   sku: string | null
-  units_ordered: number
-  units_ordered_b2b: number
-  ordered_product_sales: number
-  ordered_product_sales_b2b: number
-  total_order_items: number
+  units_ordered: number | null
+  units_ordered_b2b: number | null
+  ordered_product_sales: number | null
+  ordered_product_sales_b2b: number | null
+  total_order_items: number | null
+  shipped_revenue?: number | null
+  shipped_units?: number | null
   currency: string
 }
 
@@ -630,7 +638,7 @@ export interface SalesAggregated {
   date: string
   total_units: number
   total_sales: number
-  total_orders: number
+  total_orders: number | null
   currency: string
 }
 
@@ -660,6 +668,10 @@ export interface AdvertisingMetricsItem {
   impressions: number
   clicks: number
   cost: number | string
+  currency: string
+  attributed_sales: number | string | null
+  attributed_units: number | null
+  attributed_orders: number | null
   attributed_sales_7d: number | string
   attributed_units_ordered_7d: number
   ctr: number | string | null
@@ -669,6 +681,7 @@ export interface AdvertisingMetricsItem {
 }
 
 export interface CampaignInsight {
+  currency: string
   account_id: string
   campaign_id: string
   campaign_name: string
@@ -678,9 +691,9 @@ export interface CampaignInsight {
   sales: number
   impressions: number
   clicks: number
-  roas: number
-  acos: number
-  ctr: number
+  roas: number | null
+  acos: number | null
+  ctr: number | null
 }
 
 export interface CampaignMetrics {
@@ -721,13 +734,16 @@ export interface AdvertisingRecommendation {
 }
 
 export interface AdvertisingInsights {
-  total_spend: number
-  total_sales: number
+  coverage: "none" | "partial" | "full"
+  currency: string | null
+  currencies: string[]
+  total_spend: number | null
+  total_sales: number | null
   total_impressions: number
   total_clicks: number
-  overall_roas: number
-  overall_acos: number
-  overall_ctr: number
+  overall_roas: number | null
+  overall_acos: number | null
+  overall_ctr: number | null
   top_campaigns: CampaignInsight[]
   underperforming_campaigns: CampaignInsight[]
   campaigns: CampaignInsight[]
@@ -832,6 +848,7 @@ export interface GoogleSheetsSyncRun {
 
 // Product types
 export interface Product {
+  source?: string | null
   id: string
   account_id: string
   account_type?: AccountType | null
@@ -936,6 +953,7 @@ export interface CompetitorHistoryResponse {
 
 // Market Research types
 export interface ProductSnapshot {
+  bsr_category?: string | null
   asin: string
   title: string | null
   brand: string | null
@@ -1017,6 +1035,7 @@ export interface ComparisonMatrixResponse {
 
 // Market Tracker 360 types
 export interface MarketSearchResult {
+  bsr_category?: string | null
   asin: string
   title: string | null
   brand: string | null

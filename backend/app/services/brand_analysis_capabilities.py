@@ -279,11 +279,31 @@ async def detect_brand_analysis_capabilities(
         )
         result.capabilities["sales_and_traffic_available"] = True
 
-    probe(
-        "brand_analytics_available",
-        lambda: reports_get("GET_BRAND_ANALYTICS_SEARCH_TERMS_REPORT"),
-        role_name="Brand Analytics",
-    )
+    def completed_search_terms():
+        from datetime import date
+        from app.services.brand_analytics_ingest_service import resolve_last_settled_ba_week
+
+        payload = client._reports_api().get_reports(
+            reportTypes=["GET_BRAND_ANALYTICS_SEARCH_TERMS_REPORT"], marketplaceIds=[marketplace_id],
+            processingStatuses=["DONE"], pageSize=100,
+        ).payload
+        _, settled = resolve_last_settled_ba_week()
+        for report in payload.get("reports") or []:
+            if (report.get("processingStatus") != "DONE" or not report.get("reportDocumentId")
+                    or marketplace_id not in (report.get("marketplaceIds") or [])):
+                continue
+            try:
+                start = date.fromisoformat(report["dataStartTime"][:10])
+                end = date.fromisoformat(report["dataEndTime"][:10])
+            except (KeyError, ValueError, TypeError):
+                continue
+            if start.weekday() == 6 and end == start + timedelta(days=6) and end <= settled:
+                result.raw_diagnostics["brand_analytics_report_evidence"] = "completed_week"
+                return {"week_start": start.isoformat(), "week_end": end.isoformat()}
+        result.raw_diagnostics["brand_analytics_report_evidence"] = "unconfirmed"
+        raise ValueError("No completed weekly Search Terms report for this marketplace")
+
+    probe("brand_analytics_available", completed_search_terms, role_name="Brand Analytics")
     probe(
         "settlement_reports_available",
         lambda: reports_get("GET_V2_SETTLEMENT_REPORT_DATA_FLAT_FILE"),

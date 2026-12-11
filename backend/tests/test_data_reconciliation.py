@@ -154,17 +154,29 @@ class FakeDb:
         return _FakeResult()
 
 
-def test_vendor_sales_fallback_warning_constants_are_exposed():
-    assert DATA_EXTRACTION_MODULE.VENDOR_SALES_FALLBACK_WARNING == "VENDOR_SALES_FROM_PO_FALLBACK"
-    assert "estimated" in DATA_EXTRACTION_MODULE.VENDOR_SALES_FALLBACK_MESSAGE.lower()
+@pytest.mark.asyncio
+async def test_vendor_marketplace_mismatch_skips_purchase_orders_and_preserves_history(monkeypatch):
+    service = DATA_EXTRACTION_MODULE.DataExtractionService(FakeDb())
+    failure = DATA_EXTRACTION_MODULE.AmazonAPIError(
+        "The requested marketplaceId did not match the marketplace associated with the selling partner account: OTHER."
+    )
+    failure.error_code = "REPORT_FATAL"
+    client = SimpleNamespace(
+        get_vendor_sales_report=lambda *_: (_ for _ in ()).throw(failure),
+        get_vendor_purchase_orders=lambda *_: pytest.fail("Purchase orders belong to the other marketplace"),
+    )
+    monkeypatch.setattr(service, "_create_sp_api_client", lambda *_: client)
+    count = await service.sync_vendor_sales_data(
+        SimpleNamespace(id=uuid4(), account_name="Vendor Demo"),
+        start_date=date(2025, 3, 1), end_date=date(2025, 3, 31),
+    )
+    assert count == 0
+    assert not service.db.executed
+    assert service.vendor_sales_marketplace_mismatch
 
 
 @pytest.mark.asyncio
-async def test_vendor_sales_sets_fallback_flag_when_diagnostic_unavailable(monkeypatch):
-    """When the Vendor Sales Diagnostic report fails, the service must flag the
-    PO fallback so sync_account can surface a warning. Without this, dashboards
-    would silently treat purchase-order netCost as Vendor Central shipped revenue.
-    """
+async def test_vendor_sales_preserves_retail_history_when_only_purchase_orders_exist(monkeypatch):
     db = FakeDb()
     service = DATA_EXTRACTION_MODULE.DataExtractionService(db)
     upserted = []
@@ -204,22 +216,16 @@ async def test_vendor_sales_sets_fallback_flag_when_diagnostic_unavailable(monke
         end_date=date(2025, 3, 31),
     )
 
-    assert count >= 1
-    assert service.vendor_sales_used_po_fallback is True
-    # Daily-total sentinel must still be written so the dashboard renders,
-    # but only via the warning-decorated fallback path.
-    sentinels = [row for row in upserted if row["asin"] == DATA_EXTRACTION_MODULE.DAILY_TOTAL_ASIN]
-    assert sentinels, "Expected at least one DAILY_TOTAL sentinel row from fallback"
+    assert count == 0
+    assert not upserted
+    assert service.vendor_sales_months_skipped == 3
 
 
 @pytest.mark.asyncio
-async def test_vendor_sales_clears_fallback_flag_when_diagnostic_succeeds(monkeypatch):
-    """A successful diagnostic-report sync must clear the previous fallback warning,
-    otherwise stale fallback warnings could persist after the underlying issue heals.
-    """
+async def test_vendor_sales_clears_marketplace_warning_when_diagnostic_succeeds(monkeypatch):
     db = FakeDb()
     service = DATA_EXTRACTION_MODULE.DataExtractionService(db)
-    service.vendor_sales_used_po_fallback = True  # simulate stale state
+    service.vendor_sales_marketplace_mismatch = True
 
     fake_client = SimpleNamespace(
         get_vendor_sales_report=lambda _start, _end, distributor_view="MANUFACTURING": {
@@ -254,7 +260,7 @@ async def test_vendor_sales_clears_fallback_flag_when_diagnostic_succeeds(monkey
         end_date=date(2025, 3, 31),
     )
 
-    assert service.vendor_sales_used_po_fallback is False
+    assert not service.vendor_sales_marketplace_mismatch
 
 
 # ---------------------------------------------------------------------------

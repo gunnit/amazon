@@ -89,3 +89,117 @@ async def test_daily_report_replaces_estimates_and_survives_order_refresh():
             assert (page.exact_seller_accounts, page.reported_seller_days) == (0, 2)
     finally:
         await engine.dispose()
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(not os.getenv("TEST_DATABASE_URL"), reason="requires PostgreSQL")
+async def test_performance_currency_scope_and_top_rankings():
+    from app.api.v1.analytics import get_per_product_performance, get_top_performers
+    from app.models.product import Product
+    from app.models.sales_data import SellerAsinPeriod
+    from datetime import datetime, timezone
+
+    engine = create_async_engine(os.environ["TEST_DATABASE_URL"])
+    try:
+        async with async_sessionmaker(engine, expire_on_commit=False)() as db:
+            tag = uuid4().hex
+            org = Organization(name=tag, slug=tag)
+            db.add(org)
+            await db.flush()
+            accounts = [AmazonAccount(organization_id=org.id, account_type=AccountType.SELLER,
+                        account_name=f"{tag}-{code}", marketplace_id=code, marketplace_country=code)
+                        for code in ("GB", "US")]
+            db.add_all(accounts)
+            await db.flush()
+            day = date(2026, 11, 12)
+            first, second = "B0EXAMPLE1", "B0EXAMPLE2"
+            for account, currency, rank in zip(accounts, ["GBP", "USD"], [40, 90]):
+                db.add(Product(account_id=account.id, asin=first, current_bsr=rank))
+                db.add(SalesData(account_id=account.id, date=day, asin=first, units_ordered=1,
+                                 ordered_product_sales=999, currency=currency))
+                db.add(SellerAsinPeriod(account_id=account.id, start_date=day, end_date=day,
+                       captured_at=datetime.now(timezone.utc), metrics={
+                           first: {"units": 6, "orders": 3, "revenue": "18", "currency": currency},
+                           second: {"units": 2, "orders": 1, "revenue": "40", "currency": currency},
+                       }))
+            await db.flush()
+            async def page(account_ids):
+                return await get_per_product_performance(None, org, db, day, day, account_ids,
+                                                         0, 50, "revenue", "desc", None, None)
+            solo = await page([accounts[0].id])
+            assert solo.currency == "GBP"
+            assert [(r.asin, r.total_revenue) for r in solo.items] == [(second, 40), (first, 18)]
+            assert solo.items[1].current_bsr == 40
+            solo_top = await get_top_performers(None, org, db, day, day, [accounts[0].id], 1)
+            assert solo_top.by_revenue[0].asin == second
+            assert solo_top.by_units[0].asin == first
+            assert solo_top.by_revenue[0].revenue_share == pytest.approx(40 / 58 * 100)
+            ids = [a.id for a in accounts]
+            mixed = await page(ids)
+            assert mixed.currency is None
+            row = next(item for item in mixed.items if item.asin == first)
+            assert (row.total_units, row.total_orders) == (12, 6)
+            assert all(value is None for value in (row.total_revenue, row.avg_price, row.estimated_revenue,
+                                                   row.revenue_share, row.ad_spend, row.ad_sales, row.current_bsr))
+            mixed_top = await get_top_performers(None, org, db, day, day, ids, 1)
+            assert mixed_top.by_revenue == []
+            assert (mixed_top.by_units[0].asin, mixed_top.by_units[0].total_units) == (first, 12)
+    finally:
+        await engine.dispose()
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(not os.getenv("TEST_DATABASE_URL"), reason="requires PostgreSQL")
+async def test_two_vendor_views_replace_only_valid_source_days():
+    from datetime import timedelta
+
+    engine = create_async_engine(os.environ["TEST_DATABASE_URL"])
+    try:
+        async with async_sessionmaker(engine, expire_on_commit=False)() as db:
+            tag = uuid4().hex
+            org = Organization(name=tag, slug=tag)
+            db.add(org)
+            await db.flush()
+            account = AmazonAccount(organization_id=org.id, account_type=AccountType.VENDOR,
+                account_name=tag, marketplace_id="synthetic", marketplace_country="GB")
+            db.add(account)
+            await db.flush()
+            days = [date(2026, 3, 5) + timedelta(days=n) for n in range(4)]
+            asin = "B0EXAMPLE1"
+            for day in days:
+                for key in [asin, DAILY_TOTAL_ASIN]:
+                    db.add(SalesData(account_id=account.id, date=day, asin=key, units_ordered=11,
+                           ordered_product_sales=110, shipped_revenue=90, shipped_units=9, shipped_cogs=45, currency="GBP"))
+            await db.flush()
+
+            def entry(day):
+                def money(value):
+                    return {"amount": value, "currencyCode": "GBP"}
+                return {"startDate": day.isoformat(), "endDate": day.isoformat(), "orderedRevenue": money(120),
+                        "orderedUnits": 12, "shippedRevenue": money(140), "shippedUnits": 14,
+                        "shippedCogs": money(70), "customerReturns": 0}
+
+            def fetch(start, end, distributor_view="MANUFACTURING"):
+                all_rows = [entry(day) for day in days]
+                valid_days = (0, 3) if distributor_view == "MANUFACTURING" else (1, 3)
+                details = [dict(all_rows[i], asin=asin) for i in valid_days]
+                if distributor_view == "MANUFACTURING":
+                    details[0]["orderedUnits"] = 11
+                    details[0]["orderedRevenue"] = {"amount": 110, "currencyCode": "GBP"}
+                    details.append(dict(details[0], asin="B0NEWASIN1", orderedUnits=1,
+                                        orderedRevenue={"amount": 10, "currencyCode": "GBP"}))
+                return {"reportSpecification": {"marketplaceIds": [account.marketplace_id],
+                        "reportOptions": {"distributorView": distributor_view, "reportPeriod": "DAY"}},
+                        "salesAggregate": all_rows, "salesByAsin": details}
+
+            svc = DataExtractionService(db)
+            svc._create_sp_api_client = lambda *_: SimpleNamespace(get_vendor_sales_report=fetch)
+            for _ in range(2):
+                await svc.sync_vendor_sales_data(account, None, days[0], days[2])
+            rows = (await db.execute(select(SalesData.asin, SalesData.date, SalesData.ordered_product_sales,
+                            SalesData.shipped_revenue).where(SalesData.account_id == account.id))).all()
+            by_row = {(r.asin, r.date): (r.ordered_product_sales, r.shipped_revenue) for r in rows}
+            assert [by_row.get((asin, day)) for day in days] == [(110, 90), (110, 140), (110, 90), (110, 90)]
+            assert [by_row.get((DAILY_TOTAL_ASIN, day)) for day in days] == [(120, 90), (110, 140), (110, 90), (110, 90)]
+            assert by_row[("B0NEWASIN1", days[0])] == (10, 0)
+            assert svc.vendor_sales_months_skipped == 1
+    finally:
+        await engine.dispose()

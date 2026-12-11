@@ -1,4 +1,5 @@
-import { formatCurrency, formatNumber } from '@/lib/utils'
+import { createContext } from 'react'
+import { formatCurrency, formatNumber, marketCurrency } from '@/lib/utils'
 
 export interface PricedItem {
   asin: string
@@ -22,6 +23,15 @@ export interface MetricBearer {
 const SENTINEL_MIN_OCCURRENCES = 3
 const SENTINEL_MIN_SHARE = 0.3
 const SENTINEL_MIN_VALUE = 1000
+
+type RankedItem = { bsr: number | null; bsr_category?: string | null }
+
+export function comparableRanks<T extends RankedItem>(items: T[], department?: string | null): T[] {
+  const ranked = items.filter(item => item.bsr != null)
+  if (department) return ranked.filter(item => item.bsr_category === department)
+  const categories = new Set(ranked.map(item => item.bsr_category))
+  return categories.size === 1 && ranked[0]?.bsr_category ? ranked : []
+}
 
 function sentinelPrices(items: PricedItem[]): Set<number> {
   const counts = new Map<number, number>()
@@ -67,14 +77,12 @@ export function isUsablePrice(price: number | null | undefined, items: PricedIte
   return !sentinelPrices(items).has(price)
 }
 
-export function formatEur(value: number | null | undefined): string {
-  if (value == null || !Number.isFinite(value)) return '—'
-  return formatCurrency(value)
-}
+export const ResearchMarketplace = createContext<string | null>(null)
 
-export function formatEurCompact(value: number | null | undefined): string {
+export function formatMarketPrice(value: number | null | undefined, market?: string | null): string {
   if (value == null || !Number.isFinite(value)) return '—'
-  return formatCurrency(Math.round(value))
+  const currency = marketCurrency(market)
+  return currency ? formatCurrency(value, currency) : formatNumber(value)
 }
 
 export function formatBsr(value: number | null | undefined): string {

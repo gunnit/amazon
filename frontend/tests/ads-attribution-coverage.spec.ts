@@ -51,6 +51,7 @@ for (const { ads, retail, priorAds, priorRetail, start, end } of cases) {
           expect(url.searchParams.get('date_from')).toBe(start)
           expect(url.searchParams.get('date_to')).toBe(end)
           return route.fulfill({ json: {
+            currency: 'EUR', currencies: ['EUR'],
             summary: {
               total_sales: metric(1000), ad_spend: metric(75), ad_sales: metric(adSales), organic_sales: metric(1000 - adSales),
               ad_share_pct: metric(adSales / 10), organic_share_pct: metric(100 - adSales / 10),

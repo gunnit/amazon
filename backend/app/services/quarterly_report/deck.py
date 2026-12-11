@@ -52,7 +52,6 @@ COPY: dict[str, dict[str, str]] = {
         "gap_tacos_zero_revenue": "TACOS non calcolabile: ricavi pari a zero",
         "gap_return_rate_zero_units": "Tasso di reso non calcolabile: unità vendute pari a zero",
         "gap_quarter_in_progress": "{quarter} non è ancora concluso: dati fino al {today}",
-        "gap_currency": "Importi di {countries} in valuta locale, sommati senza conversione in euro",
         "gap_catalogue_empty": "Nessuno stato del semaforo registrato per questo perimetro",
         "gap_search_terms_vendor": "Termini di ricerca Brand Analytics non disponibili per gli account vendor",
         "gap_search_terms_empty": "Nessun termine di ricerca Brand Analytics registrato",
@@ -128,7 +127,7 @@ COPY: dict[str, dict[str, str]] = {
         "presentation_filtered": "Selezione di prodotti filtrata",
         "presentation_coverage_unavailable": "Copertura Retail e Ads non disponibile per questo periodo.",
         "presentation_observed_ads": "Nei report Ads disponibili, spesa {spend} e vendite attribuite {sales}.",
-        "presentation_currency": "Gli importi dei paesi con valuta diversa dall'euro sono sommati in valuta locale.",
+        "presentation_currency": "Per visualizzare gli importi, seleziona marketplace con la stessa valuta.",
         "presentation_anomalies_total": "Totale",
         "cover_countries": "Paesi: {countries}",
         "cover_brand": "Brand: {brand}",
@@ -226,7 +225,6 @@ COPY: dict[str, dict[str, str]] = {
         "gap_tacos_zero_revenue": "TACOS cannot be computed: zero revenue",
         "gap_return_rate_zero_units": "Return rate cannot be computed: zero units sold",
         "gap_quarter_in_progress": "{quarter} is not over yet: data up to {today}",
-        "gap_currency": "Amounts for {countries} are in local currency, summed without conversion to euro",
         "gap_catalogue_empty": "No listing traffic light recorded for this scope",
         "gap_search_terms_vendor": "Brand Analytics search terms are not available for vendor accounts",
         "gap_search_terms_empty": "No Brand Analytics search term recorded",
@@ -297,7 +295,7 @@ COPY: dict[str, dict[str, str]] = {
         "presentation_filtered": "Filtered product selection",
         "presentation_coverage_unavailable": "Retail and Ads coverage is unavailable for this period.",
         "presentation_observed_ads": "Available Ads reports show {spend} in spend and {sales} in attributed sales.",
-        "presentation_currency": "Amounts for non-euro markets are summed in local currency.",
+        "presentation_currency": "Select marketplaces with the same currency to view monetary figures.",
         "presentation_anomalies_total": "Total",
         "cover_countries": "Countries: {countries}",
         "cover_brand": "Brand: {brand}",
@@ -388,7 +386,7 @@ def t(language: str, key: str, **values) -> str:
 def format_value(fmt: Formatter, unit: str, value: Optional[float]) -> str:
     if value is None:
         return EMPTY
-    if unit == "EUR":
+    if unit == fmt.currency_code:
         return fmt.currency(value)
     if unit == "x":
         return f"{fmt.number(value, 2)}x"
@@ -677,7 +675,7 @@ def _search_terms(deck, ctx: _Context) -> None:
         numbered = list(enumerate(rows, start=1))
         for chunk in _chunks(numbered):
             slide = _content_slide(deck, ctx.t("terms_title"), subtitle)
-            table = [[str(i), truncate(term["term"], 50), fmt.integer(term.get("rank")),
+            table = [[str(i), truncate(" · ".join(filter(None, [term["term"], term.get("department")])), 50), fmt.integer(term.get("rank")),
                       term.get("top_asin") or EMPTY, _share(fmt, term.get("top_click_share")),
                       _share(fmt, term.get("own_click_share"))] for i, term in chunk]
             deck.table(slide, DeckTheme.MARGIN, _TOP, headers, table, [0.5, 5.3, 1.6, 2.0, 1.5, 1.7])
@@ -764,7 +762,7 @@ def build_quarterly_deck(data: "QuarterData", insights: list["Insight"]) -> byte
     ctx = _Context(
         data=data,
         insights=list(insights),
-        fmt=Formatter(scope.language),
+        fmt=Formatter(scope.language, data.currency_code),
         current=quarter_label(scope.year, scope.quarter),
         previous=quarter_label(prev_year, prev_q),
         last_year=quarter_label(scope.year - 1, scope.quarter),

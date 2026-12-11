@@ -46,6 +46,16 @@ One important note: almost none of these errors delete data or disconnect the ac
 
 **What to do.** Go back into the Amazon Ads configuration and select the advertising profile **from the same marketplace** as the account (for example the Italy profile for an Italy account). Without that choice, campaign data cannot come through.
 
+## Vendor access belongs to another marketplace
+
+Open Vendor Central with the account used to authorize the connection. Select the affected country and check that you can download both Sales and Inventory in Retail Analytics. If the country or reports are missing, ask your Vendor Central administrator to enable access for that country.
+
+In Inthezon, open **Accounts**, choose **Reconnect SP-API** on that country's row and approve with the verified Vendor Central account. Repeat for each affected country. The next sync checks the reports again. Amazon Ads uses its own profile.
+
+## Incomplete Vendor sales report
+
+Amazon supplied only part of the requested Retail data. The next sync requests missing dates again. A purchase order measures what Amazon bought from the vendor. Retail sales measure what customers bought on Amazon.
+
 ## The technical detail
 
 Under many errors there is an expandable **Technical detail** entry, showing the original message received from Amazon.

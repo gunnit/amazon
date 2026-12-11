@@ -16,6 +16,7 @@ class MarketSearchSeedSnapshot(BaseModel):
     category: Optional[str] = None
     price: Optional[float] = None
     bsr: Optional[int] = None
+    bsr_category: Optional[str] = None
     review_count: Optional[int] = None
     rating: Optional[float] = None
     price_unreliable: Optional[bool] = None
@@ -47,6 +48,7 @@ class ProductSnapshot(BaseModel):
     category: Optional[str] = None
     price: Optional[float] = None
     bsr: Optional[int] = None
+    bsr_category: Optional[str] = None
     review_count: Optional[int] = None
     rating: Optional[float] = None
     main_image: Optional[str] = None
@@ -167,6 +169,7 @@ class MarketSearchResult(BaseModel):
     category: Optional[str] = None
     price: Optional[float] = None
     bsr: Optional[int] = None
+    bsr_category: Optional[str] = None
     review_count: Optional[int] = None
     rating: Optional[float] = None
     estimated_monthly_sales: Optional[int] = None

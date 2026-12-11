@@ -46,6 +46,16 @@ Nota importante: quasi tutti questi errori **non** cancellano dati e **non** sco
 
 **Cosa fare.** Rientra nella configurazione di Amazon Ads e seleziona il profilo pubblicitario **dello stesso mercato** dell'account (per esempio il profilo Italia per un account Italia). Senza questa scelta i dati delle campagne non possono arrivare.
 
+## Accesso Vendor associato a un altro marketplace
+
+Accedi a Vendor Central con l’utenza usata per autorizzare il collegamento. Seleziona il paese interessato e verifica di poter scaricare entrambi i report **Vendite** e **Inventario** in Retail Analytics. Se manca il paese o un report, chiedi all’amministratore Vendor Central di abilitare l’accesso per quel paese.
+
+In Inthezon apri **Account**, scegli **Ricollega SP-API** sulla riga del paese e approva con l’utenza verificata. Ripeti per ogni paese interessato. La sincronizzazione successiva verifica di nuovo i report. Amazon Ads usa un profilo separato.
+
+## Report vendite Vendor incompleto
+
+Amazon ha fornito solo una parte dei dati Retail richiesti. La sincronizzazione successiva richiede di nuovo le date mancanti. Gli ordini di acquisto misurano quanto Amazon compra dal fornitore. Le vendite Retail misurano gli acquisti dei clienti su Amazon.
+
 ## Il dettaglio tecnico
 
 Sotto molti errori trovi una voce espandibile **Dettaglio tecnico**, che mostra il messaggio originale ricevuto da Amazon.

@@ -1,7 +1,9 @@
+import { useContext } from 'react'
+import { comparableRanks } from '@/lib/market-research'
 import { TrendingDown, TrendingUp, Minus } from 'lucide-react'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { useTranslation } from '@/i18n'
-import { formatEur, isUsablePrice, usablePrices } from '@/lib/market-research'
+import { ResearchMarketplace, formatMarketPrice, isUsablePrice, usablePrices } from '@/lib/market-research'
 import type { ProductSnapshot, CompetitorSnapshot } from '@/types'
 
 interface MarketPositionSummaryProps {
@@ -64,24 +66,25 @@ export default function MarketPositionSummary({
   product,
   competitors,
 }: MarketPositionSummaryProps) {
+  const marketplace = useContext(ResearchMarketplace)
   const { t } = useTranslation()
 
   const competitorPrices = usablePrices(competitors)
   const avgPrice = competitorPrices.length > 0
     ? competitorPrices.reduce((sum, value) => sum + value, 0) / competitorPrices.length
     : null
-  const avgBsr = average(competitors.map((item) => item.bsr))
+  const avgBsr = product.bsr_category ? average(comparableRanks(competitors, product.bsr_category).map((item) => item.bsr)) : null
   const avgReviews = average(competitors.map((item) => item.review_count))
   const avgRating = average(competitors.map((item) => item.rating))
 
   // Only compare the product's price against the cohort when it is itself a
   // trustworthy value; otherwise we'd anchor the gap on a sentinel price.
-  const productPriceUsable = isUsablePrice(product.price, [product, ...competitors])
+  const productPriceUsable = !product.price_unreliable && isUsablePrice(product.price, [product, ...competitors])
 
   const metrics: MetricSummary[] = [
     {
       label: t('marketResearch.price'),
-      value: product.price != null ? formatEur(product.price) : '—',
+      value: productPriceUsable ? formatMarketPrice(product.price, marketplace) : '—',
       ...describeMetric(productPriceUsable ? product.price : null, avgPrice, true, t),
     },
     {

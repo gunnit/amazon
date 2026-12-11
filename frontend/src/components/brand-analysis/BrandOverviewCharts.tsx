@@ -32,14 +32,12 @@ function asNumber(value: unknown): number | null {
   return typeof value === 'number' && Number.isFinite(value) ? value : null
 }
 
-function eur(value: number): string {
-  return `€${value.toLocaleString(undefined, { maximumFractionDigits: 0 })}`
-}
-
-function eurCompact(value: number): string {
-  if (Math.abs(value) >= 1_000_000) return `€${(value / 1_000_000).toFixed(1)}M`
-  if (Math.abs(value) >= 1_000) return `€${Math.round(value / 1_000)}k`
-  return `€${Math.round(value)}`
+function money(value: number, currency: string | null, compact = false): string {
+  if (!currency) return '—'
+  return value.toLocaleString(undefined, {
+    style: 'currency', currency, currencyDisplay: currency === 'EUR' ? 'symbol' : 'code',
+    notation: compact ? 'compact' : 'standard', maximumFractionDigits: compact ? 1 : 0,
+  })
 }
 
 // Shared chart shell so every card reads the same (title + framed plot area).
@@ -69,9 +67,11 @@ function EmptyChartCard({ title, note }: { title: string; note: string }) {
 export function RevenueYoYChart({
   revenue2024,
   revenue2025,
+  currency = 'EUR',
 }: {
   revenue2024: unknown
   revenue2025: unknown
+  currency?: string | null
 }) {
   const { t } = useTranslation()
   const title = t('brandAnalysis.chart.revenueYoY')
@@ -84,7 +84,7 @@ export function RevenueYoYChart({
     { label: '2025', value: curr },
   ].filter((p): p is { label: string; value: number } => p.value != null)
 
-  if (points.length < 2 || points.every((p) => p.value === 0)) {
+  if (!currency || points.length < 2 || points.every((p) => p.value === 0)) {
     return <EmptyChartCard title={title} note={t('brandAnalysis.chart.empty.revenue')} />
   }
 
@@ -98,12 +98,12 @@ export function RevenueYoYChart({
             tickLine={false}
             axisLine={false}
             width={48}
-            tickFormatter={(v: number) => eurCompact(v)}
+            tickFormatter={(v: number) => money(v, currency, true)}
           />
           <Tooltip
             cursor={{ fill: 'hsl(var(--muted) / 0.4)' }}
             contentStyle={tooltipStyle}
-            formatter={(value: number) => [eur(value), t('brandAnalysis.label.revenue')]}
+            formatter={(value: number) => [money(value, currency), t('brandAnalysis.label.revenue')]}
           />
           <Bar dataKey="value" radius={[4, 4, 0, 0]} maxBarSize={72} fill={BAR_V_FILL} />
         </BarChart>
@@ -196,7 +196,7 @@ interface TopAsin {
   revenue_2025?: number | null
 }
 
-export function TopAsinsChart({ topAsins }: { topAsins: unknown }) {
+export function TopAsinsChart({ topAsins, currency = 'EUR' }: { topAsins: unknown; currency?: string | null }) {
   const { t } = useTranslation()
   const title = t('brandAnalysis.chart.topAsins')
 
@@ -211,7 +211,7 @@ export function TopAsinsChart({ topAsins }: { topAsins: unknown }) {
     )
     .slice(0, 5)
 
-  if (data.length < 2) {
+  if (!currency || data.length < 2) {
     return <EmptyChartCard title={title} note={t('brandAnalysis.chart.empty.topAsins')} />
   }
 
@@ -234,7 +234,7 @@ export function TopAsinsChart({ topAsins }: { topAsins: unknown }) {
             tick={{ fontSize: 11 }}
             tickLine={false}
             axisLine={false}
-            tickFormatter={(v: number) => eurCompact(v)}
+            tickFormatter={(v: number) => money(v, currency, true)}
           />
           <YAxis
             type="category"
@@ -248,7 +248,7 @@ export function TopAsinsChart({ topAsins }: { topAsins: unknown }) {
             cursor={{ fill: 'hsl(var(--muted) / 0.4)' }}
             contentStyle={tooltipStyle}
             formatter={(value: number, _name, entry) => [
-              eur(value),
+              money(value, currency),
               (entry?.payload as { asin?: string })?.asin || t('brandAnalysis.label.revenue2025'),
             ]}
           />
@@ -263,14 +263,17 @@ export function TopAsinsChart({ topAsins }: { topAsins: unknown }) {
 
 export function BrandOverviewCharts({
   metrics,
+  currency = 'EUR',
   className,
 }: {
   metrics: Record<string, unknown>
+  currency?: string | null
   className?: string
 }) {
   return (
     <div className={cn('grid gap-3 lg:grid-cols-2', className)}>
       <RevenueYoYChart
+        currency={currency}
         revenue2024={metrics.total_revenue_2024}
         revenue2025={metrics.total_revenue_2025}
       />
@@ -279,7 +282,7 @@ export function BrandOverviewCharts({
         inactiveAsins={metrics.inactive_asins_2025}
       />
       <div className="lg:col-span-2">
-        <TopAsinsChart topAsins={metrics.top_5_asins} />
+        <TopAsinsChart topAsins={metrics.top_5_asins} currency={currency} />
       </div>
     </div>
   )

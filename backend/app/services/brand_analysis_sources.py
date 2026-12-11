@@ -24,6 +24,7 @@ Legacy external-provider modes (``helium10_api`` & co.) are normalized to
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from typing import Any, Optional, Protocol
@@ -33,7 +34,8 @@ import pandas as pd
 from sqlalchemy import and_, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.amazon_account import AmazonAccount
+from sqlalchemy.orm import joinedload
+from app.models.amazon_account import AccountType, AmazonAccount
 from app.models.brand_analysis import AsinOfferSnapshot
 from app.models.product import Product
 from app.models.sales_data import SalesData
@@ -48,6 +50,13 @@ from app.services.brand_analysis_service import (
     parse_brand_export,
 )
 logger = logging.getLogger(__name__)
+
+
+def _seller_catalog_price(product):
+    if (getattr(getattr(product, "account", None), "account_type", None) == AccountType.SELLER
+            and product.is_active and product.current_price is not None):
+        return float(product.current_price)
+    return None
 
 
 class BrandDataSource(Protocol):
@@ -113,14 +122,9 @@ class AmazonAccountDataSource:
         scope_asins = await self._resolve_scope_asins()
         account_summary = await self._year_sales_summary(year)
 
-        units_expr = (
-            func.coalesce(func.sum(display_units_expr()), 0)
-            + func.coalesce(func.sum(SalesData.units_ordered_b2b), 0)
-        )
-        revenue_expr = (
-            func.coalesce(func.sum(display_revenue_expr()), 0)
-            + func.coalesce(func.sum(SalesData.ordered_product_sales_b2b), 0)
-        )
+        # Amazon Business orders are already included in the report's totals.
+        units_expr = func.sum(display_units_expr())
+        revenue_expr = func.sum(display_revenue_expr())
         stmt = (
             select(
                 SalesData.asin.label("asin"),
@@ -375,7 +379,7 @@ class AmazonAccountDataSource:
             return set()
 
         result = await self.db.execute(
-            select(Product).where(Product.account_id == self.account_id)
+            select(Product).options(joinedload(Product.account)).where(Product.account_id == self.account_id)
         )
         products = list(result.scalars().all())
         discovered: set[str] = set()
@@ -396,7 +400,7 @@ class AmazonAccountDataSource:
                         "brand": brand,
                         "category": getattr(product, "category", None),
                         "subcategory": getattr(product, "subcategory", None),
-                        "price": float(product.current_price) if getattr(product, "current_price", None) is not None else None,
+                        "price": _seller_catalog_price(product),
                         "bsr": int(product.current_bsr) if getattr(product, "current_bsr", None) is not None else None,
                         "review_count": int(product.review_count) if getattr(product, "review_count", None) is not None else None,
                         "rating": float(product.rating) if getattr(product, "rating", None) is not None else None,
@@ -570,7 +574,7 @@ class AmazonAccountDataSource:
     async def _fetch_catalog_from_local_products(self, asin: str) -> dict:
         """Use the locally synced products table before making SP-API calls."""
         result = await self.db.execute(
-            select(Product).where(
+            select(Product).options(joinedload(Product.account)).where(
                 Product.account_id == self.account_id,
                 Product.asin == asin,
             )
@@ -586,7 +590,7 @@ class AmazonAccountDataSource:
             "brand": product.brand,
             "category": product.category,
             "subcategory": product.subcategory,
-            "price": float(product.current_price) if product.current_price is not None else None,
+            "price": _seller_catalog_price(product),
             "bsr": int(product.current_bsr) if product.current_bsr is not None else None,
             "review_count": int(product.review_count) if product.review_count is not None else None,
             "rating": float(product.rating) if product.rating is not None else None,
@@ -705,12 +709,8 @@ class AmazonAccountDataSource:
             self.brand_analytics_error = "No SP-API client available for Brand Analytics."
             return None
 
-        # Brand Analytics search terms are WEEK-aligned. Use the most recent
-        # complete ISO week (Monday..Sunday) ending before today so Amazon does
-        # not FATAL on an incomplete current week.
-        today = date.today()
-        last_sunday = today - timedelta(days=today.isoweekday())
-        week_start = last_sunday - timedelta(days=6)
+        from app.services.brand_analytics_ingest_service import resolve_last_settled_ba_week
+        week_start, week_end = resolve_last_settled_ba_week()
         # Scope to the brand's ASINs: the marketplace-wide report is
         # stream-filtered in the client, and the aggregate click/conversion
         # shares then describe the brand's terms instead of the whole
@@ -718,13 +718,16 @@ class AmazonAccountDataSource:
         try:
             scope_asins = await self._resolve_scope_asins()
         except Exception:
-            scope_asins = None
+            scope_asins = set()
+        if not scope_asins:
+            self.brand_analytics_error = "No brand ASINs available to scope Amazon search shares."
+            return None
         try:
             signal = client.get_brand_analytics_search_terms(
                 week_start,
-                last_sunday,
+                week_end,
                 report_period="WEEK",
-                keep_asins=scope_asins or None,
+                keep_asins=scope_asins,
             )
         except Exception as exc:
             logger.info("Brand Analytics search-terms fetch unavailable: %s", exc)
@@ -735,7 +738,7 @@ class AmazonAccountDataSource:
         signal["period"] = {
             "report_period": "WEEK",
             "start_date": week_start.isoformat(),
-            "end_date": last_sunday.isoformat(),
+            "end_date": week_end.isoformat(),
         }
         self._brand_analytics_cache = signal
         return signal
@@ -888,6 +891,13 @@ def _clean_text(value: Any) -> Optional[str]:
 def mt360_row(item: dict) -> dict[str, Any]:
     """One MT360 product row in the parse_brand_export shape."""
     row: dict[str, Any] = {key: None for key in EXPORT_ROW_KEYS}
+    for key in ("totalRevenue", "totalSales"):
+        try:
+            amount = float(item[key])
+            if not math.isfinite(amount) or amount < 0:
+                raise ValueError
+        except (KeyError, ValueError, TypeError) as exc:
+            raise BrandAnalysisDataError(f"Helium 10 market product has missing or invalid {key}") from exc
     subcategories = [s for s in (item.get("subCategories") or []) if isinstance(s, dict)]
     first = subcategories[0] if subcategories else {}
     path = first.get("pathByName") or []
@@ -898,8 +908,8 @@ def mt360_row(item: dict) -> dict[str, Any]:
             "brand": _clean_text(item.get("brand")),
             "category": _clean_text(path[0]) if path else None,
             "subcategory": _clean_text(first.get("title")) or "Uncategorized",
-            "revenue": float(item.get("totalRevenue") or 0.0),
-            "units": float(item.get("totalSales") or 0.0),
+            "revenue": float(item["totalRevenue"]),
+            "units": float(item["totalSales"]),
             "price": _positive(item.get("price")),
             "rating": _positive(item.get("rating")),
             "reviews": _positive(item.get("reviews")),
@@ -997,11 +1007,14 @@ class Helium10MarketDataSource:
 
     def describe(self) -> dict:
         market = self.market or {}
+        from app.services.catalog_service import _CURRENCY_BY_MARKETPLACE
+        marketplace = str(market.get("marketplace") or "").upper()
         return {
             "name": self.source_name,
             "details": {
                 "market_id": self.market_id,
                 "market_name": market.get("name"),
-                "marketplace": market.get("marketplace"),
+                "marketplace": marketplace or None,
+                "currency": _CURRENCY_BY_MARKETPLACE.get(marketplace),
             },
         }

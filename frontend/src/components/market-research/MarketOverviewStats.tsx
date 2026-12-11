@@ -1,7 +1,9 @@
+import { useContext } from 'react'
+import { comparableRanks } from '@/lib/market-research'
 import { Package, Euro, BarChart3, Tag } from 'lucide-react'
 import { Card, CardContent } from '@/components/ui/card'
 import { useTranslation } from '@/i18n'
-import { formatEur, formatEurCompact, formatBsr, usablePrices } from '@/lib/market-research'
+import { ResearchMarketplace, formatMarketPrice, formatBsr, usablePrices } from '@/lib/market-research'
 import type { MarketSearchResult } from '@/types'
 
 interface MarketOverviewStatsProps {
@@ -9,10 +11,11 @@ interface MarketOverviewStatsProps {
 }
 
 export default function MarketOverviewStats({ results }: MarketOverviewStatsProps) {
+  const marketplace = useContext(ResearchMarketplace)
   const { t } = useTranslation()
 
   const prices = usablePrices(results)
-  const bsrs = results.map((r) => r.bsr).filter((b): b is number => b != null)
+  const bsrs = comparableRanks(results).map((r) => r.bsr!)
   const brands = new Set(results.map((r) => r.brand).filter(Boolean))
 
   const avgPrice = prices.length > 0 ? prices.reduce((a, b) => a + b, 0) / prices.length : null
@@ -30,8 +33,8 @@ export default function MarketOverviewStats({ results }: MarketOverviewStatsProp
     },
     {
       label: t('marketTracker.avgPrice'),
-      value: avgPrice != null ? formatEur(avgPrice) : t('marketResearch.noData'),
-      sub: minPrice != null && maxPrice != null ? `${formatEurCompact(minPrice)} - ${formatEurCompact(maxPrice)}` : undefined,
+      value: avgPrice != null ? formatMarketPrice(avgPrice, marketplace) : t('marketResearch.noData'),
+      sub: minPrice != null && maxPrice != null ? `${formatMarketPrice(Math.round(minPrice), marketplace)} - ${formatMarketPrice(Math.round(maxPrice), marketplace)}` : undefined,
       icon: Euro,
       color: 'text-emerald-600 dark:text-emerald-400',
       bg: 'bg-emerald-50 dark:bg-emerald-950/30',

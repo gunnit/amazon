@@ -84,7 +84,7 @@ function KPICard({
   className,
 }: {
   title: string
-  value: number
+  value: number | null
   change?: number | null
   trend?: 'up' | 'down' | 'stable'
   icon: React.ElementType
@@ -94,7 +94,7 @@ function KPICard({
   className?: string
 }) {
   const { t } = useTranslation()
-  const formattedValue =
+  const formattedValue = value == null ? '—' :
     format === 'currency'
       ? formatCurrency(value, currency)
       : format === 'percent'
@@ -621,9 +621,7 @@ export default function Dashboard() {
   const hasNoSalesData =
     !kpisError &&
     !!kpis &&
-    kpis.total_revenue.value === 0 &&
-    kpis.total_orders.value === 0 &&
-    kpis.total_units.value === 0
+    !kpis.total_revenue.is_available && !kpis.total_units.is_available
 
   // The previous window ends the day before period_start. When it predates ads
   // coverage entirely, the "+100%" deltas on ads KPIs are an artifact of the
@@ -854,7 +852,7 @@ export default function Dashboard() {
             </div>
             <div>
               <p className="text-xs text-muted-foreground">{t('dashboard.todayRevenue')}</p>
-              <p className="text-lg font-semibold">{formatCurrency(today.revenue, today.currency || currency)}</p>
+              <p className="text-lg font-semibold">{today.revenue != null && today.currency ? formatCurrency(today.revenue, today.currency) : '—'}</p>
             </div>
             <div>
               <p className="text-xs text-muted-foreground">{t('dashboard.todayOrders')}</p>
@@ -864,7 +862,7 @@ export default function Dashboard() {
               <p className="text-xs text-muted-foreground">{t('dashboard.todayUnits')}</p>
               <p className="text-lg font-semibold">{formatNumber(today.units)}</p>
             </div>
-            {today.yesterday_revenue > 0 && (
+            {today.revenue != null && today.yesterday_revenue != null && today.yesterday_revenue > 0 && (
               <div>
                 <p className="text-xs text-muted-foreground">{t('dashboard.todayVsYesterday')}</p>
                 <p
@@ -893,6 +891,12 @@ export default function Dashboard() {
         </Alert>
       ) : (
       <>
+      {!!kpis?.missing_retail_marketplaces?.length && (
+        <Alert variant="warning">
+          <AlertTriangle className="h-4 w-4" />
+          <AlertDescription>{t('dashboard.retailPermissions', { countries: kpis.missing_retail_marketplaces.join(', ') })}</AlertDescription>
+        </Alert>
+      )}
       {hasNoSalesData && (
         <div className="flex items-start gap-3 rounded-lg border border-border/60 bg-muted/30 px-4 py-3 text-sm">
           <Info className="mt-0.5 h-4 w-4 shrink-0 text-muted-foreground" />
@@ -905,7 +909,7 @@ export default function Dashboard() {
       <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-4">
         <KPICard
           title={t('dashboard.totalRevenue')}
-          value={kpis?.total_revenue.value || 0}
+          value={kpis?.total_revenue.is_available ? kpis.total_revenue.value : null}
           change={hasNoSalesData ? undefined : kpis?.total_revenue.change_percent}
           trend={hasNoSalesData ? undefined : kpis?.total_revenue.trend}
           icon={DollarSign}
@@ -916,14 +920,14 @@ export default function Dashboard() {
         />
         <KPICard
           title={t('dashboard.totalOrders')}
-          value={kpis?.total_orders.value || 0}
+          value={kpis?.total_orders.is_available ? kpis.total_orders.value : null}
           change={hasNoSalesData ? undefined : kpis?.total_orders.change_percent}
           trend={hasNoSalesData ? undefined : kpis?.total_orders.trend}
           icon={ShoppingCart}
         />
         <KPICard
           title={t('dashboard.unitsSold')}
-          value={kpis?.total_units.value || 0}
+          value={kpis?.total_units.is_available ? kpis.total_units.value : null}
           change={hasNoSalesData ? undefined : kpis?.total_units.change_percent}
           trend={hasNoSalesData ? undefined : kpis?.total_units.trend}
           icon={Package}
@@ -931,12 +935,14 @@ export default function Dashboard() {
       </div>
 
       {/* Advertising KPIs */}
-      {kpis?.roas?.is_available === false ? (
-        kpis.roas.unavailable_reason === 'no_ads_data_in_period' ? (
+      {kpis?.total_ad_spend?.is_available === false ? (
+        kpis.roas.unavailable_reason !== 'ads_not_connected' ? (
           <div className="flex items-start gap-3 rounded-lg border border-border/60 bg-muted/30 px-4 py-3 text-sm">
             <Info className="mt-0.5 h-4 w-4 shrink-0 text-muted-foreground" />
             <p className="text-muted-foreground">
-              {t('advertising.connectedNoData')}
+              {kpis.roas.unavailable_reason === 'mixed_currency' ? t('comparison.unavailable.mixed_currency')
+                : kpis.roas.unavailable_reason === 'no_ads_data_in_period' ? t('advertising.connectedNoData')
+                : t(`comparison.unavailable.${kpis.roas.unavailable_reason || 'missing_data_source'}`)}
               {kpis.ads_data_from &&
                 ` ${t('advertising.dataAvailableFrom', { date: formatLocalizedDate(kpis.ads_data_from, language) })}`}
             </p>
@@ -965,7 +971,7 @@ export default function Dashboard() {
           />
           <KPICard
             title="ROAS"
-            value={kpis?.roas.value || 0}
+            value={kpis?.roas.is_available ? kpis.roas.value : null}
             change={adsPrevPeriodCovered ? kpis?.roas.change_percent : undefined}
             trend={adsPrevPeriodCovered ? kpis?.roas.trend : undefined}
             icon={Target}
@@ -973,7 +979,7 @@ export default function Dashboard() {
           />
           <KPICard
             title="ACoS"
-            value={kpis?.acos.value || 0}
+            value={kpis?.acos.is_available ? kpis.acos.value : null}
             change={adsPrevPeriodCovered ? kpis?.acos.change_percent : undefined}
             trend={adsPrevPeriodCovered ? kpis?.acos.trend : undefined}
             icon={Megaphone}

@@ -689,12 +689,16 @@ async def export_to_excel(
             })
 
     if include_advertising:
+        from app.services.catalog_service import _marketplace_currency
+
         campaigns_query = select(AdvertisingCampaign.id).where(
             AdvertisingCampaign.account_id.in_(accounts_query)
         )
         ads_query = (
-            select(AdvertisingMetrics, AdvertisingCampaign.campaign_name, console_sales(AdvertisingMetrics).label("native_sales"))
-            .join(AdvertisingCampaign)
+            select(AdvertisingMetrics, AdvertisingCampaign.campaign_name, AmazonAccount.marketplace_country,
+                   console_sales(AdvertisingMetrics).label("native_sales"))
+            .join(AdvertisingCampaign, AdvertisingCampaign.id == AdvertisingMetrics.campaign_id)
+            .join(AmazonAccount, AmazonAccount.id == AdvertisingCampaign.account_id)
             .where(
                 AdvertisingMetrics.campaign_id.in_(campaigns_query),
                 AdvertisingMetrics.date >= start_date,
@@ -703,16 +707,17 @@ async def export_to_excel(
             .order_by(AdvertisingMetrics.date.desc())
         )
         result = await db.execute(ads_query)
-        for metric, campaign_name, native_sales in result.all():
+        for metric, campaign_name, country, native_sales in result.all():
             ads_rows.append({
                 "date": metric.date.isoformat(),
                 "campaign": campaign_name or "",
+                "currency": _marketplace_currency(country),
                 "impressions": metric.impressions,
                 "clicks": metric.clicks,
                 "cost": float(metric.cost),
                 "sales": float(native_sales or 0),
-                "roas": float(native_sales / metric.cost) if native_sales and metric.cost else 0.0,
-                "acos": float(metric.cost * 100 / native_sales) if metric.cost and native_sales else 0.0,
+                "roas": float(native_sales / metric.cost) if metric.cost and native_sales is not None else None,
+                "acos": float(metric.cost * 100 / native_sales) if native_sales else None,
             })
 
     renderer = ExcelTemplateRenderer(TEMPLATES["corporate"])
@@ -728,8 +733,11 @@ async def export_to_excel(
     if include_advertising:
         summary_rows.append({"metric": "Ad Impressions", "current_value": sum(r["impressions"] or 0 for r in ads_rows)})
         summary_rows.append({"metric": "Ad Clicks", "current_value": sum(r["clicks"] or 0 for r in ads_rows)})
-        summary_rows.append({"metric": "Ad Spend", "current_value": round(sum(r["cost"] for r in ads_rows), 2)})
-        summary_rows.append({"metric": "Ad Sales", "current_value": round(sum(r["sales"] for r in ads_rows), 2)})
+        for ad_currency in sorted({r["currency"] for r in ads_rows}):
+            currency_rows = [r for r in ads_rows if r["currency"] == ad_currency]
+            for label, key in [("Ad Spend", "cost"), ("Ad Sales", "sales")]:
+                summary_rows.append({"metric": f"{label} ({ad_currency})",
+                                     "current_value": round(sum(r[key] for r in currency_rows), 2)})
 
     ws_summary = wb.create_sheet(title="Summary")
     next_row = renderer.write_title_banner(
@@ -764,8 +772,8 @@ async def export_to_excel(
         renderer.write_data_sheet(
             ws_ads,
             ads_rows,
-            ["date", "campaign", "impressions", "clicks", "cost", "sales", "roas", "acos"],
-            ["Date", "Campaign", "Impressions", "Clicks", "Cost", "Sales", "ROAS", "ACoS"],
+            ["date", "campaign", "currency", "impressions", "clicks", "cost", "sales", "roas", "acos"],
+            ["Date", "Campaign", "Currency", "Impressions", "Clicks", "Cost", "Sales", "ROAS", "ACoS"],
         )
 
     output = io.BytesIO()
@@ -1050,10 +1058,10 @@ async def export_to_powerpoint(
         rows=[
             (
                 (r["campaign_name"] or r["campaign_id"])[:40],
-                money(r["spend"]),
-                money(r["attributed_sales"]),
-                format_ratio_eu(r["acos"], 1) + "%",
-                format_ratio_eu(r["roas"], 2),
+                format_money_eu(r["spend"], r.get("currency") or currency),
+                format_money_eu(r["attributed_sales"], r.get("currency") or currency),
+                format_ratio_eu(r["acos"], 1) + "%" if r["acos"] is not None else "—",
+                format_ratio_eu(r["roas"], 2) if r["roas"] is not None else "—",
             )
             for r in ads_rollup[:12]
         ],

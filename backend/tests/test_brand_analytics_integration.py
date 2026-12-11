@@ -1,6 +1,7 @@
 """Tests for the Brand Analytics fetch + metric wiring (P0-7 / P1-11)."""
 import asyncio
 import json
+import io
 from datetime import date
 from pathlib import Path
 import sys
@@ -62,6 +63,74 @@ def test_search_terms_parser_normalizes_asins_and_aggregates_shares():
     assert out["aggregate_conversion_share"] == pytest.approx((0.22 + 0.40) / 2, rel=1e-3)
 
 
+def test_official_one_row_per_clicked_asin_preserves_department_competitors_and_owned_zero():
+    def row(dept, asin, rank, click, purchase):
+        return dict(searchTerm="lamp", departmentName=dept, clickedAsin=asin, clickShareRank=rank,
+                    searchFrequencyRank=3, clickShare=click, conversionShare=purchase)
+    sample = [row("Home", "OTHER", 1, .6, .7), row("All", "OWN", 1, .2, None),
+              row("Home", "OWN", 2, .15, 0), row("Home", "OWN2", 3, .05, 0)]
+    raw = io.BytesIO(json.dumps({"dataByDepartmentAndSearchTerm": sample}).encode())
+    result = SPAPIClient._parse_brand_analytics_search_terms_stream(raw, keep_asins={"OWN", "OWN2"})
+    assert result["term_count"] == 2
+    by_dept = {t["department"]: t for t in result["terms"]}
+    assert [r["asin"] for r in by_dept["Home"]["top_clicked_asins"]] == ["OTHER", "OWN", "OWN2"]
+    assert result["aggregate_click_share"] == pytest.approx(.2)
+    assert result["aggregate_conversion_share"] == 0
+    assert by_dept["All"]["top_clicked_asins"][0]["conversion_share"] is None
+    assert by_dept["All"]["top_clicked_asins"][0]["is_brand_asin"] is True
+
+
+def test_search_visibility_counts_competitors_beyond_the_displayed_samples():
+    terms = [dict(search_term=f"sample {n}", department="Home", top_clicked_asins=[
+        dict(asin="OLD", is_brand_asin=n == 0, rank=1)]) for n in range(30)]
+    metrics = calculate_brand_metrics(_export(2024), _export(2025, {"terms": terms, "term_count": 30}), brand_name="Example")
+    assert metrics["market_analysis"]["terms_with_competitor_top_click"] == 29
+    assert metrics["market_analysis"]["search_term_competitors"][0]["department"] == "Home"
+
+
+def test_on_demand_uses_settled_amazon_week_and_never_uses_an_unscoped_marketplace():
+    from app.services.brand_analytics_ingest_service import resolve_last_settled_ba_week
+    from unittest.mock import AsyncMock, Mock
+
+    adapter = _adapter(brand_analytics_available=True)
+    provider = Mock()
+    provider.get_brand_analytics_search_terms.return_value = {"terms": []}
+    adapter._build_sp_api_client = AsyncMock(return_value=provider)
+    adapter._resolve_scope_asins = AsyncMock(return_value={"OWN"})
+    signal = _run(adapter._fetch_brand_analytics())
+    assert provider.get_brand_analytics_search_terms.call_args.args == resolve_last_settled_ba_week()
+    assert signal["period"]["start_date"] == resolve_last_settled_ba_week()[0].isoformat()
+    empty = _adapter(brand_analytics_available=True)
+    empty._build_sp_api_client = AsyncMock(return_value=provider)
+    empty._resolve_scope_asins = AsyncMock(return_value=set())
+    assert _run(empty._fetch_brand_analytics()) is None
+    assert provider.get_brand_analytics_search_terms.call_count == 1
+
+
+def test_missing_click_share_is_unavailable_in_quarterly_data():
+    from app.services.quarterly_report.data import _shape_search_terms
+    r = SimpleNamespace(top_clicked=[{"rank": 1, "asin": "OWN", "click_share": None}],
+                        account_id="one", search_term="lamp", department="Home", search_frequency_rank=2,
+                        week_start=date(2026, 6, 7), week_end=date(2026, 6, 13))
+    result = _shape_search_terms([r], {"one": "IT"}, {"one": {"OWN"}})
+    assert result[0]["own_click_share"] is None
+
+
+def test_brand_deck_formats_amazon_fraction_as_percentage_once():
+    from app.services.brand_analysis.deck.format import Formatter
+    fmt = Formatter("en")
+    assert fmt.fraction(.0771) == "7.7%"
+    assert fmt.fraction(0.0) == "0.0%"
+    assert fmt.fraction(None) == "—"
+
+
+def test_search_term_identity_includes_amazon_department():
+    from app.models.brand_search_term import BrandSearchTerm
+    constraint = next(c for c in BrandSearchTerm.__table__.constraints
+                      if c.name and c.name.startswith("uq_brand_search_terms"))
+    assert "department" in constraint.columns
+
+
 def test_market_basket_parser_collects_copurchased_asins():
     payload = {
         "dataByAsin": [
@@ -79,8 +148,10 @@ def test_market_basket_parser_collects_copurchased_asins():
     assert basket["purchased_with"][0]["asin"] == "B200"
 
 
-def test_get_brand_analytics_search_terms_streams_document():
+@pytest.mark.parametrize("market,accepted", [("EXAMPLE", True), ("OTHER", False)])
+def test_get_brand_analytics_search_terms_streams_document(market, accepted):
     client = SPAPIClient.__new__(SPAPIClient)
+    client.marketplace = SimpleNamespace(marketplace_id="EXAMPLE")
     captured = {}
 
     def fake_meta(report_type, start_date, end_date, report_options=None):
@@ -91,6 +162,9 @@ def test_get_brand_analytics_search_terms_streams_document():
     def fake_stream(document_meta, fh):
         payload = json.dumps(
             {
+                "reportSpecification": {"marketplaceIds": [market], "reportType": "GET_BRAND_ANALYTICS_SEARCH_TERMS_REPORT",
+                                        "reportOptions": {"reportPeriod": "WEEK"}, "dataStartTime": "2026-05-31",
+                                        "dataEndTime": "2026-06-06"},
                 "dataByDepartmentAndSearchTerm": [
                     {"searchTerm": "widget", "clickedAsin1": "B1", "clickShare1": "0.5"}
                 ]
@@ -101,9 +175,13 @@ def test_get_brand_analytics_search_terms_streams_document():
 
     client._request_report_document_meta = fake_meta  # type: ignore[assignment]
     client._stream_report_document_to_file = fake_stream  # type: ignore[assignment]
-    out = client.get_brand_analytics_search_terms(
-        date(2026, 6, 1), date(2026, 6, 7), report_period="WEEK"
-    )
+    args = date(2026, 5, 31), date(2026, 6, 6)
+    if not accepted:
+        from app.core.amazon.sp_api_client import AmazonAPIError
+        with pytest.raises(AmazonAPIError, match="scope"):
+            client.get_brand_analytics_search_terms(*args)
+        return
+    out = client.get_brand_analytics_search_terms(*args)
     assert captured["report_type"] == "GET_BRAND_ANALYTICS_SEARCH_TERMS_REPORT"
     assert captured["report_options"] == {"reportPeriod": "WEEK"}
     assert out["term_count"] == 1
@@ -138,6 +216,7 @@ def _adapter(brand_analytics_available: bool) -> AmazonAccountDataSource:
         db=SimpleNamespace(),
         account_id=uuid4(),
         organization_id=uuid4(),
+        asin_list=["B001"],
         brand_analytics_available=brand_analytics_available,
     )
 

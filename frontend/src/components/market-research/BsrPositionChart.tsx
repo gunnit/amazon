@@ -1,3 +1,5 @@
+import { useContext } from 'react'
+import { comparableRanks } from '@/lib/market-research'
 import {
   ScatterChart,
   Scatter,
@@ -11,7 +13,7 @@ import {
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { CHART_PRIMARY } from '@/lib/chart-theme'
 import { useTranslation } from '@/i18n'
-import { formatEur, formatEurCompact, isUsablePrice } from '@/lib/market-research'
+import { ResearchMarketplace, formatMarketPrice, isUsablePrice } from '@/lib/market-research'
 import type { MarketSearchResult } from '@/types'
 
 interface BsrPositionChartProps {
@@ -36,6 +38,7 @@ function CustomTooltip({
   payload?: Array<{ payload: DataPoint }>
   priceLabel: string
 }) {
+  const marketplace = useContext(ResearchMarketplace)
   if (!active || !payload || payload.length === 0) return null
 
   const data = payload[0].payload
@@ -44,7 +47,7 @@ function CustomTooltip({
       <p className="text-xs font-mono mb-0.5">{data.asin}</p>
       <p className="text-xs text-muted-foreground truncate max-w-[200px]">{data.title}</p>
       <div className="flex gap-3 mt-1 text-xs">
-        <span>{priceLabel}: <strong>{formatEur(data.price)}</strong></span>
+        <span>{priceLabel}: <strong>{formatMarketPrice(data.price, marketplace)}</strong></span>
         <span>BSR: <strong>{data.bsr.toLocaleString()}</strong></span>
       </div>
     </div>
@@ -52,11 +55,13 @@ function CustomTooltip({
 }
 
 export default function BsrPositionChart({ results, referenceAsin }: BsrPositionChartProps) {
+  const marketplace = useContext(ResearchMarketplace)
   const { t } = useTranslation()
   const priceLabel = t('marketResearch.price')
 
-  const data: DataPoint[] = results
-    .filter((r) => r.bsr != null && isUsablePrice(r.price, results))
+  const department = results.find(item => item.asin === referenceAsin)?.bsr_category
+  const data: DataPoint[] = comparableRanks(results, department)
+    .filter((r) => r.bsr != null && !r.price_unreliable && isUsablePrice(r.price, results))
     .map((r) => ({
       price: r.price!,
       bsr: r.bsr!,
@@ -83,7 +88,7 @@ export default function BsrPositionChart({ results, referenceAsin }: BsrPosition
               tick={{ fontSize: 11 }}
               tickLine={false}
               axisLine={false}
-              tickFormatter={(v: number) => formatEurCompact(v)}
+              tickFormatter={(v: number) => formatMarketPrice(Math.round(v), marketplace)}
               label={{ value: priceLabel, position: 'bottom', fontSize: 11, offset: -5 }}
             />
             <YAxis

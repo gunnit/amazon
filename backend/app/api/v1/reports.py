@@ -14,7 +14,7 @@ from app.models.order import Order, OrderItem
 from app.models.scheduled_report import ScheduledReport, ScheduledReportRun
 from app.models.sales_data import SalesData
 from app.services.data_extraction import DAILY_TOTAL_ASIN
-from app.services.sales_metrics import display_revenue_expr, display_units_expr
+from app.services.sales_metrics import display_revenue_expr, display_units_expr, total_order_items_expr
 from app.models.inventory import InventoryData
 from app.models.product import Product
 from app.models.advertising import AdvertisingCampaign, AdvertisingMetrics
@@ -160,7 +160,8 @@ async def get_sales_data(
         accounts_query = accounts_query.where(AmazonAccount.id.in_(account_ids))
 
     query = (
-        select(SalesData)
+        select(SalesData, AmazonAccount.account_type)
+        .join(AmazonAccount, AmazonAccount.id == SalesData.account_id)
         .where(
             SalesData.account_id.in_(accounts_query),
             SalesData.asin != DAILY_TOTAL_ASIN,
@@ -176,7 +177,14 @@ async def get_sales_data(
         query = query.where(SalesData.asin.in_(asins))
 
     result = await db.execute(query)
-    return result.scalars().all()
+    from app.models.amazon_account import AccountType
+    records = []
+    for data, account_type in result.all():
+        record = SalesDataResponse.model_validate(data)
+        if account_type == AccountType.VENDOR:
+            record.total_order_items = None
+        records.append(record)
+    return records
 
 
 @router.get("/sales/aggregated", response_model=List[SalesDataAggregated])
@@ -208,7 +216,7 @@ async def get_sales_aggregated(
             period_expr.label("period_date"),
             func.sum(display_units_expr()).label("total_units"),
             func.sum(display_revenue_expr()).label("total_sales"),
-            func.sum(SalesData.total_order_items).label("total_orders"),
+            total_order_items_expr().label("total_orders"),
             SalesData.currency,
             func.count(SalesData.shipped_revenue).label("shipped_account_days"),
         )
@@ -230,7 +238,7 @@ async def get_sales_aggregated(
             date=row.period_date,
             total_units=row.total_units or 0,
             total_sales=row.total_sales or 0,
-            total_orders=row.total_orders or 0,
+            total_orders=row.total_orders,
             currency=row.currency or "EUR",
             shipped_account_days=row.shipped_account_days,
         )
@@ -403,7 +411,9 @@ async def get_advertising_data(
     limit: int = Query(default=1000, le=10000),
     offset: int = Query(default=0, ge=0),
 ):
-    """Get advertising performance data."""
+    """Get advertising performance data in the campaign's console window."""
+    from app.services.ads_attribution import console_metric, console_sales, console_units
+    from app.services.catalog_service import _marketplace_currency
     if start_date > end_date:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -420,11 +430,17 @@ async def get_advertising_data(
         select(
             AdvertisingMetrics,
             AdvertisingCampaign.account_id,
+            AmazonAccount.marketplace_country,
+            console_sales(AdvertisingMetrics).label("native_sales"),
+            console_units(AdvertisingMetrics).label("native_units"),
+            console_metric(AdvertisingMetrics, AdvertisingMetrics.attributed_orders,
+                           AdvertisingMetrics.attributed_orders_14d).label("native_orders"),
             AdvertisingCampaign.campaign_id.label("external_campaign_id"),
             AdvertisingCampaign.campaign_name,
             AdvertisingCampaign.campaign_type,
         )
         .join(AdvertisingCampaign, AdvertisingCampaign.id == AdvertisingMetrics.campaign_id)
+        .join(AmazonAccount, AmazonAccount.id == AdvertisingCampaign.account_id)
         .where(
             AdvertisingCampaign.account_id.in_(accounts_query),
             AdvertisingMetrics.date >= start_date,
@@ -453,12 +469,16 @@ async def get_advertising_data(
             impressions=row.AdvertisingMetrics.impressions,
             clicks=row.AdvertisingMetrics.clicks,
             cost=row.AdvertisingMetrics.cost,
+            currency=_marketplace_currency(row.marketplace_country),
+            attributed_sales=row.native_sales,
+            attributed_units=row.native_units,
+            attributed_orders=row.native_orders,
             attributed_sales_7d=row.AdvertisingMetrics.attributed_sales_7d,
             attributed_units_ordered_7d=row.AdvertisingMetrics.attributed_units_ordered_7d,
             ctr=row.AdvertisingMetrics.ctr,
             cpc=row.AdvertisingMetrics.cpc,
-            acos=row.AdvertisingMetrics.acos,
-            roas=row.AdvertisingMetrics.roas,
+            acos=row.AdvertisingMetrics.cost * 100 / row.native_sales if row.native_sales else None,
+            roas=row.native_sales / row.AdvertisingMetrics.cost if row.AdvertisingMetrics.cost and row.native_sales is not None else None,
         )
         for row in rows
     ]

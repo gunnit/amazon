@@ -25,27 +25,15 @@ def _make_client() -> SPAPIClient:
     return client
 
 
-def test_extract_catalog_price_amount_reads_attribute_schedule():
+def test_catalogue_reference_price_reads_only_explicit_msrp():
     client = _make_client()
-
-    payload = {
-        "attributes": {
-            "our_price": [
-                {
-                    "schedule": [
-                        {
-                            "value_with_tax": "19.99",
-                        }
-                    ]
-                }
-            ]
-        }
-    }
-
+    payload = {"attributes": {"list_price": [
+        {"marketplace_id": client.marketplace.marketplace_id, "value_with_tax": "19.99"}
+    ]}}
     assert client._extract_catalog_price_amount(payload) == Decimal("19.99")
 
 
-def test_get_competitive_pricing_falls_back_to_catalog_price(monkeypatch):
+def test_competitive_pricing_without_an_offer_returns_unavailable(monkeypatch):
     client = _make_client()
     catalog_payload = {
         "attributes": {
@@ -65,14 +53,14 @@ def test_get_competitive_pricing_falls_back_to_catalog_price(monkeypatch):
     monkeypatch.setattr(client, "get_catalog_item_details", lambda _asin: catalog_payload)
     monkeypatch.setattr(client, "_extract_price_amount", lambda _payload: None)
 
-    assert client.get_competitive_pricing("B0TEST1234") == Decimal("24.50")
+    assert client.get_competitive_pricing("B0TEST1234") is None
 
 
 @pytest.mark.parametrize("price, expected", [
     ({"marketplace_id": "A1TEST23MARKET4", "currency": "EUR"}, None),
     ({"marketplace_id": "A1TEST23MARKET4", "schedule": [
         {"start_at": "2026-10-01", "value_with_tax": "12,75"},
-    ]}, Decimal("12.75")),
+    ]}, None),
 ])
 def test_catalog_identifiers_and_dates_are_never_prices(price, expected):
     assert _make_client()._extract_catalog_price_amount(
@@ -80,7 +68,7 @@ def test_catalog_identifiers_and_dates_are_never_prices(price, expected):
     ) == expected
 
 
-def test_search_catalog_by_keyword_populates_price_from_catalog_attributes(monkeypatch):
+def test_search_catalog_keeps_reference_prices_separate_from_offers(monkeypatch):
     client = _make_client()
     call_args = {}
     search_payload = {
@@ -89,12 +77,12 @@ def test_search_catalog_by_keyword_populates_price_from_catalog_attributes(monke
                 "asin": "B0TEST1234",
                 "summaries": [
                     {
-                        "itemName": "Example product",
+                        "marketplaceId": "ATVPDKIKX0DER", "itemName": "Example product",
                         "brand": "Acme",
                     }
                 ],
-                "classifications": [{"displayName": "Kitchen"}],
-                "salesRanks": [{"ranks": [{"value": 321}]}],
+                "classifications": [{"marketplaceId": "ATVPDKIKX0DER", "classifications": [{"displayName": "Kitchen"}]}],
+                "salesRanks": [{"marketplaceId": "ATVPDKIKX0DER", "displayGroupRanks": [{"rank": 321, "websiteDisplayGroup": "home", "title": "Home"}]}],
                 "attributes": {
                     "our_price": [
                         {
@@ -122,8 +110,9 @@ def test_search_catalog_by_keyword_populates_price_from_catalog_attributes(monke
             "title": "Example product",
             "brand": "Acme",
             "category": "Kitchen",
-            "price": 17.4,
+            "price": None,
             "bsr": 321,
+            "bsr_category": "Home",
         }
     ]
 
@@ -193,7 +182,7 @@ def test_search_catalog_by_keyword_paginates_until_limit(monkeypatch):
                 {
                     "asin": "B0PAGEONE",
                     "summaries": [{"itemName": "Page 1", "brand": "Acme"}],
-                    "classifications": [{"displayName": "Kitchen"}],
+                    "classifications": [{"marketplaceId": "ATVPDKIKX0DER", "classifications": [{"displayName": "Kitchen"}]}],
                     "salesRanks": [{"ranks": [{"value": 10}]}],
                     "attributes": {"our_price": [{"schedule": [{"value_with_tax": "9.99"}]}]},
                 }
@@ -205,7 +194,7 @@ def test_search_catalog_by_keyword_paginates_until_limit(monkeypatch):
                 {
                     "asin": "B0PAGETWO",
                     "summaries": [{"itemName": "Page 2", "brand": "Acme"}],
-                    "classifications": [{"displayName": "Kitchen"}],
+                    "classifications": [{"marketplaceId": "ATVPDKIKX0DER", "classifications": [{"displayName": "Kitchen"}]}],
                     "salesRanks": [{"ranks": [{"value": 20}]}],
                     "attributes": {"our_price": [{"schedule": [{"value_with_tax": "12.99"}]}]},
                 }
@@ -227,11 +216,11 @@ def test_search_catalog_by_keyword_paginates_until_limit(monkeypatch):
     assert [result["asin"] for result in results] == ["B0PAGEONE", "B0PAGETWO"]
 
 
-def test_fetch_product_data_uses_catalog_price_when_pricing_is_empty():
+def test_fetch_product_data_keeps_price_unknown_when_pricing_is_empty():
     catalog_payload = {
-        "summaries": [{"itemName": "Example product", "brand": "Acme"}],
-        "classifications": [{"displayName": "Kitchen"}],
-        "salesRanks": [{"ranks": [{"value": 321}]}],
+        "summaries": [{"marketplaceId": "ATVPDKIKX0DER", "itemName": "Example product", "brand": "Acme"}],
+        "classifications": [{"marketplaceId": "ATVPDKIKX0DER", "classifications": [{"displayName": "Kitchen"}]}],
+        "salesRanks": [{"marketplaceId": "ATVPDKIKX0DER", "displayGroupRanks": [{"rank": 321, "websiteDisplayGroup": "home", "title": "Home"}]}],
         "attributes": {
             "our_price": [
                 {
@@ -278,7 +267,7 @@ def test_fetch_product_data_uses_catalog_price_when_pricing_is_empty():
     assert snapshot["brand"] == "Acme"
     assert snapshot["category"] == "Kitchen"
     assert snapshot["bsr"] == 321
-    assert snapshot["price"] == 31.2
+    assert snapshot.get("price") is None
 
 
 def test_market_search_keeps_results_without_price():
@@ -483,6 +472,7 @@ def test_seed_market_search_snapshots_preserves_found_price():
             "title": "Found in tracker",
             "price": 24.9,
             "bsr": 123,
+            "bsr_category": "Home",
         },
         {
             "asin": "B0FRESH",
@@ -500,6 +490,7 @@ def test_seed_market_search_snapshots_preserves_found_price():
     assert snapshots[0]["title"] == "Found in tracker"
     assert snapshots[0]["price"] == 24.9
     assert snapshots[0]["bsr"] == 123
+    assert snapshots[0]["bsr_category"] == "Home"
     assert snapshots[1]["price"] == 18.0
     assert snapshots[2]["price"] is None
 

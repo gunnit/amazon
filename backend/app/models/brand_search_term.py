@@ -20,7 +20,7 @@ class BrandSearchTerm(Base):
 
     __tablename__ = "brand_search_terms"
     __table_args__ = (
-        UniqueConstraint("account_id", "week_start", "search_term", name="uq_brand_search_terms_account_week_term"),
+        UniqueConstraint("account_id", "week_start", "department", "search_term", name="uq_brand_search_terms_department_term"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -32,7 +32,7 @@ class BrandSearchTerm(Base):
 
     search_term: Mapped[str] = mapped_column(String(500), nullable=False)
     search_frequency_rank: Mapped[int] = mapped_column(Integer, nullable=True)
-    department: Mapped[str] = mapped_column(String(255), nullable=True)
+    department: Mapped[str] = mapped_column(String(255), nullable=False, default="", server_default="")
 
     # [{rank, asin, product_title, click_share, conversion_share}, ...] (top 3)
     top_clicked: Mapped[list] = mapped_column(JSONB, nullable=True)

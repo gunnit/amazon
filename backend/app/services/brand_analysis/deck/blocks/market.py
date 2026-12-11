@@ -94,8 +94,8 @@ class SearchVisibilityBlock(BaseBlock):
             else fmt.EMPTY
         )
         kpis = [
-            (ctx.t("kpi_search_click_share"), ctx.fmt.share(market.get("search_click_share")), chip),
-            (ctx.t("kpi_search_purchase_share"), ctx.fmt.share(market.get("search_purchase_share")), chip),
+            (ctx.t("kpi_search_click_share"), ctx.fmt.fraction(market.get("search_click_share")), chip),
+            (ctx.t("kpi_search_purchase_share"), ctx.fmt.fraction(market.get("search_purchase_share")), chip),
             (ctx.t("kpi_competitor_top_terms"), competitor_kpi, chip),
         ]
         kpis = [k for k in kpis if k[1] != fmt.EMPTY]
@@ -115,9 +115,9 @@ class SearchVisibilityBlock(BaseBlock):
                 owner = ctx.t("label_own_brand")
             rows.append([
                 ctx.fmt.integer(term.get("search_frequency_rank")),
-                fmt.truncate(term.get("search_term"), 32),
+                fmt.truncate(" · ".join(filter(None, [term.get("search_term"), term.get("department")])), 32),
                 fmt.truncate(top_clicked.get("product_title") or top_clicked.get("asin"), 38),
-                ctx.fmt.share(top_clicked.get("click_share")),
+                ctx.fmt.fraction(top_clicked.get("click_share")),
                 owner,
             ])
         if rows:

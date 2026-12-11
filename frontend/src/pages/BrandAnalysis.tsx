@@ -196,9 +196,9 @@ function getErrorMessage(error: unknown): string {
   return 'The request failed.'
 }
 
-function formatCurrency(value: unknown): string {
-  return typeof value === 'number'
-    ? `€${value.toLocaleString(undefined, { maximumFractionDigits: 0 })}`
+function formatCurrency(value: unknown, currency: string | null): string {
+  return typeof value === 'number' && currency
+    ? new Intl.NumberFormat(undefined, { style: 'currency', currency, maximumFractionDigits: 0 }).format(value)
     : '—'
 }
 
@@ -482,6 +482,8 @@ export default function BrandAnalysis() {
 
   const selectedJobFromList = jobsQuery.data?.find((job) => job.id === selectedJobId)
   const selectedJobDataSource = modeToDataSource(selectedJob?.mode)
+  const prospect = selectedJob?.metrics?.prospect as { source?: { scope?: string; currency?: string; marketplace?: string } } | undefined
+  const displayCurrency = selectedJobDataSource === 'helium10' ? prospect?.source?.currency ?? null : 'EUR'
   const sourceYears = new Set(selectedJob?.source_files.map((file) => file.year) || [])
   const hasBothManualFiles = sourceYears.has(2024) && sourceYears.has(2025)
   const isRunning = isJobInFlight(selectedJob)
@@ -1455,15 +1457,18 @@ export default function BrandAnalysis() {
 
               {/* ── Overview tab ── */}
               <TabsContent value="overview" className="mt-6 space-y-8">
+                {prospect?.source?.scope === 'market' && (
+                  <p>{t('brandAnalysis.helium10.allBrands')} {prospect.source.marketplace}</p>
+                )}
                 {selectedJob?.metrics ? (
                   <section className="grid gap-x-6 gap-y-7 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6">
                     <KpiTile
                       label={t('brandAnalysis.label.revenue2025')}
-                      value={formatCurrency(metric(selectedJob, 'total_revenue_2025'))}
+                      value={formatCurrency(metric(selectedJob, 'total_revenue_2025'), displayCurrency)}
                     />
                     <KpiTile
                       label={t('brandAnalysis.label.revenue2024')}
-                      value={formatCurrency(metric(selectedJob, 'total_revenue_2024'))}
+                      value={formatCurrency(metric(selectedJob, 'total_revenue_2024'), displayCurrency)}
                     />
                     <KpiTile
                       label={t('brandAnalysis.label.yoy')}
@@ -1497,7 +1502,7 @@ export default function BrandAnalysis() {
                 )}
 
                 {selectedJob?.metrics ? (
-                  <BrandOverviewCharts metrics={selectedJob.metrics} />
+                  <BrandOverviewCharts metrics={selectedJob.metrics} currency={displayCurrency} />
                 ) : null}
 
                 {selectedJob?.metrics ? (
@@ -1507,7 +1512,7 @@ export default function BrandAnalysis() {
                       body={
                         marketAnalysis.status === 'calculated_from_external_market_export'
                           ? `${t('brandAnalysis.label.marketSize')}: ${formatCurrency(
-                              marketAnalysis.market_size_2025,
+                              marketAnalysis.market_size_2025, displayCurrency,
                             )}`
                           : marketAnalysis.limitation || t('brandAnalysis.result.marketNa')
                       }

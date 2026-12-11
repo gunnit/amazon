@@ -75,6 +75,9 @@ advertising_module.AdvertisingMetricsByAsin = _TableProxy(
     "cost",
     "attributed_sales_7d", "attributed_sales_14d",
 )
+advertising_module.AdvertisingReportRequest = _TableProxy(
+    "advertising_report_requests", "id", "account_id", "profile_id", "report_type", "start_date", "end_date", "status", "requested_at"
+)
 sys.modules["app.models.advertising"] = advertising_module
 
 product_module = types.ModuleType("app.models.product")
@@ -109,6 +112,8 @@ amazon_account_module.AmazonAccount = _TableProxy(
     "id",
     "organization_id",
     "account_type",
+    "marketplace_country",
+    "advertising_profile_id",
 )
 sys.modules["app.models.amazon_account"] = amazon_account_module
 
@@ -173,11 +178,14 @@ class FakeResult:
 
 
 class FakeAsyncSession:
-    def __init__(self, responses):
+    def __init__(self, responses, receipts=()):
+        self.receipts = receipts
         self._responses = list(responses)
         self.execute_calls = 0
 
     async def execute(self, query):
+        if "advertising_report_requests" in str(query):
+            return FakeResult(self.receipts)
         self.execute_calls += 1
         if not self._responses:
             raise AssertionError("Unexpected execute call")
@@ -204,12 +212,20 @@ def _period_coverage_row(current_days=0, previous_days=0):
     return SimpleNamespace(current_days=current_days, previous_days=previous_days, current_gaps=0, previous_gaps=0)
 
 
+def _completed_receipts(account, start, end, *, by_asin=False):
+    types = ("sp_advertised_product", "sd_advertised_product") if by_asin else (
+        "sp_campaigns", "sb_campaigns", "sd_campaigns",
+    )
+    return [SimpleNamespace(account_id=account, start_date=start, end_date=end,
+                            report_type=kind, status="completed") for kind in types]
+
+
 def _asin_row(asin: str, title: str, total_sales: float):
     return SimpleNamespace(asin=asin, title=title, total_sales=total_sales)
 
 
 def _account_row(account_id, account_type=AccountType.VENDOR):
-    return SimpleNamespace(id=account_id, account_type=account_type)
+    return SimpleNamespace(id=account_id, account_type=account_type, marketplace_country="IT")
 
 
 def _title_row(asin: str, title: str):
@@ -340,7 +356,7 @@ async def test_get_ads_vs_organic_supports_week_grouping():
             [_period_coverage_row(current_days=13)],
             [_period_coverage_row(current_days=13)],
             [],
-        ]
+        ], receipts=_completed_receipts(account_id, date(2026, 3, 3), date(2026, 3, 15)),
     )
 
     service = AnalyticsService(session)  # type: ignore[arg-type]
@@ -366,7 +382,7 @@ async def test_vendor_ads_only_period_keeps_observed_sales_and_spend_and_withhol
         [], [_ads_row(account, date(2026, 11, 1), 4286.95, 800)],
         [], [], [_coverage_row(start, end)],
         [_period_coverage_row(7, 0)], [_period_coverage_row(0, 0)], [],
-    ])
+    ], receipts=_completed_receipts(account, start, end))
     result = await AnalyticsService(session).get_ads_vs_organic([account], start, end)
     result = AdsVsOrganicResponse.model_validate(result).model_dump()
     assert result["retail_coverage"] == "none" and result["ads_coverage"] == "full"
@@ -386,7 +402,7 @@ async def test_current_split_and_standalone_ads_comparison_with_missing_previous
         [_sales_row(account, start, 100)], [_ads_row(account, start, 30, 10)],
         [], [_ads_row(account, previous, 20, 8)], [_coverage_row(previous, start)],
         [_period_coverage_row(1, 1)], [_period_coverage_row(1, 0)], [],
-    ])
+    ], receipts=_completed_receipts(account, previous, start))
     result = await AnalyticsService(session).get_ads_vs_organic([account], start, start)
     assert result["summary"]["organic_sales"]["value"] == 70
     assert result["summary"]["organic_share_pct"]["value"] == 70
@@ -416,7 +432,7 @@ async def test_get_ads_vs_organic_supports_month_grouping():
             [_period_coverage_row(current_days=61)],
             [_period_coverage_row(current_days=61)],
             [],
-        ]
+        ], receipts=_completed_receipts(account_id, date(2026, 3, 1), date(2026, 4, 30)),
     )
 
     service = AnalyticsService(session)  # type: ignore[arg-type]
@@ -444,7 +460,7 @@ async def test_get_ads_vs_organic_applies_asin_filter_and_returns_note():
             [_coverage_row(date(2026, 2, 1), date(2026, 3, 5))],
             [_period_coverage_row(current_days=1)],
             [_period_coverage_row(current_days=1)],
-        ]
+        ], receipts=_completed_receipts(account_id, date(2026, 3, 5), date(2026, 3, 5), by_asin=True),
     )
 
     service = AnalyticsService(session)  # type: ignore[arg-type]
@@ -481,7 +497,7 @@ async def test_get_ads_vs_organic_keeps_zero_for_an_unadvertised_asin_with_repor
             [_coverage_row()],
             [_period_coverage_row(current_days=1)],
             [_period_coverage_row(current_days=1)],
-        ]
+        ], receipts=_completed_receipts(account_id, date(2026, 3, 6), date(2026, 3, 6), by_asin=True),
     )
 
     service = AnalyticsService(session)  # type: ignore[arg-type]
@@ -503,6 +519,8 @@ async def test_get_ads_vs_organic_keeps_zero_for_an_unadvertised_asin_with_repor
 async def test_ads_coverage_counts_distinct_scoped_account_days_using_the_matching_report_source():
     engine = create_engine("sqlite://")
     with engine.begin() as connection:
+        connection.exec_driver_sql("CREATE TABLE amazon_accounts (id TEXT, advertising_profile_id TEXT)")
+        connection.exec_driver_sql("CREATE TABLE advertising_report_requests (id TEXT,account_id TEXT,profile_id TEXT,report_type TEXT,start_date DATE,end_date DATE,status TEXT,requested_at TEXT)")
         connection.exec_driver_sql("CREATE TABLE advertising_campaigns (id TEXT, account_id TEXT, campaign_type TEXT)")
         connection.exec_driver_sql("CREATE TABLE advertising_metrics (campaign_id TEXT, date TEXT, impressions INT, "
                                    "clicks INT, cost REAL, attributed_sales_7d REAL)")
@@ -532,19 +550,12 @@ async def test_ads_coverage_counts_distinct_scoped_account_days_using_the_matchi
         accounts = ["a", "b"]
         start, end, previous_start = date(2026, 8, 4), date(2026, 8, 6), date(2026, 8, 1)
 
+        # Historical rows establish activity but cannot certify every expected report type.
         assert await service._ads_period_coverage(accounts, start, end, previous_start, by_asin=False) == (
-            "partial", "full",
+            "partial", "partial",
         )
-        assert await service._ads_period_coverage(accounts, start, end, previous_start, by_asin=True) == (
-            "full", "none",
-        )
-        connection.exec_driver_sql("UPDATE advertising_metrics SET impressions=42 WHERE campaign_id='2'")
         assert await service._ads_period_coverage(accounts, start, end, previous_start, by_asin=True) == (
             "partial", "none",
-        )
-        connection.exec_driver_sql("INSERT INTO advertising_metrics_by_asin VALUES ('a','B0SD','2026-08-04','2')")
-        assert await service._ads_period_coverage(accounts, start, end, previous_start, by_asin=True) == (
-            "full", "none",
         )
 
 
@@ -628,7 +639,7 @@ async def test_get_ads_vs_organic_withholds_split_when_ads_exceed_total():
             [_period_coverage_row(current_days=1)],
             [_period_coverage_row(current_days=1)],
             [],
-        ]
+        ], receipts=_completed_receipts(account_id, date(2026, 3, 8), date(2026, 3, 8)),
     )
 
     service = AnalyticsService(session)  # type: ignore[arg-type]

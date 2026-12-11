@@ -1,3 +1,4 @@
+import { marketCurrency } from '@/lib/utils'
 import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { ArrowDown, ArrowUp, ArrowUpDown, ChevronLeft, ChevronRight, Download, ImageOff, Info, Loader2, Package } from 'lucide-react'
@@ -59,10 +60,6 @@ type SortDirection = 'asc' | 'desc'
 
 const STRING_SORT_KEYS: StringSortKey[] = ['asin', 'title', 'sku', 'brand']
 
-const priceFormatter = new Intl.NumberFormat('it-IT', {
-  style: 'currency',
-  currency: 'EUR',
-})
 
 function isStringSortKey(key: SortKey): key is StringSortKey {
   return (STRING_SORT_KEYS as SortKey[]).includes(key)
@@ -146,8 +143,20 @@ export default function Catalog() {
     setSortDirection(isStringSortKey(key) ? 'asc' : 'desc')
   }
 
+  const priceKind = (p: Product) => p.source === 'manual_import'
+    ? t('catalog.products.manualPrice')
+    : p.account_type === 'vendor' ? t('catalog.products.listPrice') : t('catalog.products.listingPrice')
+  const priceCurrency = (p: Product) => {
+    const country = accountsQuery.data?.find((account) => account.id === p.account_id)?.marketplace_country
+    return marketCurrency(country)
+  }
+  const formatPrice = (p: Product) => {
+    const currency = priceCurrency(p)
+    return new Intl.NumberFormat(undefined, currency ? { style: 'currency', currency } : {}).format(Number(p.current_price))
+  }
+
   const handleExport = () => {
-    const headers = ['ASIN', 'SKU', t('catalog.products.col.title'), t('catalog.products.col.brand'), t('catalog.products.col.price'), t('catalog.products.col.bsr'), t('catalog.products.col.status')]
+    const headers = ['ASIN', 'SKU', t('catalog.products.col.title'), t('catalog.products.col.brand'), t('catalog.products.col.price'), t('catalog.products.priceKind'), t('catalog.products.currency'), t('catalog.products.col.bsr'), t('catalog.products.col.status')]
     const escape = (value: unknown) => {
       const str = value == null ? '' : String(value)
       return /[",\n]/.test(str) ? `"${str.replace(/"/g, '""')}"` : str
@@ -158,6 +167,8 @@ export default function Catalog() {
       p.title ?? '',
       p.brand ?? '',
       p.current_price ?? '',
+      p.current_price != null ? priceKind(p) : '',
+      p.current_price != null ? priceCurrency(p) ?? '' : '',
       p.current_bsr ?? '',
       p.is_active ? t('catalog.products.active') : t('catalog.products.inactive'),
     ])
@@ -368,7 +379,10 @@ export default function Catalog() {
                         </TableCell>
                         <TableCell>{p.brand ?? '—'}</TableCell>
                         <TableCell>
-                          {p.current_price != null ? priceFormatter.format(Number(p.current_price)) : '—'}
+                          {p.current_price != null ? <>
+                            {formatPrice(p)}
+                            <div className="text-xs text-muted-foreground">{priceKind(p)}</div>
+                          </> : '—'}
                         </TableCell>
                         <TableCell>{p.current_bsr ?? '—'}</TableCell>
                         <TableCell>
@@ -517,10 +531,10 @@ export default function Catalog() {
                 <dd>{selectedProduct.title ?? '—'}</dd>
                 <dt className="text-muted-foreground">{t('catalog.products.col.brand')}</dt>
                 <dd>{selectedProduct.brand ?? '—'}</dd>
-                <dt className="text-muted-foreground">{t('catalog.products.col.price')}</dt>
+                <dt className="text-muted-foreground">{priceKind(selectedProduct)}</dt>
                 <dd>
                   {selectedProduct.current_price != null
-                    ? priceFormatter.format(Number(selectedProduct.current_price))
+                    ? formatPrice(selectedProduct)
                     : '—'}
                 </dd>
                 <dt className="text-muted-foreground">{t('catalog.products.col.bsr')}</dt>
