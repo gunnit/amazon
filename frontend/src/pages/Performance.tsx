@@ -68,7 +68,7 @@ import { QuarterlyReportCard } from '@/components/QuarterlyReportCard'
 import {
   granularityForSelection,
   formatPeriodLabel,
-  fillMonthlyGaps,
+  fillPeriodGaps,
 } from '@/lib/granularity'
 import { GranularityBadge } from '@/components/GranularityBadge'
 import { CampaignLink } from '@/components/CampaignLink'
@@ -99,7 +99,7 @@ const ALL_ASINS_VALUE = '__all_asins__'
 const RETURN_REASON_COLORS = CHART_SERIES
 const VENDOR_COLOR = CHART_SERIES[2]
 
-type SalesRow = SalesAggregated & { origin: 'daily' | 'monthly' }
+type SalesRow = SalesAggregated & { origin: 'seller' | 'vendor' }
 
 // Map old ?tab= deep-links and origin pages onto the merged tab set.
 const TAB_ALIASES: Record<string, PerformanceTab> = {
@@ -338,6 +338,12 @@ function compareSalesRows(
     return modifier * (left.date.localeCompare(right.date) || left.origin.localeCompare(right.origin))
   }
 
+  if (left[sortKey] == null || right[sortKey] == null) {
+    return Number(left[sortKey] == null) - Number(right[sortKey] == null)
+  }
+  if (sortKey === 'total_sales' && left.currency !== right.currency) {
+    return left.currency.localeCompare(right.currency)
+  }
   return modifier * (Number(left[sortKey]) - Number(right[sortKey]))
 }
 
@@ -365,7 +371,6 @@ interface TabProps {
 // ── Panoramica: org sales KPI/trend + analytics overview ─────────────────────
 
 interface PanoramicaTabProps extends TabProps {
-  trendAccountIds: string[]
   scopedAccountId?: string
   trendAsinFilter: string
   trendClassFilter: ProductTrendClass | 'all'
@@ -376,7 +381,6 @@ function PanoramicaTab({
   active,
   dateRange,
   accountIds,
-  trendAccountIds,
   scopedAccountId,
   trendAsinFilter,
   trendClassFilter,
@@ -397,8 +401,6 @@ function PanoramicaTab({
     queryKey: ['accounts'],
     queryFn: () => accountsApi.list(),
   })
-  const salesGranularity = granularityForSelection(allAccounts, accountIds)
-
   const inScopeAccounts =
     accountIds.length > 0
       ? allAccounts.filter((account) => accountIds.includes(account.id))
@@ -411,7 +413,7 @@ function PanoramicaTab({
     .map((account) => account.id)
   const hasSeller = sellerAccountIds.length > 0
   const hasVendor = vendorAccountIds.length > 0
-  const isMixed = salesGranularity === 'mixed'
+  const isMixed = hasSeller && hasVendor
 
   // Combined query drives the headline totals. It keeps the org-level aggregation
   // intact, so the KPI cards match Dashboard/exports to the cent.
@@ -426,7 +428,7 @@ function PanoramicaTab({
     enabled: active,
   })
 
-  const { data: sellerSales } = useQuery<SalesAggregated[]>({
+  const { data: sellerSales, isLoading: sellerSalesLoading } = useQuery<SalesAggregated[]>({
     queryKey: ['sales-aggregated-seller', dateRange, sellerAccountIds, reportsGroupBy],
     queryFn: () => reportsApi.getSalesAggregated({
       start_date: dateRange.start,
@@ -437,55 +439,55 @@ function PanoramicaTab({
     enabled: active && isMixed && hasSeller,
   })
 
-  const { data: vendorSales } = useQuery<SalesAggregated[]>({
+  const { data: vendorSales, isLoading: vendorSalesLoading } = useQuery<SalesAggregated[]>({
     queryKey: ['sales-aggregated-vendor', dateRange, vendorAccountIds, reportsGroupBy],
     queryFn: () => reportsApi.getSalesAggregated({
       start_date: dateRange.start,
       end_date: dateRange.end,
       account_ids: vendorAccountIds,
-      group_by: 'month',
+      group_by: reportsGroupBy !== 'day' ? reportsGroupBy : undefined,
     }),
     enabled: active && isMixed && hasVendor,
   })
 
   const { data: topPerformers, isLoading: topPerformersLoading } = useQuery({
-    queryKey: ['top-performers', dateRange, trendAccountIds],
+    queryKey: ['top-performers', dateRange, accountIds],
     queryFn: () => analyticsApi.getTopPerformers({
       start_date: dateRange.start,
       end_date: dateRange.end,
       limit: 10,
-      account_ids: trendAccountIds.length > 0 ? trendAccountIds : undefined,
+      account_ids: accountIds.length > 0 ? accountIds : undefined,
     }),
     enabled: active,
   })
 
   const { data: ordersByHour, isLoading: hourlyLoading } = useQuery<HourlyOrdersData[]>({
-    queryKey: ['orders-by-hour', dateRange, trendAccountIds],
+    queryKey: ['orders-by-hour', dateRange, accountIds],
     queryFn: () => analyticsApi.getOrdersByHour({
       start_date: dateRange.start,
       end_date: dateRange.end,
-      account_ids: trendAccountIds.length > 0 ? trendAccountIds : undefined,
+      account_ids: accountIds.length > 0 ? accountIds : undefined,
     }),
     enabled: active,
   })
 
   const { data: kpis, isLoading: kpisLoading } = useQuery({
-    queryKey: ['dashboard-kpis-analytics', dateRange, trendAccountIds],
+    queryKey: ['dashboard-kpis-analytics', dateRange, accountIds],
     queryFn: () => analyticsApi.getDashboard({
       start_date: dateRange.start,
       end_date: dateRange.end,
-      account_ids: trendAccountIds.length > 0 ? trendAccountIds : undefined,
+      account_ids: accountIds.length > 0 ? accountIds : undefined,
     }),
     enabled: active,
   })
 
   const { data: productTrends, isLoading: productTrendsLoading } = useQuery({
-    queryKey: ['product-trends', dateRange, trendAccountIds, trendAsinFilter, trendClassFilter, language],
+    queryKey: ['product-trends', dateRange, accountIds, trendAsinFilter, trendClassFilter, language],
     queryFn: () => analyticsApi.getProductTrends({
       start_date: dateRange.start,
       end_date: dateRange.end,
       account_id: scopedAccountId,
-      account_ids: scopedAccountId ? undefined : trendAccountIds.length > 0 ? trendAccountIds : undefined,
+      account_ids: scopedAccountId ? undefined : accountIds.length > 0 ? accountIds : undefined,
       asin: trendAsinFilter || undefined,
       trend_class: trendClassFilter === 'all' ? undefined : trendClassFilter,
       language,
@@ -495,12 +497,12 @@ function PanoramicaTab({
   })
 
   const { data: productTrendInsights, isFetching: productTrendInsightsFetching } = useQuery({
-    queryKey: ['product-trend-insights', dateRange, trendAccountIds, trendAsinFilter, trendClassFilter, language],
+    queryKey: ['product-trend-insights', dateRange, accountIds, trendAsinFilter, trendClassFilter, language],
     queryFn: () => analyticsApi.getProductTrendInsights({
       start_date: dateRange.start,
       end_date: dateRange.end,
       account_id: scopedAccountId,
-      account_ids: scopedAccountId ? undefined : trendAccountIds.length > 0 ? trendAccountIds : undefined,
+      account_ids: scopedAccountId ? undefined : accountIds.length > 0 ? accountIds : undefined,
       asin: trendAsinFilter || undefined,
       trend_class: trendClassFilter === 'all' ? undefined : trendClassFilter,
       language,
@@ -562,6 +564,8 @@ function PanoramicaTab({
   )
 
   const overviewLoadingStates = [
+    isLoading,
+    isMixed && (sellerSalesLoading || vendorSalesLoading),
     topPerformersLoading,
     hourlyLoading,
     kpisLoading,
@@ -571,44 +575,32 @@ function PanoramicaTab({
   const loadingProgress = (completedRequests / overviewLoadingStates.length) * 100
   const overviewLoading = overviewLoadingStates.some(Boolean)
 
-  const totals = combinedSales?.reduce(
-    (acc, row) => ({
-      totalUnits: acc.totalUnits + Number(row.total_units),
-      totalSales: acc.totalSales + Number(row.total_sales),
-      totalOrders: acc.totalOrders + Number(row.total_orders),
-    }),
-    { totalUnits: 0, totalSales: 0, totalOrders: 0 }
-  ) || { totalUnits: 0, totalSales: 0, totalOrders: 0 }
-
+  const unavailable = t('comparison.valueNotAvailable')
+  const revenueByCurrency = new Map<string, number>()
+  for (const row of combinedSales ?? []) {
+    if (row.total_sales != null && row.currency) {
+      revenueByCurrency.set(row.currency, (revenueByCurrency.get(row.currency) ?? 0) + Number(row.total_sales))
+    }
+  }
+  const totalCount = (key: 'total_units' | 'total_orders') =>
+    combinedSales?.length && combinedSales.every((row) => row[key] != null)
+      ? formatNumber(combinedSales.reduce((sum, row) => sum + Number(row[key]), 0))
+      : unavailable
   const requestedDays = 1 + Math.round((Date.parse(dateRange.end) - Date.parse(dateRange.start)) / 86400000)
-  const expectedShippedDays = vendorAccountIds.length * requestedDays
-  const shippedDays = combinedSales?.reduce((sum, row) => sum + (row.shipped_account_days ?? 0), 0)
-  const partialShipments = hasVendor && !hasSeller && shippedDays != null && shippedDays < expectedShippedDays
-
-  const salesCurrency =
-    combinedSales?.[0]?.currency || sellerSales?.[0]?.currency || vendorSales?.[0]?.currency || 'EUR'
-
+  const expectedDays = inScopeAccounts.length * requestedDays
+  const vendorOnly = hasVendor && !hasSeller
+  const coverageField = vendorOnly ? 'shipped_account_days' : 'reported_account_days'
+  const reportedDays = combinedSales?.every((row) => row[coverageField] != null)
+    ? combinedSales.reduce((sum, row) => sum + Number(row[coverageField]), 0)
+    : undefined
+  const partialCoverage = reportedDays != null && reportedDays < expectedDays
+  const origin = hasVendor ? 'vendor' : 'seller'
   const salesRows: SalesRow[] = isMixed
     ? [
-        ...(sellerSales ?? []).map((row): SalesRow => ({ ...row, origin: 'daily' })),
-        ...(vendorSales ?? []).map((row): SalesRow => ({ ...row, origin: 'monthly' })),
+        ...(sellerSales ?? []).map((row): SalesRow => ({ ...row, origin: 'seller' })),
+        ...(vendorSales ?? []).map((row): SalesRow => ({ ...row, origin: 'vendor' })),
       ].sort((a, b) => a.date.localeCompare(b.date) || a.origin.localeCompare(b.origin))
-    : (() => {
-        const origin: SalesRow['origin'] =
-          salesGranularity === 'monthly' || reportsGroupBy === 'month' ? 'monthly' : 'daily'
-        const rows = (combinedSales ?? []).map((row): SalesRow => ({ ...row, origin }))
-        if (reportsGroupBy === 'month' || salesGranularity === 'monthly') {
-          return fillMonthlyGaps(rows, (monthKey) => ({
-            date: monthKey,
-            total_units: 0,
-            total_sales: 0,
-            total_orders: 0,
-            currency: salesCurrency,
-            origin,
-          }))
-        }
-        return rows
-      })()
+    : (combinedSales ?? []).map((row) => ({ ...row, origin }))
 
   const showOriginColumn = isMixed
 
@@ -643,42 +635,45 @@ function PanoramicaTab({
       ? t('reports.monthlySales')
       : t('reports.dailySales')
 
-  const sumBy = (rows: SalesAggregated[] | undefined, key: 'total_sales' | 'total_units') => {
+  const currencies = new Set(salesRows.map((row) => row.currency))
+  const chartCurrency = currencies.size === 1 ? [...currencies][0] : undefined
+  const chartMetric = chartCurrency ? 'total_sales' : 'total_units'
+  const chartMetricLabel = t(chartCurrency ? 'common.revenue' : 'common.units')
+  const formatChartValue = (value: number) => chartCurrency ? formatCurrency(value, chartCurrency) : formatNumber(value)
+  const sumByDate = (rows: SalesAggregated[] | undefined) => {
     const map = new Map<string, number>()
     for (const row of rows ?? []) {
-      map.set(row.date, (map.get(row.date) ?? 0) + Number(row[key]))
+      if (row[chartMetric] != null) {
+        map.set(row.date, (map.get(row.date) ?? 0) + Number(row[chartMetric]))
+      }
     }
     return map
   }
-  const mixedRevenue = (() => {
-    const seller = sumBy(sellerSales, 'total_sales')
-    const vendor = sumBy(vendorSales, 'total_sales')
+  const mixedPoints = (() => {
+    const seller = sumByDate(sellerSales)
+    const vendor = sumByDate(vendorSales)
     const dates = new Set([...seller.keys(), ...vendor.keys()])
     return Array.from(dates)
       .sort()
       .map((date) => ({ date, seller: seller.get(date), vendor: vendor.get(date) }))
   })()
-  const singleSeries = salesRows.map((row) => ({
-    date: row.date,
-    value: Number(row.total_sales),
-  }))
-  const hasChartData = isMixed ? mixedRevenue.length > 0 : singleSeries.length > 0
-  const chartGroupBy: 'day' | 'week' | 'month' =
-    reportsGroupBy === 'month' || salesGranularity === 'monthly' ? 'month' : reportsGroupBy
+  const singlePoints = Array.from(sumByDate(salesRows), ([date, value]) => ({ date, value }))
+  const singleSeries = fillPeriodGaps<{ date: string; value: number | null }>(
+    singlePoints, reportsGroupBy, (date) => ({ date, value: null }),
+  )
+  const mixedSeries = fillPeriodGaps(mixedPoints, reportsGroupBy, (date) => ({ date, seller: undefined, vendor: undefined }))
+  const hasChartData = isMixed ? mixedPoints.length > 0 : singlePoints.length > 0
   const axisLabel = (value: string) =>
-    formatPeriodLabel(value, isMixed ? 'day' : chartGroupBy, language)
-  const compactCurrency = new Intl.NumberFormat('it-IT', {
-    style: 'currency',
-    currency: salesCurrency,
+    formatPeriodLabel(value, reportsGroupBy, language)
+  const compactMetric = new Intl.NumberFormat(language === 'it' ? 'it-IT' : 'en-US', {
+    ...(chartCurrency ? { style: 'currency', currency: chartCurrency } as const : {}),
     notation: 'compact',
     maximumFractionDigits: 1,
   })
 
-  const salesTrendDescription = isMixed
-    ? t('reports.trendDescMixed')
-    : salesGranularity === 'monthly' || reportsGroupBy === 'month'
-    ? t('reports.trendDescMonthly')
-    : t('reports.trendDescDaily')
+  const salesTrendDescription = t({
+    month: 'reports.trendDescMonthly', week: 'reports.trendDescWeekly', day: 'reports.trendDescDaily',
+  }[reportsGroupBy])
 
   const contextAccounts =
     accountIds.length === 0
@@ -694,14 +689,7 @@ function PanoramicaTab({
       : hasSeller
       ? t('reports.type.seller')
       : '—'
-  const contextGranularity =
-    salesGranularity === 'mixed'
-      ? t('reports.granularity.mixed')
-      : salesGranularity === 'monthly'
-      ? t('reports.granularity.monthly')
-      : salesGranularity === 'daily'
-      ? t('reports.granularity.daily')
-      : '—'
+  const contextGranularity = t({ month: 'filter.month', week: 'filter.week', day: 'filter.day' }[reportsGroupBy])
 
   const topCurrency = topPerformers?.currency
   const topMetric = topCurrency ? 'total_revenue' : 'total_units'
@@ -747,23 +735,33 @@ function PanoramicaTab({
         </CardContent>
       </Card>
 
+      {(kpis?.missing_retail_marketplaces?.length ?? 0) > 0 && (
+        <Alert>
+          <AlertTriangle className="h-4 w-4" />
+          <AlertDescription>{t('dashboard.retailPermissions', { countries: kpis?.missing_retail_marketplaces?.join(', ') ?? '' })}</AlertDescription>
+        </Alert>
+      )}
       <div className="grid gap-4 md:grid-cols-3">
         <Card>
           <CardContent className="pt-6">
-            <div className="text-2xl font-bold">{formatCurrency(totals.totalSales, salesCurrency)}</div>
-            <p className="text-sm text-muted-foreground">{t(partialShipments ? 'reports.partialRevenue' : 'reports.totalRevenue')}</p>
-            {partialShipments && <p className="text-xs text-muted-foreground">{t('reports.shippedCoverage', { observed: shippedDays, expected: expectedShippedDays })}</p>}
+            <div className="text-2xl font-bold">
+              {revenueByCurrency.size ? Array.from(revenueByCurrency).sort(([a], [b]) => a.localeCompare(b)).map(([currency, value]) => (
+                <div key={currency}>{formatCurrency(value, currency)}</div>
+              )) : unavailable}
+            </div>
+            <p className="text-sm text-muted-foreground">{t(partialCoverage ? 'reports.partialRevenue' : 'reports.totalRevenue')}</p>
+            {partialCoverage && <p className="text-xs text-muted-foreground">{t(vendorOnly ? 'reports.shippedCoverage' : 'reports.retailCoverage', { observed: reportedDays, expected: expectedDays })}</p>}
           </CardContent>
         </Card>
         <Card>
           <CardContent className="pt-6">
-            <div className="text-2xl font-bold">{formatNumber(totals.totalUnits)}</div>
+            <div className="text-2xl font-bold">{totalCount('total_units')}</div>
             <p className="text-sm text-muted-foreground">{t('reports.unitsSold')}</p>
           </CardContent>
         </Card>
         {!hasVendor && <Card>
           <CardContent className="pt-6">
-            <div className="text-2xl font-bold">{formatNumber(totals.totalOrders)}</div>
+            <div className="text-2xl font-bold">{totalCount('total_orders')}</div>
             <p className="text-sm text-muted-foreground">{t('reports.totalOrders')}</p>
           </CardContent>
         </Card>}
@@ -773,9 +771,8 @@ function PanoramicaTab({
         <CardHeader className="pb-3">
           <div className="flex items-start justify-between gap-2">
             <CardTitle className="text-base">{t('reports.salesTrend')}</CardTitle>
-            <GranularityBadge granularity={salesGranularity} />
           </div>
-          <CardDescription className="text-xs">{salesTrendDescription}</CardDescription>
+          <CardDescription className="text-xs">{salesTrendDescription} {currencies.size > 1 && t('reports.unitsAcrossCurrencies')}</CardDescription>
         </CardHeader>
         <CardContent>
           <div className="h-[280px]">
@@ -789,13 +786,13 @@ function PanoramicaTab({
               </div>
             ) : isMixed ? (
               <ResponsiveContainer width="100%" height="100%">
-                <ComposedChart data={mixedRevenue}>
+                <ComposedChart data={mixedSeries}>
                   <CartesianGrid strokeDasharray="3 3" stroke="hsl(var(--border))" />
                   <XAxis dataKey="date" tickFormatter={axisLabel} />
-                  <YAxis tickFormatter={(value) => compactCurrency.format(value)} />
+                  <YAxis tickFormatter={(value) => compactMetric.format(value)} />
                   <Tooltip
-                    formatter={(value: number) => formatCurrency(value, salesCurrency)}
-                    labelFormatter={(label: string) => formatPeriodLabel(label, 'day', language)}
+                    formatter={(value: number) => formatChartValue(value)}
+                    labelFormatter={axisLabel}
                   />
                   <Legend />
                   <Bar
@@ -816,14 +813,14 @@ function PanoramicaTab({
                   />
                 </ComposedChart>
               </ResponsiveContainer>
-            ) : chartGroupBy === 'month' ? (
+            ) : reportsGroupBy === 'month' ? (
               <ResponsiveContainer width="100%" height="100%">
                 <BarChart data={singleSeries}>
                   <CartesianGrid strokeDasharray="3 3" stroke="hsl(var(--border))" />
                   <XAxis dataKey="date" tickFormatter={axisLabel} />
-                  <YAxis tickFormatter={(value) => compactCurrency.format(value)} />
+                  <YAxis tickFormatter={(value) => compactMetric.format(value)} />
                   <Tooltip
-                    formatter={(value: number) => [formatCurrency(value, salesCurrency), t('common.revenue')]}
+                    formatter={(value: number) => [formatChartValue(value), chartMetricLabel]}
                     labelFormatter={axisLabel}
                   />
                   <Bar dataKey="value" fill={VENDOR_COLOR} fillOpacity={0.85} radius={[4, 4, 0, 0]} maxBarSize={36} />
@@ -834,9 +831,9 @@ function PanoramicaTab({
                 <AreaChart data={singleSeries}>
                   <CartesianGrid strokeDasharray="3 3" stroke="hsl(var(--border))" />
                   <XAxis dataKey="date" tickFormatter={axisLabel} />
-                  <YAxis tickFormatter={(value) => compactCurrency.format(value)} />
+                  <YAxis tickFormatter={(value) => compactMetric.format(value)} />
                   <Tooltip
-                    formatter={(value: number) => [formatCurrency(value, salesCurrency), t('common.revenue')]}
+                    formatter={(value: number) => [formatChartValue(value), chartMetricLabel]}
                     labelFormatter={axisLabel}
                   />
                   <Area type="monotone" dataKey="value" stroke={CHART_PRIMARY} strokeWidth={2} fill={AREA_FILL} />
@@ -851,7 +848,6 @@ function PanoramicaTab({
         <CardHeader>
           <div className="flex items-start justify-between gap-2">
             <CardTitle>{groupByLabel}</CardTitle>
-            <GranularityBadge granularity={salesGranularity} />
           </div>
           <CardDescription>
             {formatPeriodLabel(dateRange.start, 'day', language)} – {formatPeriodLabel(dateRange.end, 'day', language)}
@@ -915,20 +911,20 @@ function PanoramicaTab({
                   </thead>
                   <tbody>
                     {pagedSalesRows.map((row) => (
-                      <tr key={`${row.date}-${row.origin}`} className="border-b last:border-0">
+                      <tr key={`${row.date}-${row.origin}-${row.currency}`} className="border-b last:border-0">
                         <td className="py-3 px-4">
-                          {formatPeriodLabel(row.date, row.origin === 'monthly' ? 'month' : 'day', language)}
+                          {axisLabel(row.date)}
                         </td>
                         {showOriginColumn && (
                           <td className="py-3 px-4">
-                            <Badge variant={row.origin === 'monthly' ? 'secondary' : 'outline'}>
-                              {t(row.origin === 'monthly' ? 'reports.origin.monthly' : 'reports.origin.daily')}
+                            <Badge variant={row.origin === 'vendor' ? 'secondary' : 'outline'}>
+                              {t(row.origin === 'vendor' ? 'reports.type.vendor' : 'reports.type.seller')}
                             </Badge>
                           </td>
                         )}
-                        <td className="py-3 px-4 text-right">{formatNumber(Number(row.total_units))}</td>
-                        <td className="py-3 px-4 text-right">{formatCurrency(Number(row.total_sales), row.currency || salesCurrency)}</td>
-                        {!hasVendor && <td className="py-3 px-4 text-right">{formatNumber(Number(row.total_orders))}</td>}
+                        <td className="py-3 px-4 text-right">{row.total_units != null ? formatNumber(Number(row.total_units)) : unavailable}</td>
+                        <td className="py-3 px-4 text-right">{row.total_sales != null ? formatCurrency(Number(row.total_sales), row.currency) : unavailable}</td>
+                        {!hasVendor && <td className="py-3 px-4 text-right">{row.total_orders != null ? formatNumber(Number(row.total_orders)) : unavailable}</td>}
                       </tr>
                     ))}
                   </tbody>
@@ -1075,7 +1071,9 @@ function PanoramicaTab({
             <div className="space-y-2">
               <p className="text-sm text-muted-foreground">{t('analytics.avgOrderValue')}</p>
               <p className="text-2xl font-bold">
-                {formatCurrency(kpis?.average_order_value.value || 0)}
+                {kpis?.average_order_value.is_available && kpis.currency && kpis.average_order_value.value != null
+                  ? formatCurrency(kpis.average_order_value.value, kpis.currency)
+                  : unavailable}
               </p>
             </div>
             <div className="space-y-2">
@@ -1096,7 +1094,7 @@ function PanoramicaTab({
             </div>
             <div className="space-y-2">
               <p className="text-sm text-muted-foreground">{t('analytics.activeProducts')}</p>
-              <p className="text-2xl font-bold">{formatNumber(kpis?.active_asins || 0)}</p>
+              <p className="text-2xl font-bold">{kpis?.active_asins != null ? formatNumber(kpis.active_asins) : unavailable}</p>
             </div>
           </div>
         </CardContent>
@@ -2312,6 +2310,7 @@ export default function Performance() {
     reportsLowStockOnly,
     analyticsGroupBy,
     setReportsGroupBy,
+    setAccountIds,
     setReportsLowStockOnly,
     setAnalyticsGroupBy,
     resetDashboard,
@@ -2329,6 +2328,16 @@ export default function Performance() {
   const trendAsinFilter = searchParams.get('asin') || ''
   const trendClassFilter = (searchParams.get('trend_class') || 'all') as ProductTrendClass | 'all'
   const trendAccountIds = scopedAccountId ? [scopedAccountId] : accountIds
+  useEffect(() => {
+    if (scopedAccountId) setAccountIds([scopedAccountId])
+  }, [scopedAccountId, setAccountIds])
+
+  const clearLinkedAccount = () => {
+    if (!scopedAccountId) return
+    const params = new URLSearchParams(searchParams)
+    params.delete('account_id')
+    setSearchParams(params, { replace: true })
+  }
 
   // Deep-links carrying an asin (Dashboard trend cards) land on Per ASIN; an
   // explicit ?tab= wins when present.
@@ -2364,8 +2373,7 @@ export default function Performance() {
     queryKey: ['accounts'],
     queryFn: () => accountsApi.list(),
   })
-  const salesGranularity = granularityForSelection(allAccounts, accountIds)
-  const adsGranularity = granularityForSelection(allAccounts, trendAccountIds)
+  const salesGranularity = granularityForSelection(allAccounts, trendAccountIds)
 
   const { data: products } = useQuery<Product[]>({
     queryKey: ['analytics-products', trendAccountIds],
@@ -2407,12 +2415,11 @@ export default function Performance() {
         </div>
         <FilterBar onReset={handleResetAll}>
           <DateRangeFilter />
-          <AccountFilter />
+          <AccountFilter onSelectionChange={clearLinkedAccount} />
           {activeTab === 'overview' && (
             <GroupByFilter
               value={reportsGroupBy}
               onChange={setReportsGroupBy}
-              granularity={salesGranularity}
             />
           )}
           {activeTab === 'inventory' && (
@@ -2428,9 +2435,9 @@ export default function Performance() {
               <GroupByFilter
                 value={analyticsGroupBy}
                 onChange={setAnalyticsGroupBy}
-                granularity={adsGranularity}
+                granularity={salesGranularity}
               />
-              <GranularityBadge granularity={adsGranularity} />
+              <GranularityBadge granularity={salesGranularity} />
               <Select value={selectedAsin} onValueChange={setSelectedAsin}>
                 <SelectTrigger className="h-9 w-[220px] text-sm">
                   <SelectValue placeholder={t('analytics.asinFilter')} />
@@ -2470,8 +2477,7 @@ export default function Performance() {
           <PanoramicaTab
             active={activeTab === 'overview'}
             dateRange={dateRange}
-            accountIds={accountIds}
-            trendAccountIds={trendAccountIds}
+            accountIds={trendAccountIds}
             scopedAccountId={scopedAccountId}
             trendAsinFilter={trendAsinFilter}
             trendClassFilter={trendClassFilter}

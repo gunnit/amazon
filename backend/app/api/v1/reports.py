@@ -219,6 +219,7 @@ async def get_sales_aggregated(
             total_order_items_expr().label("total_orders"),
             SalesData.currency,
             func.count(SalesData.shipped_revenue).label("shipped_account_days"),
+            func.count(display_revenue_expr()).label("reported_account_days"),
         )
         .where(
             SalesData.account_id.in_(accounts_query),
@@ -236,11 +237,12 @@ async def get_sales_aggregated(
     return [
         SalesDataAggregated(
             date=row.period_date,
-            total_units=row.total_units or 0,
-            total_sales=row.total_sales or 0,
+            total_units=row.total_units,
+            total_sales=row.total_sales,
             total_orders=row.total_orders,
             currency=row.currency or "EUR",
             shipped_account_days=row.shipped_account_days,
+            reported_account_days=row.reported_account_days,
         )
         for row in rows
     ]

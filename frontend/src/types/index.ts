@@ -635,9 +635,10 @@ export interface SalesData {
 
 export interface SalesAggregated {
   shipped_account_days?: number
+  reported_account_days?: number
   date: string
-  total_units: number
-  total_sales: number
+  total_units: number | null
+  total_sales: number | null
   total_orders: number | null
   currency: string
 }

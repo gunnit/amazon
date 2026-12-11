@@ -9,7 +9,7 @@ import { useFilterStore } from '@/store/filterStore'
 import { useTranslation } from '@/i18n'
 import type { AmazonAccount } from '@/types'
 
-export function AccountFilter() {
+export function AccountFilter({ onSelectionChange }: { onSelectionChange?: () => void } = {}) {
   const { accountIds, toggleAccountId, setAccountIds } = useFilterStore()
   const { t } = useTranslation()
 
@@ -29,22 +29,22 @@ export function AccountFilter() {
   const sellerAccounts = accounts?.filter((a) => a.account_type === 'seller') ?? []
   const vendorAccounts = accounts?.filter((a) => a.account_type === 'vendor') ?? []
 
-  const renderAccountRow = (account: AmazonAccount, isVendor = false) => (
+  const renderAccountRow = (account: AmazonAccount) => (
     <label
       key={account.id}
       className="flex items-center gap-2 cursor-pointer rounded-sm px-1 py-1 hover:bg-accent"
     >
       <Checkbox
         checked={accountIds.includes(account.id)}
-        onCheckedChange={() => toggleAccountId(account.id)}
+        onCheckedChange={() => {
+          toggleAccountId(account.id)
+          onSelectionChange?.()
+        }}
       />
       <span className="text-sm flex-1 truncate">{account.account_name}</span>
       <Badge variant="outline" className="text-[10px] px-1.5 py-0">
         {account.marketplace_country}
       </Badge>
-      {isVendor && (
-        <span className="text-[10px] text-muted-foreground">· {t('filter.monthly')}</span>
-      )}
     </label>
   )
 
@@ -64,7 +64,10 @@ export function AccountFilter() {
             {selectedCount > 0 && (
               <button
                 className="text-xs text-muted-foreground hover:text-foreground"
-                onClick={() => setAccountIds([])}
+                onClick={() => {
+                  setAccountIds([])
+                  onSelectionChange?.()
+                }}
               >
                 {t('common.clear')}
               </button>
@@ -84,7 +87,7 @@ export function AccountFilter() {
                 <p className="px-1 text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
                   {t('filter.vendorGroup')}
                 </p>
-                {vendorAccounts.map((account) => renderAccountRow(account, true))}
+                {vendorAccounts.map((account) => renderAccountRow(account))}
               </div>
             )}
             {(!accounts || accounts.length === 0) && (
