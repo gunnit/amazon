@@ -9,7 +9,7 @@ from app.core.exceptions import AmazonAPIError
 from app.models.amazon_account import AccountType, AmazonAccount
 from app.models.user import Organization
 from app.services.catalog_service import _CURRENCY_BY_MARKETPLACE
-from app.services.data_extraction import DataExtractionService, _vendor_daily_report, vendor_inventory_week
+from app.services.data_extraction import DAILY_TOTAL_ASIN, DataExtractionService, _vendor_daily_report, vendor_inventory_week
 from app.services.vendor_reconnect import clear_candidate, incumbent_matches
 from app.services.vendor_sales_receipts import vendor_report_error_code
 
@@ -39,6 +39,22 @@ def inventory_document_matches(document, start, end):
     # only observed values to every published total, including explicit zeroes.
     return all(sum(row[key] for row in rows if row.get(key) is not None) == total
                for key, total in reported.items())
+
+
+def _verified_sales_day(document, start, end, currency):
+    rows = document.get("salesByAsin")
+    if not currency or not isinstance(document.get("salesAggregate"), list) or not isinstance(rows, list):
+        return None
+    for row in [*document["salesAggregate"], *rows]:
+        day = DataExtractionService._parse_report_date(row.get("startDate")) if isinstance(row, dict) else None
+        if not day or not start <= day <= end:
+            return None
+    for row in rows:
+        asin = row.get("asin")
+        if not isinstance(asin, str) or not asin or asin != asin.strip() or asin == DAILY_TOTAL_ASIN:
+            return None
+    # Each day must independently reconcile to its own ASINs, including COGS.
+    return max(_vendor_daily_report(document, start, end, currency, "SOURCING"), default=None)
 
 
 def _terminal_error_code(error):
@@ -101,6 +117,12 @@ async def verify_candidate(candidate_id, session_factory):
         report_date = candidate.report_date
         consent_at = candidate.created_at.replace(microsecond=0)
         inventory_start, inventory_end = vendor_inventory_week(report_date)
+        rejected_sales_id = candidate.rejected_sales_report_id
+        sales_start = sales_end = report_date
+        if rejected_sales_id:
+            # Only Sales changes. Even across a Sunday, the Inventory proof
+            # and any in-flight Inventory request keep their original week.
+            sales_start, sales_end = report_date - timedelta(days=7), report_date - timedelta(days=1)
         receipts = {"sales": candidate.sales_report_id, "inventory": candidate.inventory_report_id}
         verified = {"sales": candidate.sales_verified_at, "inventory": candidate.inventory_verified_at}
 
@@ -114,7 +136,7 @@ async def verify_candidate(candidate_id, session_factory):
 
     try:
         for capability, start, end, submit, check in (
-            ("sales", report_date, report_date, client.request_vendor_sales_report, client.check_vendor_sales_report),
+            ("sales", sales_start, sales_end, client.request_vendor_sales_report, client.check_vendor_sales_report),
             ("inventory", inventory_start, inventory_end, client.request_vendor_inventory_report, client.check_vendor_inventory_report),
         ):
             if verified[capability]:
@@ -124,23 +146,35 @@ async def verify_candidate(candidate_id, session_factory):
                 receipt = submit(start, end, "SOURCING")
                 if not await save(**{f"{capability}_report_id": receipt}):
                     return 0
+                receipts[capability] = receipt
+            if receipt == rejected_sales_id or receipts["sales"] == receipts["inventory"]:
+                raise AmazonAPIError("Reused Vendor proof receipt", error_code="REPORT_SCOPE_MISMATCH")
             result = check(receipt, start, end, "SOURCING")
             if result is None:
                 continue
             document, created = result
             if created < consent_at:
                 raise AmazonAPIError("Vendor report predates this consent", error_code="REPORT_PREDATES_CONSENT")
+            fields = {}
             if capability == "sales":
-                valid = bool(currency and start in _vendor_daily_report(document, start, end, currency, "SOURCING"))
+                fields["sales_verified_date"] = _verified_sales_day(document, start, end, currency)
+                valid = fields["sales_verified_date"] is not None
             else:
                 valid = inventory_document_matches(document, start, end)
             if not valid:
                 raise AmazonAPIError("Missing or inconsistent Vendor report metrics", error_code="REPORT_DOCUMENT_INVALID")
-            verified[capability] = datetime.now(timezone.utc)
-            if not await save(**{f"{capability}_verified_at": verified[capability]}):
+            verified_at = datetime.now(timezone.utc)
+            fields[f"{capability}_verified_at"] = verified_at
+            if not await save(**fields):
                 return 0
+            verified[capability] = verified_at
     except AmazonAPIError as exc:
         code = _terminal_error_code(exc)
+        if code == "REPORT_DOCUMENT_INVALID" and capability == "sales" and receipt and not rejected_sales_id:
+            # One independent request on the next poll. The rejected document
+            # is never proof. Expiry, scope, consent and activation gates still apply.
+            await save(rejected_sales_report_id=receipt, sales_report_id=None, lease_until=None)
+            return 0
         if code:
             await save(status="failed", failure_code=code, candidate_token_encrypted=None, lease_until=None)
             return 0
