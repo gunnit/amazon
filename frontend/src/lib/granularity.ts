@@ -38,27 +38,28 @@ export function formatPeriodLabel(
   if (groupBy === 'month') {
     return date.toLocaleDateString(locale, { month: 'short', year: 'numeric' })
   }
-  return date.toLocaleDateString(locale, { day: 'numeric', month: 'short', year: 'numeric' })
+  const label = date.toLocaleDateString(locale, { day: 'numeric', month: 'short', year: 'numeric' })
+  if (groupBy === 'week') return language === 'it' ? `Settimana del ${label}` : `Week of ${label}`
+  return label
 }
 
-// On a monthly view, missing months should read as 0, not vanish. Fill the gaps
-// between the first and last present month so a zeroed month stays on the line.
-export function fillMonthlyGaps<T extends { date: string }>(
+// The API returns one bucket start per period. Preserve spacing and gaps on the chart.
+export function fillPeriodGaps<T extends { date: string }>(
   rows: T[],
-  makeZero: (monthKey: string) => T
+  period: 'day' | 'week' | 'month',
+  makeMissing: (date: string) => T
 ): T[] {
   if (rows.length === 0) return rows
-  const byMonth = new Map<string, T>()
-  for (const row of rows) byMonth.set(row.date.slice(0, 7) + '-01', row)
-  const keys = Array.from(byMonth.keys()).sort()
-  const [first, last] = [keys[0], keys[keys.length - 1]]
+  const byDate = new Map(rows.map((row) => [row.date, row]))
+  const dates = [...byDate.keys()].sort()
+  const cursor = new Date(dates[0] + 'T00:00:00Z')
+  const end = new Date(dates[dates.length - 1] + 'T00:00:00Z')
   const out: T[] = []
-  const cursor = new Date(`${first}T00:00:00`)
-  const end = new Date(`${last}T00:00:00`)
   while (cursor <= end) {
-    const key = `${cursor.getFullYear()}-${String(cursor.getMonth() + 1).padStart(2, '0')}-01`
-    out.push(byMonth.get(key) ?? makeZero(key))
-    cursor.setMonth(cursor.getMonth() + 1)
+    const key = cursor.toISOString().slice(0, 10)
+    out.push(byDate.get(key) ?? makeMissing(key))
+    if (period === 'month') cursor.setUTCMonth(cursor.getUTCMonth() + 1)
+    else cursor.setUTCDate(cursor.getUTCDate() + (period === 'week' ? 7 : 1))
   }
   return out
 }

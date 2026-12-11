@@ -37,11 +37,12 @@ class SalesDataResponse(BaseModel):
 class SalesDataAggregated(BaseModel):
     """Aggregated sales data."""
     date: date
-    total_units: int
-    total_sales: Decimal
+    total_units: int | None
+    total_sales: Decimal | None
     total_orders: int | None
     currency: str
     shipped_account_days: int = 0
+    reported_account_days: int = 0
 
 
 class InventoryDataResponse(BaseModel):
