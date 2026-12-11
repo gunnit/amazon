@@ -644,6 +644,7 @@ export interface SalesAggregated {
 }
 
 export interface InventoryReportItem {
+  unverified_fields?: string[]
   id: number
   account_id: string
   snapshot_date: string
@@ -651,12 +652,12 @@ export interface InventoryReportItem {
   title: string | null
   sku: string | null
   fnsku: string | null
-  afn_fulfillable_quantity: number
-  afn_inbound_working_quantity: number
-  afn_inbound_shipped_quantity: number
-  afn_reserved_quantity: number
-  afn_total_quantity: number
-  mfn_fulfillable_quantity: number
+  afn_fulfillable_quantity: number | null
+  afn_inbound_working_quantity: number | null
+  afn_inbound_shipped_quantity: number | null
+  afn_reserved_quantity: number | null
+  afn_total_quantity: number | null
+  mfn_fulfillable_quantity: number | null
 }
 
 export interface AdvertisingMetricsItem {

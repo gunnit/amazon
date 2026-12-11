@@ -50,6 +50,25 @@ def vendor_inventory_week(today: date) -> tuple[date, date]:
     end = today - timedelta(days=days_back)
     return end - timedelta(days=6), end
 
+
+def vendor_inventory_quantities(row: dict) -> dict[str, int | None]:
+    """Translate a Vendor snapshot, retaining Amazon's unreported quantities."""
+    sellable = row.get("sellableOnHandInventoryUnits")
+    unsellable = row.get("unsellableOnHandInventoryUnits")
+    open_po = row.get("openPurchaseOrderUnits")
+    for value in (sellable, unsellable, open_po):
+        if value is not None and (type(value) is not int or value < 0):
+            raise AmazonAPIError("Invalid Vendor inventory quantity", error_code="REPORT_DOCUMENT_INVALID")
+    return {
+        "afn_fulfillable_quantity": sellable,
+        "afn_inbound_working_quantity": open_po,
+        "afn_inbound_shipped_quantity": None,
+        "afn_reserved_quantity": unsellable,
+        "afn_total_quantity": sellable + unsellable if sellable is not None and unsellable is not None else None,
+        "mfn_fulfillable_quantity": None,
+    }
+
+
 # Pause between windows during a historical backfill to avoid throttling the
 # vendor sales report API with rapid back-to-back requests.
 VENDOR_BACKFILL_WINDOW_PAUSE_SECONDS = 3.0
@@ -1707,6 +1726,8 @@ class DataExtractionService:
             "afn_reserved_quantity": stmt.excluded.afn_reserved_quantity,
             "afn_total_quantity": stmt.excluded.afn_total_quantity,
             "mfn_fulfillable_quantity": stmt.excluded.mfn_fulfillable_quantity,
+            # Keep the original raw readings for audits after a verified reimport.
+            "vendor_quantity_provenance": InventoryData.vendor_quantity_provenance.concat({"unverified_fields": []}),
         }
         if values.get("sku"):
             set_values["sku"] = stmt.excluded.sku
@@ -1850,35 +1871,29 @@ class DataExtractionService:
             payload = client.get_vendor_inventory_report(week_start, week_end, distributor_view="SOURCING")
         rows = payload.get("inventoryByAsin") or []
 
-        count = 0
+        records = []
         for row in rows:
             asin = (row.get("asin") or "").strip()
             if not asin:
                 continue
-            sellable = int(row.get("sellableOnHandInventoryUnits") or 0)
-            unsellable = int(row.get("unsellableOnHandInventoryUnits") or 0)
-            open_po = int(row.get("openPurchaseOrderUnits") or 0)
-            await self._upsert_inventory_record({
+            records.append({
                 "account_id": account.id,
                 "snapshot_date": week_end,
                 "asin": asin,
                 "sku": None,
                 "fnsku": None,
-                "afn_fulfillable_quantity": sellable,
-                "afn_inbound_working_quantity": open_po,
-                "afn_inbound_shipped_quantity": 0,
-                "afn_reserved_quantity": unsellable,
-                "afn_total_quantity": sellable + unsellable,
-                "mfn_fulfillable_quantity": 0,
+                **vendor_inventory_quantities(row),
             })
-            count += 1
+
+        for values in records:
+            await self._upsert_inventory_record(values)
 
         await self.db.flush()
         logger.info(
             "Synced %d vendor inventory rows for %s (week %s..%s)",
-            count, account.account_name, week_start, week_end,
+            len(records), account.account_name, week_start, week_end,
         )
-        return count
+        return len(records)
 
     # ---- Products ----
 

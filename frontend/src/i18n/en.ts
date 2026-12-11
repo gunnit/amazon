@@ -574,6 +574,7 @@ const en: Record<string, string> = {
   'progress.failed': 'Failed',
   'progress.generationFailed': 'Generation failed',
   'reports.onHand': 'On Hand',
+  'reports.stockUnverified': 'Unverified',
   'reports.inbound': 'Inbound',
   'reports.noLowStock': 'No low-stock items found',
   'reports.noInventory': 'Connect an account and sync to view inventory data',

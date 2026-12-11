@@ -4,7 +4,7 @@ from datetime import date, datetime, time as dt_time, timedelta, timezone
 from uuid import UUID
 from fastapi import APIRouter, HTTPException, Query, status
 from fastapi.responses import Response, StreamingResponse
-from sqlalchemy import select, func, Date, cast
+from sqlalchemy import and_, select, func, Date, cast
 from sqlalchemy.orm import selectinload
 
 from app.api.deps import CurrentUser, CurrentOrganization, DbSession
@@ -359,7 +359,12 @@ async def get_inventory_data(
             AmazonAccount.id.in_(list(dict.fromkeys(selected_account_ids)))
         )
 
-    query = select(InventoryData).where(InventoryData.account_id.in_(accounts_query))
+    from app.services.inventory_metrics import available_inventory_expr, latest_inventory_dates
+
+    query = (select(InventoryData, Product.title)
+             .join(AmazonAccount, AmazonAccount.id == InventoryData.account_id)
+             .outerjoin(Product, and_(Product.account_id == InventoryData.account_id, Product.asin == InventoryData.asin))
+             .where(InventoryData.account_id.in_(accounts_query)))
 
     if snapshot_date:
         query = query.where(InventoryData.snapshot_date == snapshot_date)
@@ -369,35 +374,23 @@ async def get_inventory_data(
         if end_date:
             query = query.where(InventoryData.snapshot_date <= end_date)
     else:
-        max_date_query = select(func.max(InventoryData.snapshot_date)).where(
-            InventoryData.account_id.in_(accounts_query)
-        )
-        result = await db.execute(max_date_query)
-        latest_snapshot = result.scalar() or date.today()
-        query = query.where(InventoryData.snapshot_date == latest_snapshot)
+        latest = latest_inventory_dates(accounts_query)
+        query = query.join(latest, and_(latest.c.account_id == InventoryData.account_id,
+                                        latest.c.snapshot_date == InventoryData.snapshot_date))
 
     if selected_asins:
         query = query.where(InventoryData.asin.in_(list(dict.fromkeys(selected_asins))))
 
     if low_stock_only:
-        query = query.where(InventoryData.afn_fulfillable_quantity < 10)
+        query = query.where(available_inventory_expr() < 10)
 
     query = query.order_by(InventoryData.snapshot_date.desc(), InventoryData.asin).limit(limit)
 
     result = await db.execute(query)
-    rows = result.scalars().all()
-
-    if rows:
-        titles_result = await db.execute(
-            select(Product.asin, Product.title).where(
-                Product.account_id.in_(accounts_query),
-                Product.asin.in_({row.asin for row in rows}),
-            )
-        )
-        titles = {asin: title for asin, title in titles_result.all() if title}
-        for row in rows:
-            row.title = titles.get(row.asin)
-
+    rows = []
+    for row, title in result.all():
+        row.title = title
+        rows.append(row)
     return rows
 
 

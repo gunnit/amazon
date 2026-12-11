@@ -284,12 +284,7 @@ async def test_inventory_endpoint_uses_date_range_filters():
 
 @pytest.mark.asyncio
 async def test_inventory_endpoint_defaults_to_latest_snapshot_when_no_date_filters():
-    db = FakeDb(
-        [
-            FakeResult(scalar_value=date(2026, 4, 13)),
-            FakeResult(values=[]),
-        ]
-    )
+    db = FakeDb([FakeResult(values=[])])
 
     rows = await REPORTS_MODULE.get_inventory_data(
         current_user=None,
@@ -306,13 +301,10 @@ async def test_inventory_endpoint_defaults_to_latest_snapshot_when_no_date_filte
         limit=100,
     )
 
-    latest_query = db.queries[0]
-    inventory_query = db.queries[1]
-    compiled = inventory_query.compile()
-
     assert rows == []
-    assert "max(inventory_data.snapshot_date)" in str(latest_query)
-    assert compiled.params["snapshot_date_1"] == date(2026, 4, 13)
+    assert len(db.queries) == 1
+    assert "max(inventory_data.snapshot_date)" in str(db.queries[0])
+    assert "GROUP BY inventory_data.account_id" in str(db.queries[0])
 
 
 @pytest.mark.asyncio
