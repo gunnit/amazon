@@ -12,6 +12,7 @@ const prefix = 'accounts.vendorReconnect.'
 
 function candidateStatus(candidate: VendorReconnectCandidate, now = Date.now()) {
   const active = candidate.status === 'pending' || candidate.status === 'verified'
+  if (candidate.failure_code === 'VENDOR_RECONNECT_STALE_BINDING') return 'stale'
   if (candidate.failure_code === 'VENDOR_RECONNECT_EXPIRED' || (active && Date.parse(candidate.expires_at) <= now)) return 'expired'
   if (candidate.status === 'verified' && (!candidate.sales_verified_at || !candidate.inventory_verified_at)) return 'pending'
   return candidate.status
@@ -29,6 +30,7 @@ export function VendorReconnectControl({ account, organizationId, onReconnect }:
   const key = ['vendor-reconnect', organizationId, account.id]
   const query = useQuery({
     queryKey: key,
+    enabled: account.is_active,
     queryFn: () => accountsApi.getVendorReconnect(account.id),
     refetchInterval: ({ state }) => {
       const row = state.data
@@ -62,16 +64,22 @@ export function VendorReconnectControl({ account, organizationId, onReconnect }:
         client.invalidateQueries({ queryKey: ['accounts-summary'] }),
       ])
     },
-    onError: (error) => {
+    onError: (error, id) => {
       const detail = isAxiosError(error) ? error.response?.data?.detail : null
+      const code = typeof detail === 'string' ? detail : detail?.code
+      if (code === 'VENDOR_RECONNECT_EXPIRED' || code === 'VENDOR_RECONNECT_STALE_BINDING') {
+        client.setQueryData<VendorReconnectCandidate | null>(key, (row) =>
+          row?.id === id ? { ...row, status: 'failed', failure_code: code } : row)
+      }
       setReviewId(null)
       toast({ variant: 'destructive', title: t(prefix + 'activateError'),
-        description: errorText(typeof detail === 'string' ? detail : detail?.code, 'refresh') })
+        description: errorText(code, 'refresh') })
       void client.invalidateQueries({ queryKey: key })
       void client.invalidateQueries({ queryKey: ['accounts'] })
     },
   })
 
+  if (!account.is_active) return <p className="mt-1 max-w-56 text-xs text-muted-foreground">{t(prefix + 'inactive')}</p>
   if (query.isError) {
     return <div onClick={(event) => event.stopPropagation()} className="mt-1 grid justify-items-start gap-1 text-xs">
       <span>{t(prefix + 'unavailable')}</span>
@@ -80,7 +88,8 @@ export function VendorReconnectControl({ account, organizationId, onReconnect }:
   }
   if (query.isPending) return <p className="mt-1 text-xs text-muted-foreground">{t('common.loading')}</p>
   const showProofs = candidate && (status === 'pending' || status === 'verified' || status === 'failed')
-  const allowConsent = !candidate || status === 'failed' || status === 'expired' || status === 'activated' || status === 'superseded'
+  const allowConsent = status === 'stale' ? account.sync_error_code === 'VENDOR_MARKETPLACE_MISMATCH'
+    : !candidate || status === 'failed' || status === 'expired' || status === 'activated' || status === 'superseded'
   return (
     <div className="mt-1 grid min-w-32 justify-items-start gap-1 text-xs" onClick={(event) => event.stopPropagation()}>
       {status && <span className="font-medium">{t(prefix + status)}</span>}
@@ -114,7 +123,7 @@ export function VendorReconnectControl({ account, organizationId, onReconnect }:
               <DialogFooter>
                 <Button variant="outline" onClick={() => setReviewId(null)} disabled={activate.isPending}>{t('common.cancel')}</Button>
                 <Button disabled={activate.isPending} onClick={() => {
-                  if (candidateStatus(candidate) === 'verified' && reviewId === candidate.id) activate.mutate(candidate.id)
+                  if (account.is_active && candidateStatus(candidate) === 'verified' && reviewId === candidate.id) activate.mutate(candidate.id)
                   else void query.refetch()
                 }}>{t(prefix + 'activate')}</Button>
               </DialogFooter>

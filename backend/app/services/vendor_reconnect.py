@@ -191,7 +191,9 @@ async def has_retail_history(db, account_id):
     queries = [exists().where(table.account_id == account_id) for table in sources]
     queries.append(
         exists().where(
-            VendorSalesReportRequest.account_id == account_id, VendorSalesReportRequest.status == "completed"
+            VendorSalesReportRequest.account_id == account_id,
+            VendorSalesReportRequest.retired_by_candidate_id.is_(None),
+            VendorSalesReportRequest.status == "completed",
         )
     )
     return any((await db.execute(select(*queries))).one())
@@ -238,6 +240,8 @@ async def activate_candidate(db, organization_id, account_id, candidate_id, acto
         candidate.marketplace_id,
         candidate.marketplace_country,
     ):
+        clear_candidate(candidate, "failed", "VENDOR_RECONNECT_STALE_BINDING")
+        await db.commit()
         raise HTTPException(409, "VENDOR_RECONNECT_STALE_BINDING")
     if await db.scalar(
         select(
@@ -254,13 +258,14 @@ async def activate_candidate(db, organization_id, account_id, candidate_id, acto
         raise HTTPException(409, "VENDOR_RECONNECT_RETAIL_HISTORY")
     if account.sync_status == SyncStatus.SYNCING or account.last_backfill_status == "running":
         raise HTTPException(409, "VENDOR_RECONNECT_SYNC_IN_PROGRESS")
-    # Old pending order/report work is bound to the prior grant; never hand it to its replacement.
+    # Preserve the old reports' original outcomes, including the scope of each SOURCING-only decision.
     await db.execute(
         update(VendorSalesReportRequest)
         .where(
-            VendorSalesReportRequest.account_id == account_id, VendorSalesReportRequest.status == "pending"
+            VendorSalesReportRequest.account_id == account_id,
+            VendorSalesReportRequest.retired_by_candidate_id.is_(None),
         )
-        .values(status="failed", last_error_code="VENDOR_GRANT_REPLACED", poll_lease_until=None)
+        .values(retired_by_candidate_id=candidate.id, poll_lease_until=None)
     )
     account.sp_api_refresh_token_encrypted = candidate.candidate_token_encrypted
     account.seller_id = candidate.returned_partner_id

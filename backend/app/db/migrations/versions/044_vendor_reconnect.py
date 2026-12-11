@@ -69,5 +69,12 @@ def upgrade():
     )
 
 
+    op.add_column("vendor_sales_report_requests", sa.Column("retired_by_candidate_id", UUID(as_uuid=True)))
+    op.create_foreign_key("fk_vendor_receipt_retired_by", "vendor_sales_report_requests", "vendor_reconnect_candidates",
+                          ["retired_by_candidate_id"], ["id"], deferrable=True, initially="DEFERRED")
+
+
 def downgrade():
+    op.drop_constraint("fk_vendor_receipt_retired_by", "vendor_sales_report_requests", type_="foreignkey")
+    op.drop_column("vendor_sales_report_requests", "retired_by_candidate_id")
     op.drop_table("vendor_reconnect_candidates")

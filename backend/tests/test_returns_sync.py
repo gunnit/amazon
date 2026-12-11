@@ -254,6 +254,12 @@ async def test_sync_account_continues_when_inventory_step_fails(monkeypatch):
         def where(self, *_args, **_kwargs):
             return self
 
+        def with_for_update(self):
+            return self
+
+        def execution_options(self, **_kwargs):
+            return self
+
     async def fake_touch(_account):
         return None
 
@@ -353,6 +359,12 @@ async def test_sync_account_allows_ads_only_accounts(monkeypatch):
 
     class _FakeSelect:
         def where(self, *_args, **_kwargs):
+            return self
+
+        def with_for_update(self):
+            return self
+
+        def execution_options(self, **_kwargs):
             return self
 
     async def fake_touch(_account):

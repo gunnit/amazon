@@ -687,10 +687,15 @@ export function AccountsSection({ embedded = false }: { embedded?: boolean }) {
       queryClient.invalidateQueries({ queryKey: ['accounts'] })
       queryClient.invalidateQueries({ queryKey: ['accounts-summary'] })
     } else {
+      const reason = searchParams.get('reason')
+      if (reason === 'vendor_reconnect_inactive' || reason === 'vendor_reconnect_expired' || reason === 'missing_partner_id') {
+        void queryClient.invalidateQueries({ queryKey: ['vendor-reconnect'] })
+        void queryClient.invalidateQueries({ queryKey: ['accounts'] })
+      }
       toast({
         variant: 'destructive',
         title: t('accounts.oauthErrorTitle'),
-        description: translateCode(t, 'accounts.oauthError', searchParams.get('reason')),
+        description: translateCode(t, 'accounts.oauthError', reason),
       })
     }
     const nextParams = new URLSearchParams(searchParams)

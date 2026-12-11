@@ -194,6 +194,11 @@ async def test_activation_rechecks_evidence_and_current_binding(scope, reason):
         await accounts.activate_vendor_reconnect(account.id, c.id, admin, org, db)
     assert denied.value.status_code == 409 and account.seller_id == "old-group"
     assert decrypt_value(account.advertising_refresh_token_encrypted) == "ad-grant"
+    if reason in ("changed_incumbent", "expired"):
+        latest = await accounts.get_vendor_reconnect(account.id, admin, org, db)
+        assert latest.status == "failed"
+        assert latest.failure_code == denied.value.detail
+        assert c.candidate_token_encrypted is None
 
 
 async def test_binding_scope_admin_and_mismatch_are_required(scope):
@@ -256,3 +261,117 @@ async def test_foreign_organization_cannot_read_or_promote_vendor_candidate(scop
     with pytest.raises(HTTPException) as denied:
         await accounts.activate_vendor_reconnect(account.id, c.id, admin, other_org, db)
     assert denied.value.status_code == 404
+
+
+async def test_replacement_grant_never_reuses_old_companion_or_terminal_authority(scope, monkeypatch):
+    from unittest.mock import Mock
+    from app.models.vendor_reconnect import VendorReconnectCandidate as Candidate
+    from app.models.vendor_sales_report import VendorSalesReportRequest as Receipt
+    from app.services.data_extraction import DataExtractionService
+    from app.services.vendor_sales_receipts import VendorSalesReceipts
+    from app.services import extraction_runner
+
+    db, org, admin, _, account, _ = scope
+    await receive(db, await begin(db, org, admin, account))
+    candidate = await db.scalar(select(Candidate).where(Candidate.account_id == account.id))
+    now = datetime.now(timezone.utc)
+    candidate.status = "verified"
+    candidate.verified_at = candidate.sales_verified_at = candidate.inventory_verified_at = now
+    candidate.sales_report_id = "verified-sales"
+    candidate.inventory_report_id = "verified-inventory"
+    scope_fields = dict(
+        account_id=account.id,
+        marketplace_id=account.marketplace_id,
+        start_date=candidate.report_date,
+        end_date=candidate.report_date,
+        requested_at=now,
+    )
+    manufacturing = Receipt(
+        **scope_fields,
+        report_id="old-m",
+        distributor_view="MANUFACTURING",
+        status="failed",
+        last_error_code="VENDOR_SOURCING_ONLY",
+    )
+    sourcing = Receipt(**scope_fields, report_id="old-s", distributor_view="SOURCING", status="pending")
+    db.add_all([manufacturing, sourcing])
+    await db.commit()
+    monkeypatch.setattr(extraction_runner, "initial_sync_in_thread", lambda aid: None)
+    await accounts.activate_vendor_reconnect(account.id, candidate.id, admin, org, db)
+    client = Mock(marketplace=SimpleNamespace(marketplace_id=account.marketplace_id))
+    client.request_vendor_sales_report.side_effect = lambda start, end, view: "new-" + view
+    service = DataExtractionService(db)
+    service._create_sp_api_client = Mock(return_value=client)
+    queue = VendorSalesReceipts(service)
+    assert await queue.resume(account, org, 5) == 0
+    service._create_sp_api_client.assert_not_called()
+    day = candidate.report_date
+    new_s = await queue._register(client, account, day, day, "SOURCING", only_if_missing=True)
+    assert new_s.report_id == "new-SOURCING" and not await queue._sourcing_policy(new_s)
+    new_m = await queue._register(client, account, day, day, "MANUFACTURING")
+    assert new_m.report_id == "new-MANUFACTURING"
+    await db.refresh(manufacturing)
+    await db.refresh(sourcing)
+    assert manufacturing.retired_by_candidate_id == sourcing.retired_by_candidate_id == candidate.id
+    assert (manufacturing.status, manufacturing.last_error_code, sourcing.status) == (
+        "failed",
+        "VENDOR_SOURCING_ONLY",
+        "pending",
+    )
+
+
+async def test_full_sync_refreshes_a_preloaded_vendor_grant_before_client_creation(scope):
+    from app.models.amazon_account import SyncStatus
+    from app.services.data_extraction import DataExtractionService
+    from sqlalchemy import update
+
+    db, _, _, _, account, _ = scope
+    original = account.sp_api_refresh_token_encrypted
+    new_token = encrypt_value("actual-current-grant")
+    async with async_sessionmaker(db.bind)() as separate:
+        await separate.execute(
+            update(AmazonAccount)
+            .where(AmazonAccount.id == account.id)
+            .values(sp_api_refresh_token_encrypted=new_token)
+        )
+        await separate.commit()
+    assert account.sp_api_refresh_token_encrypted == original
+    service = DataExtractionService(db)
+
+    async def verify_committed_claim(current):
+        assert current.sp_api_refresh_token_encrypted == new_token
+        async with async_sessionmaker(db.bind)() as reader:
+            status = await reader.scalar(
+                select(AmazonAccount.sync_status).where(AmazonAccount.id == current.id)
+            )
+            assert status == SyncStatus.SYNCING
+        raise RuntimeError("verified current grant and committed claim")
+
+    service._load_organization = verify_committed_claim
+    with pytest.raises(RuntimeError, match="verified current grant and committed claim"):
+        await service.sync_account(account.id)
+
+
+async def test_standalone_inventory_cannot_publish_an_old_vendor_grant(scope):
+    from sqlalchemy import update
+    from unittest.mock import AsyncMock, Mock
+
+    from app.core.exceptions import AmazonAPIError
+    from app.services.data_extraction import DataExtractionService
+
+    db, _, _, _, account, _ = scope
+    async with async_sessionmaker(db.bind)() as separate:
+        await separate.execute(
+            update(AmazonAccount)
+            .where(AmazonAccount.id == account.id)
+            .values(sp_api_refresh_token_encrypted=encrypt_value("replacement-grant"))
+        )
+        await separate.commit()
+    service = DataExtractionService(db)
+    client = Mock()
+    client.get_vendor_inventory_report.return_value = {"inventoryByAsin": [{"asin": "SYNTHETIC"}]}
+    service._create_sp_api_client = Mock(return_value=client)
+    service._upsert_inventory_record = AsyncMock()
+    with pytest.raises(AmazonAPIError):
+        await service.sync_vendor_inventory(account)
+    service._upsert_inventory_record.assert_not_called()

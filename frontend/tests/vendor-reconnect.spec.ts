@@ -18,7 +18,7 @@ const initial = {
   activated_at: null as string | null, failure_code: null as string | null,
 }
 
-async function setup(page: Page, role = 'admin', candidate = { ...initial }) {
+async function setup(page: Page, role = 'admin', candidate = { ...initial }, active = true) {
   const calls = { read: 0, activate: 0, accounts: 0, consent: 0 }
   await page.addInitScript(() => localStorage.setItem('access_token', 'test-token'))
   await page.route('**/api/v1/**', async (route) => {
@@ -26,7 +26,7 @@ async function setup(page: Page, role = 'admin', candidate = { ...initial }) {
     let response: unknown = []
     if (path === '/api/v1/accounts') {
       calls.accounts++
-      response = [base, { ...base, id: sellerId, account_name: 'Esempio Seller', account_type: 'seller' }]
+      response = [{ ...base, is_active: active }, { ...base, id: sellerId, account_name: 'Esempio Seller', account_type: 'seller' }]
     } else if (path === '/api/v1/auth/me') {
       response = { id, email: 'example@test.invalid', full_name: 'Esempio', is_active: true }
     } else if (path === '/api/v1/auth/organization') {
@@ -178,3 +178,46 @@ test('pending Vendor cannot replace its verified binding in the manual edit dial
   await expect(modal).toContainText('Per cambiare le credenziali Vendor')
   await expect(modal.locator('input[type=password]')).toHaveCount(0)
 })
+
+test('inactive Vendor account offers no activation or consent even for a verified candidate', async ({ page }) => {
+  const candidate = { ...initial, status: 'verified', verified_at: initial.sales_verified_at, inventory_verified_at: initial.sales_verified_at }
+  const calls = await setup(page, 'admin', candidate, false)
+  await page.goto('/accounts')
+  const row = page.getByRole('row').filter({ hasText: 'Esempio Vendor' })
+  await expect(row).toContainText('Account Vendor inattivo')
+  await expect(row.getByRole('button', { name: /Esamina e attiva|Ricollega SP-API/ })).toHaveCount(0)
+  await row.click()
+  await expect(page.getByRole('dialog')).toContainText('Account Vendor inattivo')
+  await expect(page.getByRole('dialog').getByRole('button', { name: /Esamina e attiva|Ricollega SP-API/ })).toHaveCount(0)
+  expect(calls.read).toBe(0)
+  expect(calls.activate).toBe(0)
+})
+
+test('a request invalidated by a changed Vendor binding stays closed after reload', async ({ page }) => {
+  const candidate = { ...initial, status: 'failed', failure_code: 'VENDOR_RECONNECT_STALE_BINDING' }
+  const calls = await setup(page, 'admin', candidate)
+  await page.goto('/accounts')
+  const row = page.getByRole('row').filter({ hasText: 'Esempio Vendor' })
+  await expect(row).toContainText('Richiesta chiusa per cambio di collegamento')
+  await page.reload()
+  await expect(row.getByRole('button', { name: /Esamina e attiva|Ricollega SP-API/ })).toHaveCount(0)
+  expect(calls.activate).toBe(0)
+  expect(calls.consent).toBe(0)
+})
+
+for (const [reason, message] of [
+  ['vendor_reconnect_inactive', 'La richiesta di collegamento è stata sostituita o chiusa.'],
+  ['vendor_reconnect_expired', 'Il consenso Vendor è scaduto.'],
+  ['missing_partner_id', 'Amazon non ha restituito l’ID del partner.'],
+]) {
+  test('Vendor callback explains ' + reason + ' and preserves the latest pending check', async ({ page }) => {
+    const calls = await setup(page)
+    await page.goto('/accounts?amazon_status=error&reason=' + reason)
+    await expect(page.getByText(message, { exact: false }).first()).toBeVisible()
+    await expect(page).toHaveURL(/\/accounts$/)
+    const row = page.getByRole('row').filter({ hasText: 'Esempio Vendor' })
+    await expect(row).toContainText('Verifica Vendor in corso')
+    await expect(row.getByRole('button', { name: /Ricollega SP-API|Esamina e attiva/ })).toHaveCount(0)
+    expect(calls.consent).toBe(0)
+  })
+}

@@ -11,6 +11,7 @@ from app.models.user import Organization
 from app.services.catalog_service import _CURRENCY_BY_MARKETPLACE
 from app.services.data_extraction import DataExtractionService, _vendor_daily_report, vendor_inventory_week
 from app.services.vendor_reconnect import clear_candidate, incumbent_matches
+from app.services.vendor_sales_receipts import vendor_report_error_code
 
 logger = logging.getLogger(__name__)
 
@@ -25,13 +26,30 @@ def inventory_document_matches(document, start, end):
         if (not isinstance(row, dict) or str(row.get("startDate", ""))[:10] != start.isoformat()
                 or str(row.get("endDate", ""))[:10] != end.isoformat()
                 or not any(name in row for name in quantity_names)
-                or any(row.get(name) is not None and type(row[name]) is not int for name in quantity_names)):
+                or any(row.get(name) is not None and (type(row[name]) is not int or row[name] < 0)
+                       for name in quantity_names)):
             return False
     asins = [row.get("asin") for row in rows]
-    return (any(type(totals[0].get(name)) is int for name in quantity_names)
-            and all(isinstance(asin, str) and asin.strip() for asin in asins)
-            and len(asins) == len(set(asins))
-            and (bool(rows) or totals[0].get("sellableOnHandInventoryUnits") == 0))
+    if not all(isinstance(asin, str) and asin.strip() for asin in asins) or len(asins) != len(set(asins)):
+        return False
+    reported = {key: totals[0][key] for key in quantity_names if totals[0].get(key) is not None}
+    if not reported:
+        return False
+    # Amazon can include ASINs with null quantities in a valid snapshot. Compare
+    # only observed values to every published total, including explicit zeroes.
+    return all(sum(row[key] for row in rows if row.get(key) is not None) == total
+               for key, total in reported.items())
+
+
+def _terminal_error_code(error):
+    code = vendor_report_error_code(error)
+    if code.casefold().replace("_", "") in {"401", "403", "unauthorized", "forbidden", "accessdenied", "accessdeniedexception"}:
+        return "VENDOR_REPORT_ACCESS_DENIED"
+    if code in {"REPORT_FATAL", "REPORT_CANCELLED", "REPORT_DOCUMENT_INVALID", "REPORT_SCOPE_MISMATCH",
+                "REPORT_STATUS_INVALID", "REPORT_NOT_FOUND", "MISSING_CREDENTIALS", "VENDOR_MARKETPLACE_MISMATCH",
+                "VENDOR_SOURCING_ONLY", "REPORT_PREDATES_CONSENT"}:
+        return code
+    return None
 
 
 async def list_candidates(db):
@@ -81,6 +99,7 @@ async def verify_candidate(candidate_id, session_factory):
         candidate.lease_until, candidate.last_checked_at = lease_until, now
         currency = _CURRENCY_BY_MARKETPLACE.get(candidate.marketplace_country)
         report_date = candidate.report_date
+        consent_at = candidate.created_at.replace(microsecond=0)
         inventory_start, inventory_end = vendor_inventory_week(report_date)
         receipts = {"sales": candidate.sales_report_id, "inventory": candidate.inventory_report_id}
         verified = {"sales": candidate.sales_verified_at, "inventory": candidate.inventory_verified_at}
@@ -108,7 +127,9 @@ async def verify_candidate(candidate_id, session_factory):
             result = check(receipt, start, end, "SOURCING")
             if result is None:
                 continue
-            document, _ = result
+            document, created = result
+            if created < consent_at:
+                raise AmazonAPIError("Vendor report predates this consent", error_code="REPORT_PREDATES_CONSENT")
             if capability == "sales":
                 valid = bool(currency and start in _vendor_daily_report(document, start, end, currency, "SOURCING"))
             else:
@@ -119,9 +140,9 @@ async def verify_candidate(candidate_id, session_factory):
             if not await save(**{f"{capability}_verified_at": verified[capability]}):
                 return 0
     except AmazonAPIError as exc:
-        if exc.error_code in {"REPORT_FATAL", "REPORT_CANCELLED", "REPORT_DOCUMENT_INVALID", "REPORT_SCOPE_MISMATCH",
-                              "REPORT_STATUS_INVALID", "MISSING_CREDENTIALS"}:
-            await save(status="failed", failure_code=exc.error_code, candidate_token_encrypted=None, lease_until=None)
+        code = _terminal_error_code(exc)
+        if code:
+            await save(status="failed", failure_code=code, candidate_token_encrypted=None, lease_until=None)
             return 0
         # Provider outages and quota limits are retried against the same report IDs.
         logger.info("Vendor verification deferred for candidate %s", candidate_id)
