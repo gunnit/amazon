@@ -918,8 +918,10 @@ async def get_returns_analysis(
 
     metrics = await return_period_metrics(db, accounts_query, date_from, date_to, asin=asin)
     if metrics.superseded_events:
-        returns_filters.append(~tuple_(ReturnData.account_id, ReturnData.return_date, ReturnData.asin).in_(
-            metrics.superseded_events))
+        returns_filters.append(~tuple_(
+            ReturnData.account_id, ReturnData.return_date, func.coalesce(ReturnData.asin, ""),
+            func.coalesce(ReturnData.distributor_view, ""),
+        ).in_(metrics.superseded_events))
 
     reason_rows = (
         await db.execute(

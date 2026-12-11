@@ -9,6 +9,12 @@ from sqlalchemy.orm import Mapped, mapped_column
 from app.db.base import Base
 
 
+RETURN_EVIDENCE_STATUS = "returns_only"
+RETURN_REPLAY_STATUS = "return_retry"
+RETURN_EVIDENCE_STATUSES = (RETURN_EVIDENCE_STATUS, RETURN_REPLAY_STATUS)
+PENDING_SALES_STATUSES = ("pending", RETURN_REPLAY_STATUS)
+
+
 class VendorSalesReportRequest(Base):
     __tablename__ = "vendor_sales_report_requests"
     __table_args__ = (

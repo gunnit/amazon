@@ -175,3 +175,51 @@ async def test_manufacturing_returns_never_use_a_sourcing_shipped_denominator(sc
     assert mixed.return_rate_over_time[0].return_rate is None and mixed.top_asins_by_returns[0].return_rate is None
     sourcing = await analyze(scope, [other_vendor], "ITEM")
     assert sourcing.summary.return_rate == 0.0 and sourcing.summary.return_rate_available
+
+async def test_returns_only_evidence_does_not_establish_sales_or_change_return_authority(scope):
+    from app.api.v1.analytics import get_dashboard_kpis
+    from app.models.vendor_sales_report import VendorSalesReportRequest as Receipt
+
+    db, org, accounts = scope
+    vendor = accounts[2]
+    base = dict(account_id=vendor.id, marketplace_id=vendor.marketplace_id, report_period="DAY",
+                start_date=DAY, end_date=DAY, status="returns_only", applied_dates=[])
+    db.add(Receipt(**base, report_id="authenticated-unit-total", distributor_view="MANUFACTURING",
+                   applied_return_totals={str(DAY): 0}))
+    db.add(Receipt(**base, report_id="non-native-sourcing", distributor_view="SOURCING", sourcing_only=False,
+                   applied_return_totals={str(DAY): 11}))
+    await db.flush()
+    result = await analyze(scope, [vendor])
+    assert result.summary.coverage == "full" and result.summary.total_returns == 0
+    assert result.summary.sources == ["vendor_manufacturing"] and result.summary.return_rate is None
+    sales = await get_dashboard_kpis(None, org, db, DAY, DAY, [vendor.id], None, None)
+    assert not sales.total_revenue.is_available and not sales.total_units.is_available
+
+async def test_tagged_alternate_event_cannot_be_relabelled_by_native_evidence(scope):
+    from datetime import timedelta
+    from sqlalchemy import func, select
+    from app.models.vendor_sales_report import VendorSalesReportRequest as Receipt
+
+    db, org, accounts = scope
+    vendor = accounts[2]
+    day2 = DAY + timedelta(days=1)
+    db.add_all([
+        ReturnData(account_id=vendor.id, return_date=DAY, asin="ITEM", quantity=1, distributor_view="SOURCING",
+                   reason="alternate"),
+        ReturnData(account_id=vendor.id, return_date=day2, asin="ITEM", quantity=1, distributor_view="MANUFACTURING",
+                   reason="native"),
+        ReturnData(account_id=vendor.id, return_date=day2, asin="ITEM", quantity=2, distributor_view="SOURCING",
+                   reason="alternate"),
+        Receipt(account_id=vendor.id, marketplace_id=vendor.marketplace_id, report_id="native-evidence",
+                distributor_view="MANUFACTURING", report_period="DAY", start_date=DAY, end_date=day2,
+                status="returns_only", applied_dates=[], applied_return_totals={str(DAY): 0, str(day2): 1},
+                applied_returns={str(DAY): ["ITEM"], str(day2): ["ITEM"]}),
+    ])
+    await db.flush()
+    for product in (None, "ITEM"):
+        report = await get_returns_analysis(None, org, db, vendor.id, None, DAY, day2, product, 10, "en")
+        assert report.summary.total_returns == 1 and report.summary.sources == ["vendor_manufacturing"]
+        assert [(point.date, point.returned_units) for point in report.return_rate_over_time] == [(DAY, 0), (day2, 1)]
+        assert [(row.asin, row.quantity_returned) for row in report.top_asins_by_returns] == [("ITEM", 1)]
+        assert [(row.reason, row.quantity) for row in report.reason_breakdown] == [("native", 1)]
+    assert await db.scalar(select(func.sum(ReturnData.quantity)).where(ReturnData.account_id == vendor.id)) == 4

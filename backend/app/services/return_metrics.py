@@ -11,7 +11,7 @@ from app.models.order import Order, OrderItem
 from app.models.product import Product
 from app.models.returns_data import ReturnData
 from app.models.sales_data import SalesData
-from app.models.vendor_sales_report import VendorSalesReportRequest as Receipt
+from app.models.vendor_sales_report import RETURN_EVIDENCE_STATUSES, VendorSalesReportRequest as Receipt
 from app.services.data_extraction import DAILY_TOTAL_ASIN
 from app.services.product_scope import has_product_scope, product_scope_conditions
 
@@ -90,11 +90,13 @@ async def return_period_metrics(db, account_ids, start_date, end_date, *, asin=N
     known_asins = defaultdict(dict)
     account_totals = {}
     revised_days = set()
+    native_sources = {}
     if vendor_ids:
         query = select(Receipt.applied_return_totals, Receipt.applied_returns, Receipt.distributor_view,
                        Receipt.account_id).join(AmazonAccount, AmazonAccount.id == Receipt.account_id).where(
             Receipt.account_id.in_(vendor_ids), Receipt.marketplace_id == AmazonAccount.marketplace_id,
-            Receipt.status == "completed", Receipt.report_period == "DAY", Receipt.retired_by_candidate_id.is_(None),
+            Receipt.status.in_(("completed", *RETURN_EVIDENCE_STATUSES)), Receipt.report_period == "DAY",
+            Receipt.retired_by_candidate_id.is_(None),
             or_(Receipt.distributor_view == "MANUFACTURING",
                 and_(Receipt.distributor_view == "SOURCING", Receipt.sourcing_only.is_(True))),
             *([Receipt.end_date >= start_date] if start_date else []),
@@ -108,6 +110,12 @@ async def return_period_metrics(db, account_ids, start_date, end_date, *, asin=N
                 key = (aid, day)
                 total = (totals or {}).get(stamp)
                 applied = (products or {}).get(stamp, [])
+                if (type(total) is int and total >= 0) or applied:
+                    source = _source(view)
+                    if key in native_sources and native_sources[key] != source:
+                        known_asins[key].clear()
+                        account_totals.pop(key, None)
+                    native_sources[key] = source
                 if type(total) is int and total >= 0:
                     account_totals[key] = (total, _source(view))
                     revised_days.add(key)
@@ -123,8 +131,9 @@ async def return_period_metrics(db, account_ids, start_date, end_date, *, asin=N
         if quantity is None or quantity <= 0:
             continue
         key = (aid, day)
-        if key in revised_days and product not in known_asins[key]:
-            result.superseded_events.add((aid, day, product))
+        alternate_view = view is not None and key in native_sources and _source(view) != native_sources[key]
+        if alternate_view or (key in revised_days and product not in known_asins[key]):
+            result.superseded_events.add((aid, day, product or "", view or ""))
             continue
         observed.add(key)
         values[key] += quantity
