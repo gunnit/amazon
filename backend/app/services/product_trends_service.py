@@ -19,7 +19,7 @@ from app.services.ads_attribution import complete_sum, console_sales
 from app.services.inventory_metrics import available_inventory_expr
 from app.services.data_extraction import DAILY_TOTAL_ASIN
 from app.services.product_scope import has_product_scope, product_scope_conditions
-from app.services.sales_metrics import display_revenue_expr, display_units_expr
+from app.services.sales_metrics import display_revenue_expr, display_units_expr, has_display_sale
 from app.services.granularity import Granularity, granularity_for_account_types
 
 
@@ -723,6 +723,7 @@ class ProductTrendsService:
             .where(
                 SalesData.account_id.in_(account_ids),
                 SalesData.asin != DAILY_TOTAL_ASIN,
+                has_display_sale(),
                 SalesData.date >= start_date,
                 SalesData.date <= end_date,
             )
@@ -962,6 +963,7 @@ class ProductTrendsService:
                     SalesData.account_id.in_(account_ids),
                     SalesData.asin != DAILY_TOTAL_ASIN,
                     SalesData.asin.in_(asins),
+                    has_display_sale(),
                 )
             )
         ).scalar()
@@ -985,6 +987,7 @@ class ProductTrendsService:
                     SalesData.account_id.in_(account_ids),
                     SalesData.asin != DAILY_TOTAL_ASIN,
                     SalesData.asin.in_(asins),
+                    has_display_sale(),
                     SalesData.date >= window_start,
                     SalesData.date <= latest,
                 )

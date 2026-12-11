@@ -23,7 +23,7 @@ from app.services.analytics_service import AnalyticsService
 from app.services.ai_analysis_service import ProductTrendInsightsAnalysisService
 from app.services.product_trends_service import ProductTrendsService, build_rule_based_insights
 from app.services.product_scope import has_product_scope, product_scope_conditions
-from app.services.sales_metrics import display_revenue_expr, display_units_expr, total_order_items_expr
+from app.services.sales_metrics import display_revenue_expr, display_units_expr, has_display_sale, total_order_items_expr
 from app.models.economics import AsinEconomics
 from app.models.market_snapshot import FeeEstimate, PriceSnapshot
 from app.schemas.analytics import (
@@ -223,6 +223,7 @@ def _sales_period_query(
             .where(
                 SalesData.account_id.in_(accounts_query),
                 SalesData.asin != DAILY_TOTAL_ASIN,
+                has_display_sale(),
                 SalesData.date >= start_date,
                 SalesData.date <= end_date,
                 *product_scope_conditions(brand, category),
@@ -231,6 +232,7 @@ def _sales_period_query(
     return select(*columns).where(
         SalesData.account_id.in_(accounts_query),
         SalesData.asin == DAILY_TOTAL_ASIN,
+        has_display_sale(),
         SalesData.date >= start_date,
         SalesData.date <= end_date,
     )
@@ -288,6 +290,7 @@ def _sales_daily_revenue_query(
             .where(
                 SalesData.account_id.in_(accounts_query),
                 SalesData.asin != DAILY_TOTAL_ASIN,
+                has_display_sale(),
                 SalesData.date >= start_date,
                 SalesData.date <= end_date,
                 *product_scope_conditions(brand, category),
@@ -297,6 +300,7 @@ def _sales_daily_revenue_query(
         query = select(*columns).where(
             SalesData.account_id.in_(accounts_query),
             SalesData.asin == DAILY_TOTAL_ASIN,
+            has_display_sale(),
             SalesData.date >= start_date,
             SalesData.date <= end_date,
         )
@@ -833,12 +837,13 @@ async def get_trends(
 
     for metric in metrics:
         if metric == "revenue":
-            value_expr = func.sum(display_revenue_expr()).label("value")
+            observation = display_revenue_expr()
         elif metric == "units":
-            value_expr = func.sum(display_units_expr()).label("value")
+            observation = display_units_expr()
         else:
             continue
 
+        value_expr = func.sum(observation).label("value")
         if scoped:
             query = (
                 select(SalesData.date, value_expr)
@@ -862,18 +867,17 @@ async def get_trends(
                 SalesData.date >= start_date,
                 SalesData.date <= end_date,
             )
+        query = query.where(observation.is_not(None)).group_by(SalesData.date).order_by(SalesData.date)
         if metric == "revenue":
-            scope_currencies = select(func.count(func.distinct(SalesData.currency))).where(
-                SalesData.account_id.in_(accounts_query), SalesData.date.between(start_date, end_date),
-            ).correlate(None).scalar_subquery()
-            query = query.where(scope_currencies == 1)
-        query = query.group_by(SalesData.date).order_by(SalesData.date)
+            query = query.add_columns(SalesData.currency).group_by(SalesData.currency)
 
         result = await db.execute(query)
         rows = result.all()
+        if metric == "revenue" and len({row.currency for row in rows}) > 1:
+            rows = []
 
         data_points = [
-            TrendDataPoint(date=row.date, value=float(row.value or 0))
+            TrendDataPoint(date=row.date, value=float(row.value))
             for row in rows
         ]
 
@@ -1328,6 +1332,7 @@ async def _product_performance_page(db, organization_id, start_date, end_date, a
         .where(
             SalesData.account_id.in_(accounts_query),
             SalesData.account_id.not_in(exact_accounts),
+            has_display_sale(),
             SalesData.asin != DAILY_TOTAL_ASIN,
             SalesData.date >= start_date,
             SalesData.date <= end_date,

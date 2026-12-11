@@ -1214,6 +1214,7 @@ const en: Record<string, string> = {
   'brandAnalysis.helium10.unavailable': 'Helium 10 is not responding. Try again in a few minutes; if it persists, the Helium 10 account needs reconnecting.',
   'reports.partialRevenue': 'Revenue in available reports',
   'reports.shippedCoverage': 'Shipped revenue reported for {observed} of {expected} selected account-days.',
+  'reports.vendorSalesBasis': 'Vendor revenue and units reflect shipments reported by Amazon.',
   'reports.retailCoverage': 'Revenue reported for {observed} of {expected} selected account-days.',
   'reports.unitsAcrossCurrencies': 'The chart shows units sold because the reports use multiple currencies.',
   'brandAnalysis.helium10.reconnect': 'Your organization administrator can renew Helium 10 access. You can also upload annual exports.',

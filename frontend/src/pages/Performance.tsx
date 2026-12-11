@@ -727,6 +727,7 @@ function PanoramicaTab({
           <ContextField label={t('reports.context.accounts')} value={contextAccounts} />
           <ContextField label={t('reports.context.marketplace')} value={contextMarketplaces} />
           <ContextField label={t('reports.context.type')} value={contextType} />
+          {hasVendor && <p className="order-last w-full text-xs text-muted-foreground">{t('reports.vendorSalesBasis')}</p>}
           <ContextField label={t('reports.context.granularity')} value={contextGranularity} />
           <ContextField
             label={t('reports.context.period')}

@@ -36,7 +36,7 @@ async def _fetch_historical(
     """
     query = (
         select(SalesData.date, func.sum(display_revenue_expr()).label("value"))
-        .where(SalesData.account_id == account_id)
+        .where(SalesData.account_id == account_id, display_revenue_expr().is_not(None))
         .group_by(SalesData.date)
         .order_by(SalesData.date)
     )
@@ -52,7 +52,7 @@ async def _fetch_historical(
         rows = [row for row in rows if row.date >= start_date]
 
     return [
-        ForecastHistoricalPoint(date=row.date, value=float(row.value or 0))
+        ForecastHistoricalPoint(date=row.date, value=float(row.value))
         for row in rows
     ]
 

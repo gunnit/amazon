@@ -352,7 +352,7 @@ class ForecastService:
                 SalesData.date,
                 func.sum(display_revenue_expr()).label("value"),
             )
-            .where(SalesData.account_id == account_id)
+            .where(SalesData.account_id == account_id, display_revenue_expr().is_not(None))
             .group_by(SalesData.date)
             .order_by(SalesData.date)
         )
@@ -369,7 +369,7 @@ class ForecastService:
         rows = result.all()
 
         return [
-            {"date": row.date, "value": float(row.value or 0)}
+            {"date": row.date, "value": float(row.value)}
             for row in rows
         ]
 

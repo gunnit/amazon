@@ -269,9 +269,9 @@ async def test_source_coverage_requires_each_marketplace_and_selects_the_matchin
     # duplicate campaign/product observations, without an external database.
     with create_engine("sqlite://").begin() as connection:
         for ddl in [
-            "CREATE TABLE amazon_accounts (id TEXT, advertising_profile_id TEXT)",
+            "CREATE TABLE amazon_accounts (id TEXT, advertising_profile_id TEXT, account_type TEXT DEFAULT 'SELLER')",
             "CREATE TABLE advertising_report_requests (id TEXT,account_id TEXT,profile_id TEXT,report_type TEXT,start_date DATE,end_date DATE,status TEXT,requested_at TEXT)",
-            "CREATE TABLE sales_data (account_id TEXT, date TEXT, asin TEXT)",
+            "CREATE TABLE sales_data (account_id TEXT, date TEXT, asin TEXT, shipped_revenue REAL, shipped_units INT)",
             "CREATE TABLE advertising_metrics (campaign_id TEXT, date TEXT, impressions INT, "
             "clicks INT, cost REAL, attributed_sales_7d REAL)",
             "CREATE TABLE advertising_campaigns (id TEXT, account_id TEXT, campaign_type TEXT)",
@@ -282,7 +282,7 @@ async def test_source_coverage_requires_each_marketplace_and_selects_the_matchin
         for account in (first, second, outside):
             connection.exec_driver_sql("INSERT INTO advertising_campaigns (id, account_id) VALUES (?, ?)", (account.hex, account.hex))
             for day in (start, end):
-                connection.exec_driver_sql("INSERT INTO sales_data VALUES (?, ?, ?)",
+                connection.exec_driver_sql("INSERT INTO sales_data (account_id,date,asin) VALUES (?, ?, ?)",
                                            (account.hex, day.isoformat(), qdata.DAILY_TOTAL_ASIN))
                 if account != second or day != end:
                     connection.exec_driver_sql("INSERT INTO advertising_metrics (campaign_id, date) VALUES (?, ?)", (account.hex, day.isoformat()))
@@ -292,14 +292,14 @@ async def test_source_coverage_requires_each_marketplace_and_selects_the_matchin
         connection.exec_driver_sql("INSERT INTO advertising_metrics (campaign_id, date) VALUES (?, ?)", (second.hex, end.isoformat()))
         assert await qdata.fetch_report_coverage(db, [first, second], start, end, by_asin=False) == qdata.ReportCoverage(4, 4, "partial")
         for account in (first, second):
-            connection.exec_driver_sql("INSERT INTO amazon_accounts VALUES (?, ?)", (account.hex, account.hex))
+            connection.exec_driver_sql("INSERT INTO amazon_accounts (id,advertising_profile_id) VALUES (?, ?)", (account.hex, account.hex))
             for kind in ("sp_campaigns", "sb_campaigns", "sd_campaigns"):
                 connection.exec_driver_sql("INSERT INTO advertising_report_requests VALUES (?,?,?,?,?,?,?,?)",
                                            (kind, account.hex, account.hex, kind, start, end, "completed", "2026-11-03"))
         assert await qdata.fetch_report_coverage(db, [first, second], start, end, by_asin=False) == qdata.ReportCoverage(4, 4, "full")
         # Account totals and campaign rows do not establish per-product coverage.
-        connection.exec_driver_sql("INSERT INTO sales_data VALUES (?, ?, ?)", (first.hex, start.isoformat(), "ASIN-1"))
-        connection.exec_driver_sql("INSERT INTO sales_data VALUES (?, ?, ?)", (first.hex, start.isoformat(), "ASIN-2"))
+        connection.exec_driver_sql("INSERT INTO sales_data (account_id,date,asin) VALUES (?, ?, ?)", (first.hex, start.isoformat(), "ASIN-1"))
+        connection.exec_driver_sql("INSERT INTO sales_data (account_id,date,asin) VALUES (?, ?, ?)", (first.hex, start.isoformat(), "ASIN-2"))
         assert await qdata.fetch_report_coverage(db, [first, second], start, end, by_asin=True) == qdata.ReportCoverage(4, 1, "none")
 
 

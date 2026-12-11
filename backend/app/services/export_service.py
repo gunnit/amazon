@@ -22,7 +22,7 @@ from app.services.ads_attribution import complete_sum, console_sales, console_un
 from app.services.catalog_service import _marketplace_currency
 from app.services.data_extraction import DAILY_TOTAL_ASIN
 from app.services.inventory_metrics import inventory_quantity, latest_inventory_dates
-from app.services.sales_metrics import display_revenue_expr, display_units_expr, total_order_items_expr
+from app.services.sales_metrics import display_revenue_expr, display_units_expr, has_display_sale, total_order_items_expr
 from app.services.seller_product_reports import export_product_source
 
 Language = Literal["en", "it"]
@@ -1234,7 +1234,7 @@ class ExportService:
 
         totals_query = (
             select(
-                SalesData.currency, func.count().label("reported_days"),
+                SalesData.currency, func.count(display_revenue_expr()).label("reported_days"),
                 func.sum(display_revenue_expr()).label("revenue"),
                 func.sum(display_units_expr()).label("units"),
                 total_order_items_expr().label("orders"),
@@ -1242,6 +1242,7 @@ class ExportService:
             .where(
                 SalesData.account_id.in_(account_ids),
                 SalesData.asin == DAILY_TOTAL_ASIN,
+                has_display_sale(),
                 SalesData.date >= start_date,
                 SalesData.date <= end_date,
             )
@@ -1320,7 +1321,7 @@ class ExportService:
                     total_order_items_expr().label("orders"),
                     SalesData.currency,
                 )
-                .where(SalesData.account_id.in_(account_ids), asin_filter, SalesData.date.between(start_date, end_date))
+                .where(SalesData.account_id.in_(account_ids), asin_filter, has_display_sale(), SalesData.date.between(start_date, end_date))
                 .group_by(period_expr, SalesData.currency)
             )
 
