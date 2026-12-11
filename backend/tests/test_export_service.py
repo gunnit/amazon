@@ -346,6 +346,22 @@ def test_powerpoint_endpoint_degrades_when_recommendations_raise():
     assert len(prs.slides._sldIdLst) >= 10
 
 
+def test_powerpoint_ranks_only_reported_available_stock():
+    class MixedInventory(_FakeExportService):
+        async def _latest_snapshot_date(self, account_ids):
+            return date(2026, 6, 30)
+
+        async def _inventory_snapshot_rows(self, account_ids, snapshot_date, lang):
+            return [dict(asin=asin, snapshot_date=date(2026, 6, 30), title=asin,
+                         total_available=quantity, inbound_total=None, stock_status="Stock")
+                    for asin, quantity in [("UNKNOWN", None), ("CONFIRMED", 0)]]
+
+    prs, _, _ = _run_powerpoint_endpoint(_load_exports_module(), _OkRecService, MixedInventory)
+    cells = [cell.text for slide in prs.slides for shape in slide.shapes if shape.has_table
+             for row in shape.table.rows for cell in row.cells]
+    assert "CONFIRMED" in cells and "UNKNOWN" not in cells
+
+
 class _UnreconciledExportService(_FakeExportService):
     """Seller-style rows whose per-ASIN revenue dwarfs the account total."""
 

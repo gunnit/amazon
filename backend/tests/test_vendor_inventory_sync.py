@@ -5,6 +5,7 @@ import sys
 import types
 from types import SimpleNamespace
 from uuid import uuid4
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -65,7 +66,13 @@ _stub_model_module("app.models.inventory", "InventoryData")
 _stub_model_module("app.models.product", "BSRHistory", "Product")
 
 exceptions_module = types.ModuleType("app.core.exceptions")
-exceptions_module.AmazonAPIError = type("AmazonAPIError", (Exception,), {})
+class StubAmazonAPIError(Exception):
+    def __init__(self, message, error_code=None):
+        super().__init__(message)
+        self.error_code = error_code
+
+
+exceptions_module.AmazonAPIError = StubAmazonAPIError
 sys.modules.setdefault("app.core.exceptions", exceptions_module)
 
 DATA_EXTRACTION_SPEC = spec_from_file_location("vendor_inventory_under_test", DATA_EXTRACTION_PATH)
@@ -123,7 +130,10 @@ async def test_sync_vendor_inventory_maps_report_rows(monkeypatch):
             {
                 "asin": "B002VEND",
                 "sellableOnHandInventoryUnits": None,
+                "openPurchaseOrderUnits": 7,
             },
+            {"asin": "B003VEND", "sellableOnHandInventoryUnits": 0, "unsellableOnHandInventoryUnits": 0,
+             "openPurchaseOrderUnits": 0},
             {"asin": ""},
         ],
     }
@@ -134,11 +144,14 @@ async def test_sync_vendor_inventory_maps_report_rows(monkeypatch):
     )
     monkeypatch.setattr(service, "_create_sp_api_client", lambda _acc, _org=None: fake_client)
     monkeypatch.setattr(service, "_upsert_inventory_record", fake_upsert)
+    grant_check = AsyncMock()
+    monkeypatch.setitem(sys.modules, "app.services.vendor_sales_receipts", SimpleNamespace(lock_current_vendor_grant=grant_check))
 
-    account = SimpleNamespace(id=uuid4(), account_name="Dialcos")
+    account = SimpleNamespace(id=uuid4(), account_name="Example Vendor", marketplace_id="market")
     count = await service.sync_vendor_inventory(account, SimpleNamespace(id=uuid4()))
 
-    assert count == 2
+    grant_check.assert_awaited_once_with(db, account, account.marketplace_id)
+    assert count == 3
     assert db.flushes == 1
     start, end = windows[0]
     assert start.weekday() == 6 and end.weekday() == 5
@@ -150,12 +163,16 @@ async def test_sync_vendor_inventory_maps_report_rows(monkeypatch):
     assert first["afn_reserved_quantity"] == 5
     assert first["afn_inbound_working_quantity"] == 40
     assert first["afn_total_quantity"] == 125
-    assert first["mfn_fulfillable_quantity"] == 0
+    assert first["mfn_fulfillable_quantity"] is None
+    assert first["afn_inbound_shipped_quantity"] is None
 
     second = upserted[1]
     assert second["asin"] == "B002VEND"
-    assert second["afn_fulfillable_quantity"] == 0
-    assert second["afn_total_quantity"] == 0
+    assert second["afn_fulfillable_quantity"] is None
+    assert second["afn_reserved_quantity"] is None
+    assert second["afn_total_quantity"] is None
+    assert second["afn_inbound_working_quantity"] == 7
+    assert upserted[2]["afn_fulfillable_quantity"] == upserted[2]["afn_total_quantity"] == 0
 
 
 @pytest.mark.asyncio
@@ -178,6 +195,26 @@ async def test_inventory_retries_the_view_allowed_by_vendor_central(monkeypatch)
     monkeypatch.setattr(service, "_create_sp_api_client", lambda *args: client)
     await service.sync_vendor_inventory(SimpleNamespace(id=uuid4(), account_name="Vendor IT"))
     assert views == ["MANUFACTURING", "SOURCING"]
+
+
+@pytest.mark.asyncio
+async def test_bad_vendor_quantity_cannot_store_a_partial_snapshot(monkeypatch):
+    service = DATA_EXTRACTION_MODULE.DataExtractionService(FakeDb())
+    written = []
+    async def upsert(values):
+        written.append(values)
+    rows = [{"asin": "A", "sellableOnHandInventoryUnits": 0},
+            {"asin": "B", "openPurchaseOrderUnits": "unavailable"}]
+    client = SimpleNamespace(get_vendor_inventory_report=lambda *_: {"inventoryByAsin": rows})
+    monkeypatch.setattr(service, "_create_sp_api_client", lambda *_: client)
+    monkeypatch.setattr(service, "_upsert_inventory_record", upsert)
+    grant_check = AsyncMock()
+    monkeypatch.setitem(sys.modules, "app.services.vendor_sales_receipts", SimpleNamespace(lock_current_vendor_grant=grant_check))
+    account = SimpleNamespace(id=uuid4(), account_name="Example", marketplace_id="market")
+    with pytest.raises(DATA_EXTRACTION_MODULE.AmazonAPIError):
+        await service.sync_vendor_inventory(account)
+    grant_check.assert_awaited_once_with(service.db, account, account.marketplace_id)
+    assert written == []
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("summaries", ["unregistered", "empty"])

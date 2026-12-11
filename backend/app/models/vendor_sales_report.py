@@ -20,6 +20,9 @@ class VendorSalesReportRequest(Base):
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     account_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("amazon_accounts.id", ondelete="CASCADE"))
     marketplace_id: Mapped[str] = mapped_column(String(32))
+    retired_by_candidate_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("vendor_reconnect_candidates.id", deferrable=True, initially="DEFERRED")
+    )
     report_id: Mapped[str] = mapped_column(String(128))
     distributor_view: Mapped[str] = mapped_column(String(24))
     report_period: Mapped[str] = mapped_column(String(8), default="DAY")

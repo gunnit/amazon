@@ -50,6 +50,25 @@ def vendor_inventory_week(today: date) -> tuple[date, date]:
     end = today - timedelta(days=days_back)
     return end - timedelta(days=6), end
 
+
+def vendor_inventory_quantities(row: dict) -> dict[str, int | None]:
+    """Translate a Vendor snapshot, retaining Amazon's unreported quantities."""
+    sellable = row.get("sellableOnHandInventoryUnits")
+    unsellable = row.get("unsellableOnHandInventoryUnits")
+    open_po = row.get("openPurchaseOrderUnits")
+    for value in (sellable, unsellable, open_po):
+        if value is not None and (type(value) is not int or value < 0):
+            raise AmazonAPIError("Invalid Vendor inventory quantity", error_code="REPORT_DOCUMENT_INVALID")
+    return {
+        "afn_fulfillable_quantity": sellable,
+        "afn_inbound_working_quantity": open_po,
+        "afn_inbound_shipped_quantity": None,
+        "afn_reserved_quantity": unsellable,
+        "afn_total_quantity": sellable + unsellable if sellable is not None and unsellable is not None else None,
+        "mfn_fulfillable_quantity": None,
+    }
+
+
 # Pause between windows during a historical backfill to avoid throttling the
 # vendor sales report API with rapid back-to-back requests.
 VENDOR_BACKFILL_WINDOW_PAUSE_SECONDS = 3.0
@@ -505,8 +524,11 @@ class DataExtractionService:
 
     async def sync_account(self, account_id: UUID) -> Dict[str, Any]:
         """Sync all data for an account."""
+        from app.models.amazon_account import AccountType
+
         result = await self.db.execute(
             select(AmazonAccount).where(AmazonAccount.id == account_id)
+            .with_for_update().execution_options(populate_existing=True)
         )
         account = result.scalar_one_or_none()
 
@@ -544,7 +566,11 @@ class DataExtractionService:
             account.sync_error_message = None
             account.sync_error_code = None
             account.sync_error_kind = None
-            await self.db.flush()
+            if account.account_type == AccountType.VENDOR:
+                # Publish the claim before constructing the client and release the lock during Amazon I/O.
+                await self.db.commit()
+            else:
+                await self.db.flush()
 
             # Load org for credential resolution
             organization = await self._load_organization(account)
@@ -576,8 +602,6 @@ class DataExtractionService:
 
             if sp_api_available:
                 # Sync different data types based on account type
-                from app.models.amazon_account import AccountType
-
                 # Resolve the merchant token for seller accounts (needed for the
                 # Listings write API). Best-effort: never abort the sync on failure.
                 if account.account_type != AccountType.VENDOR and not account.seller_id:
@@ -613,11 +637,13 @@ class DataExtractionService:
                         warning_messages.append("Amazon did not supply all requested Vendor Retail sales dates.")
                         warning_codes.append("VENDOR_SALES_INCOMPLETE")
                     await self._touch_sync(account)
+                    await self.db.commit()
                     inventory_count = await _run_optional_step(
                         "Inventory",
                         lambda: self.sync_vendor_inventory(account, organization),
                     )
                     await self._touch_sync(account)
+                    await self.db.commit()
                     orders_count = 0
                     returns_count = 0
                     advertising_count = await _run_optional_step(
@@ -1707,6 +1733,8 @@ class DataExtractionService:
             "afn_reserved_quantity": stmt.excluded.afn_reserved_quantity,
             "afn_total_quantity": stmt.excluded.afn_total_quantity,
             "mfn_fulfillable_quantity": stmt.excluded.mfn_fulfillable_quantity,
+            # Keep the original raw readings for audits after a verified reimport.
+            "vendor_quantity_provenance": InventoryData.vendor_quantity_provenance.concat({"unverified_fields": []}),
         }
         if values.get("sku"):
             set_values["sku"] = stmt.excluded.sku
@@ -1849,36 +1877,34 @@ class DataExtractionService:
                 raise
             payload = client.get_vendor_inventory_report(week_start, week_end, distributor_view="SOURCING")
         rows = payload.get("inventoryByAsin") or []
+        if rows:
+            from app.services.vendor_sales_receipts import lock_current_vendor_grant
 
-        count = 0
+            await lock_current_vendor_grant(self.db, account, account.marketplace_id)
+
+        records = []
         for row in rows:
             asin = (row.get("asin") or "").strip()
             if not asin:
                 continue
-            sellable = int(row.get("sellableOnHandInventoryUnits") or 0)
-            unsellable = int(row.get("unsellableOnHandInventoryUnits") or 0)
-            open_po = int(row.get("openPurchaseOrderUnits") or 0)
-            await self._upsert_inventory_record({
+            records.append({
                 "account_id": account.id,
                 "snapshot_date": week_end,
                 "asin": asin,
                 "sku": None,
                 "fnsku": None,
-                "afn_fulfillable_quantity": sellable,
-                "afn_inbound_working_quantity": open_po,
-                "afn_inbound_shipped_quantity": 0,
-                "afn_reserved_quantity": unsellable,
-                "afn_total_quantity": sellable + unsellable,
-                "mfn_fulfillable_quantity": 0,
+                **vendor_inventory_quantities(row),
             })
-            count += 1
+
+        for values in records:
+            await self._upsert_inventory_record(values)
 
         await self.db.flush()
         logger.info(
             "Synced %d vendor inventory rows for %s (week %s..%s)",
-            count, account.account_name, week_start, week_end,
+            len(records), account.account_name, week_start, week_end,
         )
-        return count
+        return len(records)
 
     # ---- Products ----
 

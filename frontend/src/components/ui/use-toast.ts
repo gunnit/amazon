@@ -81,12 +81,12 @@ export const reducer = (state: State, action: Action): State => {
   }
 }
 
-const listeners: Array<(state: State) => void> = []
+const listeners = new Set<() => void>()
 let memoryState: State = { toasts: [] }
 
 function dispatch(action: Action) {
   memoryState = reducer(memoryState, action)
-  listeners.forEach((listener) => listener(memoryState))
+  listeners.forEach((listener) => listener())
 }
 
 type Toast = Omit<ToasterToast, "id">
@@ -99,15 +99,13 @@ function toast({ ...props }: Toast) {
   return { id, dismiss, update }
 }
 
+function subscribe(listener: () => void) {
+  listeners.add(listener)
+  return () => { listeners.delete(listener) }
+}
+
 function useToast() {
-  const [state, setState] = React.useState<State>(memoryState)
-  React.useEffect(() => {
-    listeners.push(setState)
-    return () => {
-      const index = listeners.indexOf(setState)
-      if (index > -1) listeners.splice(index, 1)
-    }
-  }, [state])
+  const state = React.useSyncExternalStore(subscribe, () => memoryState)
   return { ...state, toast, dismiss: (toastId?: string) => dispatch({ type: "DISMISS_TOAST", toastId }) }
 }
 

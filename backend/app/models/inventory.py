@@ -4,7 +4,7 @@ import uuid
 from datetime import datetime, date
 from sqlalchemy import String, Integer, ForeignKey, DateTime, Date, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
-from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy.dialects.postgresql import JSONB, UUID
 
 from app.db.base import Base
 
@@ -26,14 +26,20 @@ class InventoryData(Base):
     fnsku: Mapped[str] = mapped_column(String(20), nullable=True)
 
     # FBA Stock Levels
-    afn_fulfillable_quantity: Mapped[int] = mapped_column(Integer, default=0)
-    afn_inbound_working_quantity: Mapped[int] = mapped_column(Integer, default=0)
-    afn_inbound_shipped_quantity: Mapped[int] = mapped_column(Integer, default=0)
-    afn_reserved_quantity: Mapped[int] = mapped_column(Integer, default=0)
-    afn_total_quantity: Mapped[int] = mapped_column(Integer, default=0)
+    afn_fulfillable_quantity: Mapped[int | None] = mapped_column(Integer)
+    afn_inbound_working_quantity: Mapped[int | None] = mapped_column(Integer)
+    afn_inbound_shipped_quantity: Mapped[int | None] = mapped_column(Integer)
+    afn_reserved_quantity: Mapped[int | None] = mapped_column(Integer)
+    afn_total_quantity: Mapped[int | None] = mapped_column(Integer)
 
     # MFN (Merchant Fulfilled)
-    mfn_fulfillable_quantity: Mapped[int] = mapped_column(Integer, default=0)
+    mfn_fulfillable_quantity: Mapped[int | None] = mapped_column(Integer)
+
+    vendor_quantity_provenance: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
+
+    @property
+    def unverified_fields(self) -> list[str]:
+        return (self.vendor_quantity_provenance or {}).get("unverified_fields", [])
 
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=datetime.utcnow)
 

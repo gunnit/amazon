@@ -16,6 +16,7 @@ from app.models.inventory import InventoryData
 from app.models.product import BSRHistory, Product
 from app.models.sales_data import SalesData
 from app.services.ads_attribution import complete_sum, console_sales
+from app.services.inventory_metrics import available_inventory_expr
 from app.services.data_extraction import DAILY_TOTAL_ASIN
 from app.services.product_scope import has_product_scope, product_scope_conditions
 from app.services.sales_metrics import display_revenue_expr, display_units_expr, has_display_sale
@@ -861,11 +862,9 @@ class ProductTrendsService:
             select(
                 InventoryData.asin,
                 InventoryData.snapshot_date,
-                (
-                    func.sum(InventoryData.afn_fulfillable_quantity)
-                    + func.sum(InventoryData.mfn_fulfillable_quantity)
-                ).label("current_inventory"),
+                complete_sum(available_inventory_expr()).label("current_inventory"),
             )
+            .join(AmazonAccount, AmazonAccount.id == InventoryData.account_id)
             .where(
                 InventoryData.account_id.in_(account_ids),
                 InventoryData.asin.in_(asins),
@@ -880,16 +879,17 @@ class ProductTrendsService:
             asin: {"current_inventory": None, "previous_inventory": None}
             for asin in asins
         }
+        seen = set()
         for row in result.all():
-            asin_snapshots = snapshots.setdefault(
-                row.asin,
-                {"current_inventory": None, "previous_inventory": None},
-            )
-            inventory_value = int(row.current_inventory or 0)
-            if current_start <= row.snapshot_date <= current_end and asin_snapshots["current_inventory"] is None:
-                asin_snapshots["current_inventory"] = inventory_value
-            elif previous_start <= row.snapshot_date <= previous_end and asin_snapshots["previous_inventory"] is None:
-                asin_snapshots["previous_inventory"] = inventory_value
+            if current_start <= row.snapshot_date <= current_end:
+                period = "current_inventory"
+            elif previous_start <= row.snapshot_date <= previous_end:
+                period = "previous_inventory"
+            else:
+                continue
+            if (row.asin, period) not in seen:
+                snapshots[row.asin][period] = row.current_inventory
+                seen.add((row.asin, period))
         return snapshots
 
     async def _ad_metrics_by_asin(

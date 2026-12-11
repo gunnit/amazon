@@ -50,6 +50,8 @@ import {
   TableRow,
 } from '@/components/ui/table'
 import { useToast } from '@/components/ui/use-toast'
+import { VendorReconnectControl } from './VendorReconnectControl'
+import { useAuthStore } from '@/store/authStore'
 import { SecretRotationBanner } from '@/components/SecretRotationBanner'
 import { StaleDataBanner } from '@/components/StaleDataBanner'
 import { cn, formatDate } from '@/lib/utils'
@@ -67,6 +69,7 @@ import type {
   ApiKeysResponse,
   BackfillStatus,
   SyncStatus,
+  VendorReconnectCandidate,
 } from '@/types'
 
 type ConnectionMode = 'manual' | 'ads'
@@ -250,12 +253,14 @@ function AccountDialog({
   mode,
   account,
   accounts,
+  guardVendorToken,
   onOpenChange,
 }: {
   open: boolean
   mode: ConnectionMode
   account: AmazonAccount | null
   accounts: AmazonAccount[]
+  guardVendorToken: boolean
   onOpenChange: (open: boolean) => void
 }) {
   const { t } = useTranslation()
@@ -302,8 +307,8 @@ function AccountDialog({
       toast({ title: t('accounts.saved') })
       onOpenChange(false)
     },
-    onError: () => {
-      toast({ variant: 'destructive', title: t('accounts.saveFailed') })
+    onError: (error) => {
+      toast({ variant: 'destructive', title: t('accounts.saveFailed'), description: apiErrorDetail(error, t) })
     },
   })
 
@@ -365,7 +370,7 @@ function AccountDialog({
       account_type: accountType,
       marketplace_id: selectedMarketplace.id,
       marketplace_country: selectedMarketplace.country,
-      refresh_token: spToken || undefined,
+      refresh_token: guardVendorToken ? undefined : spToken || undefined,
     }
     if (account) {
       updateMutation.mutate({ id: account.id, data: payload })
@@ -434,7 +439,9 @@ function AccountDialog({
                 </SelectContent>
               </Select>
             </div>
-            <div className="space-y-2">
+            {guardVendorToken ? (
+              <p className="text-sm text-muted-foreground">{t('accounts.vendorReconnect.manualHint')}</p>
+            ) : <div className="space-y-2">
               <Label>{t('accounts.dialog.refreshToken')}</Label>
               <Input
                 type="password"
@@ -443,7 +450,7 @@ function AccountDialog({
                 placeholder={account?.has_refresh_token ? t('accounts.keepExistingToken') : 'Atzr|...'}
               />
               <p className="text-xs text-muted-foreground">{t('accounts.dialog.refreshTokenHelp')}</p>
-            </div>
+            </div>}
           </div>
         ) : (
           <div className="space-y-4">
@@ -651,11 +658,13 @@ function ConnectAmazonDialog({
 
 export function AccountsSection({ embedded = false }: { embedded?: boolean }) {
   const { t, language } = useTranslation()
+  const organization = useAuthStore((state) => state.organization)
+  const canManageVendor = organization?.my_role === 'admin'
   const { toast } = useToast()
   const queryClient = useQueryClient()
   const [dialogMode, setDialogMode] = useState<ConnectionMode | null>(null)
   const [selectedAccount, setSelectedAccount] = useState<AmazonAccount | null>(null)
-  const [detailsAccount, setDetailsAccount] = useState<AmazonAccount | null>(null)
+  const [detailsAccountId, setDetailsAccountId] = useState<string | null>(null)
   const [oauthDialogOpen, setOauthDialogOpen] = useState(false)
   const [oauthAccount, setOauthAccount] = useState<AmazonAccount | null>(null)
   const [marketplaceFilter, setMarketplaceFilter] = useState('all')
@@ -667,7 +676,10 @@ export function AccountsSection({ embedded = false }: { embedded?: boolean }) {
   useEffect(() => {
     const amazonStatus = searchParams.get('amazon_status')
     if (!amazonStatus) return
-    if (amazonStatus === 'connected') {
+    if (amazonStatus === 'vendor_verification_pending') {
+      toast({ title: t('accounts.vendorReconnect.pending'), description: searchParams.get('account') || undefined })
+      queryClient.invalidateQueries({ queryKey: ['vendor-reconnect'] })
+    } else if (amazonStatus === 'connected') {
       toast({
         title: t('accounts.oauthSuccessTitle'),
         description: searchParams.get('account') || undefined,
@@ -675,10 +687,15 @@ export function AccountsSection({ embedded = false }: { embedded?: boolean }) {
       queryClient.invalidateQueries({ queryKey: ['accounts'] })
       queryClient.invalidateQueries({ queryKey: ['accounts-summary'] })
     } else {
+      const reason = searchParams.get('reason')
+      if (reason === 'vendor_reconnect_inactive' || reason === 'vendor_reconnect_expired' || reason === 'missing_partner_id') {
+        void queryClient.invalidateQueries({ queryKey: ['vendor-reconnect'] })
+        void queryClient.invalidateQueries({ queryKey: ['accounts'] })
+      }
       toast({
         variant: 'destructive',
         title: t('accounts.oauthErrorTitle'),
-        description: translateCode(t, 'accounts.oauthError', searchParams.get('reason')),
+        description: translateCode(t, 'accounts.oauthError', reason),
       })
     }
     const nextParams = new URLSearchParams(searchParams)
@@ -689,7 +706,7 @@ export function AccountsSection({ embedded = false }: { embedded?: boolean }) {
   }, [searchParams, setSearchParams, queryClient, t, toast])
 
   const openOAuthDialog = (account: AmazonAccount | null = null) => {
-    setDetailsAccount(null)
+    setDetailsAccountId(null)
     setOauthAccount(account)
     setOauthDialogOpen(true)
   }
@@ -704,6 +721,8 @@ export function AccountsSection({ embedded = false }: { embedded?: boolean }) {
         (a) => a.sync_status === 'syncing' || a.last_backfill_status === 'running',
       ) ? 8000 : false,
   })
+
+  const detailsAccount = accounts.find(account => account.id === detailsAccountId)
 
   const { data: summary } = useQuery<AccountSummary>({
     queryKey: ['accounts-summary'],
@@ -750,8 +769,16 @@ export function AccountsSection({ embedded = false }: { embedded?: boolean }) {
   const partialConnectionCount = accounts.filter((account) => connectionState(account) === 'partial').length
   const placeholderNamedAccounts = accounts.filter((account) => isPlaceholderAccountName(account.account_name))
 
+  const selectedVendorCandidate = selectedAccount && organization && canManageVendor
+    ? queryClient.getQueryData<VendorReconnectCandidate | null>(['vendor-reconnect', organization.id, selectedAccount.id])
+    : null
+  const guardVendorToken = selectedAccount?.account_type === 'vendor' && selectedAccount.has_refresh_token && (
+    selectedAccount.sync_error_code === 'VENDOR_MARKETPLACE_MISMATCH'
+    || selectedVendorCandidate?.status === 'pending' || selectedVendorCandidate?.status === 'verified'
+  )
+
   const openDialog = (mode: ConnectionMode, account: AmazonAccount | null = null) => {
-    setDetailsAccount(null)
+    setDetailsAccountId(null)
     setSelectedAccount(account)
     setDialogMode(mode)
   }
@@ -903,7 +930,7 @@ export function AccountsSection({ embedded = false }: { embedded?: boolean }) {
                       'cursor-pointer',
                       isPlaceholder && 'bg-amber-50/40 dark:bg-amber-950/20',
                     )}
-                    onClick={() => setDetailsAccount(account)}
+                    onClick={() => setDetailsAccountId(account.id)}
                   >
                     <TableCell className="font-medium">
                       <div className="flex items-center gap-2">
@@ -931,7 +958,12 @@ export function AccountsSection({ embedded = false }: { embedded?: boolean }) {
                     </TableCell>
                     <TableCell>{account.marketplace_country}</TableCell>
                     <TableCell><Badge variant="outline">{account.account_type}</Badge></TableCell>
-                    <TableCell><SpApiStateBadge account={account} /></TableCell>
+                    <TableCell>
+                      <SpApiStateBadge account={account} />
+                      {account.account_type === 'vendor' && canManageVendor && (
+                        <VendorReconnectControl account={account} organizationId={organization.id} onReconnect={() => openOAuthDialog(account)} />
+                      )}
+                    </TableCell>
                     <TableCell><AdsStateBadge account={account} /></TableCell>
                     <TableCell className="font-mono text-xs">{account.advertising_profile_id || '-'}</TableCell>
                     <TableCell>{account.last_sync_at ? formatDate(account.last_sync_at) : t('common.never')}</TableCell>
@@ -940,7 +972,7 @@ export function AccountsSection({ embedded = false }: { embedded?: boolean }) {
                     <TableCell>
                       <div className="flex justify-end gap-1" onClick={(event) => event.stopPropagation()}>
                         <Button variant="ghost" size="icon" onClick={() => openDialog('manual', account)} aria-label={t('common.edit')}><Edit className="h-4 w-4" /></Button>
-                        <Button variant="ghost" size="icon" onClick={() => openOAuthDialog(account)} aria-label={t('accounts.reconnectSp')} title={t('accounts.reconnectSp')}><KeyRound className="h-4 w-4" /></Button>
+                        {account.account_type !== 'vendor' && (<Button variant="ghost" size="icon" onClick={() => openOAuthDialog(account)} aria-label={t('accounts.reconnectSp')} title={t('accounts.reconnectSp')}><KeyRound className="h-4 w-4" /></Button>)}
                         <Button variant="ghost" size="icon" onClick={() => openDialog('ads', account)} aria-label={t('accounts.reconnectAds')}><Megaphone className="h-4 w-4" /></Button>
                         <Button variant="ghost" size="icon" onClick={() => syncMutation.mutate(account.id)} disabled={syncMutation.isPending || account.sync_status === 'syncing'} aria-label={t('accounts.sync')}><RefreshCw className="h-4 w-4" /></Button>
                         <Button
@@ -955,7 +987,7 @@ export function AccountsSection({ embedded = false }: { embedded?: boolean }) {
                         >
                           <History className="h-4 w-4" />
                         </Button>
-                        <Button variant="ghost" size="icon" onClick={() => setDetailsAccount(account)} aria-label={t('accounts.viewDetails')}><Eye className="h-4 w-4" /></Button>
+                        <Button variant="ghost" size="icon" onClick={() => setDetailsAccountId(account.id)} aria-label={t('accounts.viewDetails')}><Eye className="h-4 w-4" /></Button>
                         <Button
                           variant="ghost"
                           size="icon"
@@ -978,7 +1010,7 @@ export function AccountsSection({ embedded = false }: { embedded?: boolean }) {
         </Card>
       )}
 
-      <Dialog open={!!detailsAccount} onOpenChange={(open) => !open && setDetailsAccount(null)}>
+      <Dialog open={!!detailsAccount} onOpenChange={(open) => !open && setDetailsAccountId(null)}>
         <DialogContent className="sm:max-w-xl">
           {detailsAccount && (
             <>
@@ -987,6 +1019,9 @@ export function AccountsSection({ embedded = false }: { embedded?: boolean }) {
                 <DialogDescription>{detailsAccount.marketplace_country} - {detailsAccount.account_type}</DialogDescription>
               </DialogHeader>
               <div className="grid gap-3 text-sm">
+                {detailsAccount.account_type === 'vendor' && canManageVendor && (
+                  <VendorReconnectControl account={detailsAccount} organizationId={organization.id} onReconnect={() => openOAuthDialog(detailsAccount)} />
+                )}
                 <div className="flex justify-between gap-4"><span className="text-muted-foreground">{t('accounts.spApiStatus')}</span><SpApiStateBadge account={detailsAccount} /></div>
                 <div className="flex justify-between gap-4"><span className="text-muted-foreground">{t('accounts.adsStatus')}</span><AdsStateBadge account={detailsAccount} /></div>
                 {detailsAccount.ads_connection_detail && resolveAdsState(detailsAccount) !== 'ok' && (
@@ -1039,7 +1074,7 @@ export function AccountsSection({ embedded = false }: { embedded?: boolean }) {
                 )}
               </div>
               <DialogFooter>
-                <Button variant="outline" onClick={() => openOAuthDialog(detailsAccount)}>{t('accounts.reconnectSp')}</Button>
+                {detailsAccount.account_type !== 'vendor' && (<Button variant="outline" onClick={() => openOAuthDialog(detailsAccount)}>{t('accounts.reconnectSp')}</Button>)}
                 <Button variant="outline" onClick={() => openDialog('ads', detailsAccount)}>{t('accounts.reconnectAds')}</Button>
                 <Button
                   variant="outline"
@@ -1059,6 +1094,7 @@ export function AccountsSection({ embedded = false }: { embedded?: boolean }) {
       </Dialog>
 
       <AccountDialog
+        guardVendorToken={guardVendorToken}
         key={`${dialogMode || 'closed'}-${selectedAccount?.id || 'new'}`}
         open={!!dialogMode}
         mode={dialogMode || 'manual'}

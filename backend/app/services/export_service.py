@@ -21,6 +21,7 @@ from app.models.sales_data import SalesData
 from app.services.ads_attribution import complete_sum, console_sales, console_units
 from app.services.catalog_service import _marketplace_currency
 from app.services.data_extraction import DAILY_TOTAL_ASIN
+from app.services.inventory_metrics import inventory_quantity, latest_inventory_dates
 from app.services.sales_metrics import display_revenue_expr, display_units_expr, has_display_sale, total_order_items_expr
 from app.services.seller_product_reports import export_product_source
 
@@ -118,6 +119,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "count_unit": "count",
         "status_out_of_stock": "Out of Stock",
         "status_low_stock": "Low Stock",
+        "stock_unavailable": "Not reported",
         "status_at_risk": "At Risk",
         "status_healthy": "Healthy",
         "severity_critical": "Critical",
@@ -248,6 +250,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "count_unit": "conteggio",
         "status_out_of_stock": "Esaurito",
         "status_low_stock": "Bassa Scorta",
+        "stock_unavailable": "Non disponibile",
         "status_at_risk": "A Rischio",
         "status_healthy": "Sano",
         "severity_critical": "Critica",
@@ -807,14 +810,14 @@ class ExportService:
     ) -> dict[str, Any]:
         """Collect all inventory data for export rendering."""
         account_ids = self._account_ids(accounts)
-        current_snapshot = await self._latest_snapshot_date(account_ids)
-        previous_snapshot = await self._latest_snapshot_date(account_ids, before_date=current_snapshot) if include_comparison and current_snapshot else None
-        current_rows = await self._inventory_snapshot_rows(account_ids, current_snapshot, lang) if current_snapshot else []
-        previous_rows = await self._inventory_snapshot_rows(account_ids, previous_snapshot, lang) if previous_snapshot else []
+        current_rows = await self._inventory_snapshot_rows(account_ids, None, lang)
+        previous_rows = await self._inventory_snapshot_rows(account_ids, None, lang, previous=True) if include_comparison else []
+        current_snapshot = self._inventory_snapshot_dates(current_rows)
+        previous_snapshot = self._inventory_snapshot_dates(previous_rows)
 
         current_metrics = self._inventory_metrics(current_rows, low_stock_only)
         previous_metrics = self._inventory_metrics(previous_rows, low_stock_only) if previous_rows else None
-        low_stock_rows = [row for row in current_rows if row["total_available"] < LOW_STOCK_THRESHOLD]
+        low_stock_rows = self._low_stock_rows(current_rows)
         snapshot_rows = low_stock_rows if low_stock_only else current_rows
 
         summary_rows = [
@@ -1057,123 +1060,11 @@ class ExportService:
         include_comparison: bool,
     ) -> list[tuple[str, bytes]]:
         """Build the inventory report ZIP contents."""
-        account_ids = self._account_ids(accounts)
-        current_snapshot = await self._latest_snapshot_date(account_ids)
-        previous_snapshot = await self._latest_snapshot_date(account_ids, before_date=current_snapshot) if include_comparison and current_snapshot else None
-        current_rows = await self._inventory_snapshot_rows(account_ids, current_snapshot, lang) if current_snapshot else []
-        previous_rows = await self._inventory_snapshot_rows(account_ids, previous_snapshot, lang) if previous_snapshot else []
-
-        current_metrics = self._inventory_metrics(current_rows, low_stock_only)
-        previous_metrics = self._inventory_metrics(previous_rows, low_stock_only) if previous_rows else None
-        low_stock_rows = [row for row in current_rows if row["total_available"] < LOW_STOCK_THRESHOLD]
-        snapshot_rows = low_stock_rows if low_stock_only else current_rows
-
-        summary_rows = [
-            self._metric_row(lang, "metadata", "report_type", self._text(lang, "inventory_report")),
-            self._metric_row(lang, "metadata", "generated_at", datetime.utcnow()),
-            self._metric_row(lang, "metadata", "account_name", self._accounts_label(accounts, lang)),
-            self._metric_row(lang, "metadata", "snapshot_date", current_snapshot or ""),
-            self._metric_row(lang, "metadata", "report_scope", self._text(lang, "low_stock_only_on" if low_stock_only else "low_stock_only_off")),
-        ]
-
-        if include_comparison:
-            summary_rows.append(
-                self._metric_row(
-                    lang,
-                    "metadata",
-                    "comparison_basis",
-                    previous_snapshot or "",
-                    notes_key="summary_notes_inventory",
-                )
-            )
-
-        summary_rows.extend(
-            [
-                self._metric_row(
-                    lang,
-                    "inventory",
-                    "total_skus",
-                    current_metrics["total_skus"],
-                    previous_metrics["total_skus"] if previous_metrics else "",
-                    _percent_change(float(current_metrics["total_skus"]), float(previous_metrics["total_skus"])) if previous_metrics else None,
-                    "count_unit",
-                ),
-                self._metric_row(
-                    lang,
-                    "inventory",
-                    "exported_rows",
-                    current_metrics["exported_rows"],
-                    previous_metrics["exported_rows"] if previous_metrics else "",
-                    _percent_change(float(current_metrics["exported_rows"]), float(previous_metrics["exported_rows"])) if previous_metrics else None,
-                    "count_unit",
-                    notes_key="low_stock_note" if low_stock_only else "",
-                ),
-                self._metric_row(
-                    lang,
-                    "inventory",
-                    "total_available",
-                    current_metrics["total_available"],
-                    previous_metrics["total_available"] if previous_metrics else "",
-                    _percent_change(current_metrics["total_available"], previous_metrics["total_available"]) if previous_metrics else None,
-                    "units_unit",
-                ),
-                self._metric_row(
-                    lang,
-                    "inventory",
-                    "total_inbound",
-                    current_metrics["total_inbound"],
-                    previous_metrics["total_inbound"] if previous_metrics else "",
-                    _percent_change(current_metrics["total_inbound"], previous_metrics["total_inbound"]) if previous_metrics else None,
-                    "units_unit",
-                ),
-                self._metric_row(
-                    lang,
-                    "inventory",
-                    "reserved_quantity",
-                    current_metrics["reserved_quantity"],
-                    previous_metrics["reserved_quantity"] if previous_metrics else "",
-                    _percent_change(current_metrics["reserved_quantity"], previous_metrics["reserved_quantity"]) if previous_metrics else None,
-                    "units_unit",
-                ),
-                self._metric_row(
-                    lang,
-                    "inventory",
-                    "low_stock_skus",
-                    current_metrics["low_stock_skus"],
-                    previous_metrics["low_stock_skus"] if previous_metrics else "",
-                    _percent_change(float(current_metrics["low_stock_skus"]), float(previous_metrics["low_stock_skus"])) if previous_metrics else None,
-                    "count_unit",
-                    notes_key="low_stock_note",
-                ),
-            ]
-        )
-
-        columns = [
-            "snapshot_date",
-            "account_name",
-            "asin",
-            "sku",
-            "fnsku",
-            "title",
-            "brand",
-            "category",
-            "fba_fulfillable",
-            "mfn_fulfillable",
-            "total_available",
-            "inbound_working",
-            "inbound_shipped",
-            "inbound_total",
-            "reserved_quantity",
-            "total_fba_quantity",
-            "stock_status",
-            "stock_severity",
-        ]
-
-        return [
-            ("00_summary.csv", self._csv_bytes(summary_rows, ["section", "metric", "current_value", "previous_value", "change_percent", "unit", "notes"], lang)),
-            ("01_inventory_snapshot.csv", self._csv_bytes(snapshot_rows, columns, lang)),
-            ("02_low_stock.csv", self._csv_bytes(low_stock_rows, columns, lang)),
-        ]
+        data = await self._collect_inventory_data(accounts, low_stock_only, lang, include_comparison)
+        files = [("00_summary.csv", self._csv_bytes(data["summary_rows"], data["summary_columns"], lang))]
+        for filename, sheet in zip(("01_inventory_snapshot.csv", "02_low_stock.csv"), data["sheets"], strict=True):
+            files.append((filename, self._csv_bytes(sheet["rows"], sheet["columns"], lang)))
+        return files
 
     async def _build_advertising_package(
         self,
@@ -1637,14 +1528,20 @@ class ExportService:
             query = query.where(InventoryData.snapshot_date < before_date)
         return (await self.db.execute(query)).scalar()
 
+    @staticmethod
+    def _inventory_snapshot_dates(rows):
+        return ", ".join(sorted({row["snapshot_date"].isoformat() for row in rows}))
+
     async def _inventory_snapshot_rows(
         self,
         account_ids: list[UUID],
         snapshot_date: Optional[date],
         lang: Language,
+        *,
+        previous: bool = False,
     ) -> list[dict[str, Any]]:
         """Build enriched inventory rows for a specific snapshot."""
-        if not account_ids or snapshot_date is None:
+        if not account_ids:
             return []
 
         sku_expr = func.coalesce(InventoryData.sku, Product.sku)
@@ -1652,6 +1549,7 @@ class ExportService:
             select(
                 InventoryData.snapshot_date.label("snapshot_date"),
                 AmazonAccount.account_name.label("account_name"),
+                AmazonAccount.account_type,
                 InventoryData.asin.label("asin"),
                 sku_expr.label("sku"),
                 InventoryData.fnsku.label("fnsku"),
@@ -1674,18 +1572,21 @@ class ExportService:
                     Product.asin == InventoryData.asin,
                 ),
             )
-            .where(
-                InventoryData.account_id.in_(account_ids),
-                InventoryData.snapshot_date == snapshot_date,
-            )
+            .where(InventoryData.account_id.in_(account_ids))
             .order_by(AmazonAccount.account_name, InventoryData.asin)
         )
 
+        if snapshot_date is None:
+            latest = latest_inventory_dates(account_ids, previous=previous)
+            query = query.join(latest, and_(latest.c.account_id == InventoryData.account_id,
+                                            latest.c.snapshot_date == InventoryData.snapshot_date))
+        else:
+            query = query.where(InventoryData.snapshot_date == snapshot_date)
         rows = (await self.db.execute(query)).all()
         output: list[dict[str, Any]] = []
         for row in rows:
-            total_available = _as_int(row.fba_fulfillable) + _as_int(row.mfn_fulfillable)
-            inbound_total = _as_int(row.inbound_working) + _as_int(row.inbound_shipped)
+            total_available = inventory_quantity(row.account_type, row.fba_fulfillable, row.mfn_fulfillable)
+            inbound_total = inventory_quantity(row.account_type, row.inbound_working, row.inbound_shipped)
             status_key, severity_key = self._inventory_status_keys(total_available)
             output.append(
                 {
@@ -1697,22 +1598,24 @@ class ExportService:
                     "title": row.title or "",
                     "brand": row.brand or "",
                     "category": row.category or "Uncategorized",
-                    "fba_fulfillable": _as_int(row.fba_fulfillable),
-                    "mfn_fulfillable": _as_int(row.mfn_fulfillable),
+                    "fba_fulfillable": row.fba_fulfillable,
+                    "mfn_fulfillable": row.mfn_fulfillable,
                     "total_available": total_available,
-                    "inbound_working": _as_int(row.inbound_working),
-                    "inbound_shipped": _as_int(row.inbound_shipped),
+                    "inbound_working": row.inbound_working,
+                    "inbound_shipped": row.inbound_shipped,
                     "inbound_total": inbound_total,
-                    "reserved_quantity": _as_int(row.reserved_quantity),
-                    "total_fba_quantity": _as_int(row.total_fba_quantity),
+                    "reserved_quantity": row.reserved_quantity,
+                    "total_fba_quantity": row.total_fba_quantity,
                     "stock_status": self._text(lang, status_key),
                     "stock_severity": self._text(lang, severity_key),
                 }
             )
         return output
 
-    def _inventory_status_keys(self, total_available: int) -> tuple[str, str]:
+    def _inventory_status_keys(self, total_available: int | None) -> tuple[str, str]:
         """Classify stock health with simple severity bands."""
+        if total_available is None:
+            return "stock_unavailable", "stock_unavailable"
         if total_available <= 0:
             return "status_out_of_stock", "severity_critical"
         if total_available < LOW_STOCK_THRESHOLD:
@@ -1721,16 +1624,22 @@ class ExportService:
             return "status_at_risk", "severity_medium"
         return "status_healthy", "severity_low"
 
+    @staticmethod
+    def _low_stock_rows(rows):
+        return [row for row in rows if row["total_available"] is not None and row["total_available"] < LOW_STOCK_THRESHOLD]
+
     def _inventory_metrics(self, rows: list[dict[str, Any]], low_stock_only: bool) -> dict[str, Any]:
         """Summarize inventory rows for the summary CSV."""
-        low_stock_rows = [row for row in rows if int(row["total_available"]) < LOW_STOCK_THRESHOLD]
+        low_stock_rows = self._low_stock_rows(rows)
         exported_rows = len(low_stock_rows) if low_stock_only else len(rows)
+        def reported_total(field):
+            return sum(row[field] for row in rows) if all(row[field] is not None for row in rows) else None
         return {
             "total_skus": len(rows),
             "exported_rows": exported_rows,
-            "total_available": _round(sum(_as_float(row["total_available"]) for row in rows)),
-            "total_inbound": _round(sum(_as_float(row["inbound_total"]) for row in rows)),
-            "reserved_quantity": _round(sum(_as_float(row["reserved_quantity"]) for row in rows)),
+            "total_available": reported_total("total_available"),
+            "total_inbound": reported_total("inbound_total"),
+            "reserved_quantity": reported_total("reserved_quantity"),
             "low_stock_skus": len(low_stock_rows),
         }
 

@@ -213,6 +213,24 @@ export interface AmazonAccount {
   updated_at: string
 }
 
+export interface VendorReconnectCandidate {
+  id: string
+  account_id: string
+  marketplace_country: string
+  marketplace_id: string
+  prior_partner_id: string | null
+  returned_partner_id: string
+  status: 'pending' | 'verified' | 'failed' | 'superseded' | 'activated'
+  created_at: string
+  expires_at: string
+  report_date: string | null
+  sales_verified_at: string | null
+  inventory_verified_at: string | null
+  verified_at: string | null
+  activated_at: string | null
+  failure_code: string | null
+}
+
 export type BackfillStatus = 'running' | 'success' | 'partial' | 'error'
 
 export type AdsConnectionState =
@@ -644,6 +662,7 @@ export interface SalesAggregated {
 }
 
 export interface InventoryReportItem {
+  unverified_fields?: string[]
   id: number
   account_id: string
   snapshot_date: string
@@ -651,12 +670,12 @@ export interface InventoryReportItem {
   title: string | null
   sku: string | null
   fnsku: string | null
-  afn_fulfillable_quantity: number
-  afn_inbound_working_quantity: number
-  afn_inbound_shipped_quantity: number
-  afn_reserved_quantity: number
-  afn_total_quantity: number
-  mfn_fulfillable_quantity: number
+  afn_fulfillable_quantity: number | null
+  afn_inbound_working_quantity: number | null
+  afn_inbound_shipped_quantity: number | null
+  afn_reserved_quantity: number | null
+  afn_total_quantity: number | null
+  mfn_fulfillable_quantity: number | null
 }
 
 export interface AdvertisingMetricsItem {

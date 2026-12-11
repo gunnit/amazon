@@ -28,6 +28,7 @@ from app.models.strategic_recommendation import StrategicRecommendation
 from app.services.ai_analysis_service import build_lang_instruction
 from app.services.ads_attribution import console_sales
 from app.services.data_extraction import DAILY_TOTAL_ASIN
+from app.services.inventory_metrics import available_inventory_expr
 from app.services.sales_metrics import display_revenue_expr, display_units_expr, has_display_sale
 from app.services.granularity import Granularity, resolve_granularity
 
@@ -696,7 +697,7 @@ class StrategicRecommendationsService:
         latest_by_account = {row.account_id: row.latest for row in latest_dates}
 
         low_stock_by_account: Dict[Any, int] = {}
-        selected_inventory_by_account: Dict[Any, Dict[str, int]] = {}
+        selected_inventory_by_account: Dict[Any, Dict[str, Optional[int]]] = {}
         for acc_id, latest in latest_by_account.items():
             if latest is None:
                 continue
@@ -716,22 +717,19 @@ class StrategicRecommendationsService:
                 inventory_row = inventory_result.first()
                 if inventory_row is not None:
                     selected_inventory_by_account[acc_id] = {
-                        "afn_fulfillable_quantity": int(
-                            inventory_row.afn_fulfillable_quantity or 0
-                        ),
-                        "afn_total_quantity": int(inventory_row.afn_total_quantity or 0),
-                        "mfn_fulfillable_quantity": int(
-                            inventory_row.mfn_fulfillable_quantity or 0
-                        ),
+                        "afn_fulfillable_quantity": inventory_row.afn_fulfillable_quantity,
+                        "afn_total_quantity": inventory_row.afn_total_quantity,
+                        "mfn_fulfillable_quantity": inventory_row.mfn_fulfillable_quantity,
                     }
                 continue
             low_stock_result = await self.db.execute(
                 select(func.count())
                 .select_from(InventoryData)
+                .join(AmazonAccount, AmazonAccount.id == InventoryData.account_id)
                 .where(
                     InventoryData.account_id == acc_id,
                     InventoryData.snapshot_date == latest,
-                    InventoryData.afn_fulfillable_quantity <= 10,
+                    available_inventory_expr() <= 10,
                 )
             )
             low_stock_by_account[acc_id] = int(low_stock_result.scalar() or 0)
