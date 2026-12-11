@@ -728,7 +728,9 @@ async def export_to_excel(
     summary_rows: List[Dict] = []
     if include_sales:
         summary_rows.append({"metric": "Units Ordered", "current_value": sum(r["units_ordered"] or 0 for r in sales_rows)})
-        summary_rows.append({"metric": "Revenue", "current_value": round(sum(r["revenue"] for r in sales_rows), 2)})
+        for currency in sorted({r["currency"] for r in sales_rows if r["currency"]}):
+            revenue = sum(r["revenue"] for r in sales_rows if r["currency"] == currency)
+            summary_rows.append({"metric": f"Revenue ({currency})", "current_value": round(revenue, 2)})
         summary_rows.append({"metric": "Orders", "current_value": sum(r["orders"] or 0 for r in sales_rows)})
     if include_advertising:
         summary_rows.append({"metric": "Ad Impressions", "current_value": sum(r["impressions"] or 0 for r in ads_rows)})
@@ -822,21 +824,7 @@ async def export_to_powerpoint(
         scoped_account_ids, start_date, end_date
     )
 
-    currency = "EUR"
-    for row in trend_rows:
-        if row.get("currency"):
-            currency = row["currency"]
-            break
-
-    # Safety net: per-ASIN rows and the sentinel account total come from
-    # different sources, so a regression in either can make them disagree.
-    # Publishing both in one deck contradicts itself, so drop the ASIN table
-    # instead of shipping numbers that cannot both be true.
-    product_revenue_total = sum(float(r.get("revenue") or 0) for r in product_rows)
-    summary_revenue = float(summary.get("revenue") or 0)
-    products_reconciled = (
-        summary_revenue <= 0 or product_revenue_total <= summary_revenue * 1.05
-    )
+    native_summary = summary["by_currency"]
 
     # Vendor "orders" is sales_data.total_order_items — ordered items, not order
     # count — so the seller-only labels (orders, AOV) are wrong for a vendor deck.
@@ -848,8 +836,10 @@ async def export_to_powerpoint(
     def L(en: str, it: str) -> str:
         return it if is_it else en
 
-    def money(value: float) -> str:
-        return format_money_eu(value, currency)
+    def native_kpi(key: str) -> str:
+        return " / ".join(
+            format_money_eu(metrics[key], currency) for currency, metrics in sorted(native_summary.items())
+        ) or "—"
 
     scope_label = (
         ", ".join(a.account_name for a in scoped_accounts)
@@ -885,8 +875,8 @@ async def export_to_powerpoint(
         title=L("Executive Summary", "Sintesi Esecutiva"),
         lines=[
             L(
-                f"Confirmed revenue of {money(summary['revenue'])} over the selected period.",
-                f"Fatturato confermato di {money(summary['revenue'])} nel periodo selezionato.",
+                f"Confirmed revenue of {native_kpi('revenue')} over the selected period.",
+                f"Fatturato confermato di {native_kpi('revenue')} nel periodo selezionato.",
             ),
             L(
                 f"{format_int_eu(summary['units'])} units sold across "
@@ -914,7 +904,7 @@ async def export_to_powerpoint(
         subtitle=f"{L('Period', 'Periodo')}: {start_date.isoformat()} — {end_date.isoformat()}  ·  "
         f"{L('Scope', 'Ambito')}: {scope_label}",
         kpis=[
-            (L("Total Revenue", "Fatturato Totale"), money(summary["revenue"])),
+            (L("Total Revenue", "Fatturato Totale"), native_kpi("revenue")),
             (L("Units Sold", "Unità Vendute"), format_int_eu(summary["units"])),
             (
                 L("Ordered Items", "Articoli Ordinati")
@@ -922,7 +912,7 @@ async def export_to_powerpoint(
                 else L("Total Orders", "Ordini Totali"),
                 format_int_eu(summary["orders"]),
             ),
-            (L("Avg. Selling Price", "Prezzo Medio Vendita"), money(summary["average_selling_price"])),
+            (L("Avg. Selling Price", "Prezzo Medio Vendita"), native_kpi("average_selling_price")),
             (L("Active ASINs", "ASIN Attivi"), format_int_eu(summary["active_asins"])),
         ]
         + (
@@ -931,61 +921,64 @@ async def export_to_powerpoint(
             else [
                 (
                     L("Avg. Order Value", "Valore Medio Ordine"),
-                    money(summary["average_order_value"]),
+                    native_kpi("average_order_value"),
                 )
             ]
         ),
     )
 
-    if trend_rows:
+    for currency in sorted({row["currency"] for row in trend_rows if row["currency"]}):
         builder.trend_slide(
             title=L("Revenue Trend", "Andamento Fatturato"),
-            trend_rows=trend_rows,
-            value_caption=L("Revenue", "Fatturato"),
-            subtitle=scope_subtitle,
+            trend_rows=[row for row in trend_rows if row["currency"] == currency],
+            value_caption=f"{L('Revenue', 'Fatturato')} ({currency})",
+            subtitle=f"{scope_subtitle} · {currency}",
         )
 
     # Top products — paginated across two slides (top ~20 ASINs).
-    if product_rows and not products_reconciled:
-        builder.bullets_slide(
-            title=L("Top Products", "Prodotti Principali"),
-            subtitle=scope_subtitle,
-            lines=[],
-            empty_message=L(
-                "Per-ASIN sales do not reconcile with the account total for this "
-                "period; the breakdown is withheld pending verification.",
-                "I dati per ASIN non risultano riconciliati con il totale account "
-                "per questo periodo: il dettaglio è omesso, in verifica.",
-            ),
-        )
-    elif product_rows:
-        product_headers = [
-            L("ASIN", "ASIN"),
-            L("Product", "Prodotto"),
-            L("Units", "Unità"),
-            L("Revenue", "Fatturato"),
-        ]
-        page_size = 10
-        for page in range(0, min(len(product_rows), 20), page_size):
-            chunk = product_rows[page:page + page_size]
-            note = L(
-                f"Estimated revenue from Amazon's by-ASIN report ({page + 1}–{page + len(chunk)}).",
-                f"Fatturato stimato dal report per ASIN di Amazon ({page + 1}–{page + len(chunk)}).",
+    for currency in sorted({row["currency"] for row in product_rows if row["currency"]}):
+        native_products = [row for row in product_rows if row["currency"] == currency]
+        total = native_summary.get(currency, {}).get("revenue", 0)
+        if total > 0 and sum(row["revenue"] for row in native_products) > total * 1.05:
+            builder.bullets_slide(
+                title=f"{L('Top Products', 'Prodotti Principali')} · {currency}",
+                subtitle=scope_subtitle,
+                lines=[],
+                empty_message=L(
+                    "Per-ASIN sales do not reconcile with the account total for this "
+                    "period; the breakdown is withheld pending verification.",
+                    "I dati per ASIN non risultano riconciliati con il totale account "
+                    "per questo periodo: il dettaglio è omesso, in verifica.",
+                ),
             )
-            builder.top_products_slide(
-                title=L("Top Products", "Prodotti Principali"),
-                note=note,
-                headers=product_headers,
-                rows=[
-                    (
-                        r["asin"],
-                        (r["title"] or "")[:42],
-                        format_int_eu(r["units"]),
-                        money(r["revenue"]),
-                    )
-                    for r in chunk
-                ],
-            )
+        else:
+            product_headers = [
+                L("ASIN", "ASIN"),
+                L("Product", "Prodotto"),
+                L("Units", "Unità"),
+                L("Revenue", "Fatturato"),
+            ]
+            page_size = 10
+            for page in range(0, min(len(native_products), 20), page_size):
+                chunk = native_products[page:page + page_size]
+                note = L(
+                    f"Estimated revenue from Amazon's by-ASIN report ({page + 1}–{page + len(chunk)}).",
+                    f"Fatturato stimato dal report per ASIN di Amazon ({page + 1}–{page + len(chunk)}).",
+                )
+                builder.top_products_slide(
+                    title=f"{L('Top Products', 'Prodotti Principali')} · {currency}",
+                    note=note,
+                    headers=product_headers,
+                    rows=[
+                        (
+                            r["asin"],
+                            (r["title"] or "")[:42],
+                            format_int_eu(r["units"]),
+                            format_money_eu(r["revenue"], currency),
+                        )
+                        for r in chunk
+                    ],
+                )
 
     # Inventory — latest snapshot in scope, otherwise an empty-state line.
     inventory_rows: list = []
@@ -1058,8 +1051,8 @@ async def export_to_powerpoint(
         rows=[
             (
                 (r["campaign_name"] or r["campaign_id"])[:40],
-                format_money_eu(r["spend"], r.get("currency") or currency),
-                format_money_eu(r["attributed_sales"], r.get("currency") or currency),
+                format_money_eu(r["spend"], r["currency"]),
+                format_money_eu(r["attributed_sales"], r["currency"]),
                 format_ratio_eu(r["acos"], 1) + "%" if r["acos"] is not None else "—",
                 format_ratio_eu(r["roas"], 2) if r["roas"] is not None else "—",
             )
@@ -1073,9 +1066,15 @@ async def export_to_powerpoint(
     )
 
     # Forecast — surface already-computed predictions when present.
-    forecast_lines = _forecast_summary_lines(
-        await _latest_forecasts(db, scoped_account_ids), L, money, format_int_eu
-    )
+    from app.services.catalog_service import _marketplace_currency
+
+    account_currencies = {a.id: _marketplace_currency(a.marketplace_country) for a in scoped_accounts}
+    forecast_lines = []
+    for forecast in await _latest_forecasts(db, scoped_account_ids):
+        forecast_currency = account_currencies[forecast.account_id]
+        forecast_lines.extend(_forecast_summary_lines(
+            [forecast], L, lambda value: format_money_eu(value, forecast_currency), format_int_eu,
+        ))
     builder.bullets_slide(
         title=L("Forecast", "Previsioni"),
         subtitle=scope_subtitle,
