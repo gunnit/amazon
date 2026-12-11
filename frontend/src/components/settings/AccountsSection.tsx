@@ -597,6 +597,7 @@ function ConnectAmazonDialog({
           </DialogDescription>
         </DialogHeader>
         <div className="space-y-4">
+          {account && <p className="break-words text-sm font-medium">{account.account_name} · {account.marketplace_country}</p>}
           {!isReconnect && (
             <>
               <div className="space-y-2">
@@ -709,6 +710,16 @@ export function AccountsSection({ embedded = false }: { embedded?: boolean }) {
     setDetailsAccountId(null)
     setOauthAccount(account)
     setOauthDialogOpen(true)
+  }
+
+  const renderSpApiStatus = (account: AmazonAccount) => {
+    const badge = <SpApiStateBadge account={account} />
+    if (account.account_type !== 'vendor' || !canManageVendor) return badge
+    return (
+      <VendorReconnectControl account={account} organizationId={organization.id} onReconnect={() => openOAuthDialog(account)}>
+        {badge}
+      </VendorReconnectControl>
+    )
   }
 
   const { data: accounts = [], isLoading, isError } = useQuery<AmazonAccount[]>({
@@ -958,12 +969,7 @@ export function AccountsSection({ embedded = false }: { embedded?: boolean }) {
                     </TableCell>
                     <TableCell>{account.marketplace_country}</TableCell>
                     <TableCell><Badge variant="outline">{account.account_type}</Badge></TableCell>
-                    <TableCell>
-                      <SpApiStateBadge account={account} />
-                      {account.account_type === 'vendor' && canManageVendor && (
-                        <VendorReconnectControl account={account} organizationId={organization.id} onReconnect={() => openOAuthDialog(account)} />
-                      )}
-                    </TableCell>
+                    <TableCell>{renderSpApiStatus(account)}</TableCell>
                     <TableCell><AdsStateBadge account={account} /></TableCell>
                     <TableCell className="font-mono text-xs">{account.advertising_profile_id || '-'}</TableCell>
                     <TableCell>{account.last_sync_at ? formatDate(account.last_sync_at) : t('common.never')}</TableCell>
@@ -1019,10 +1025,7 @@ export function AccountsSection({ embedded = false }: { embedded?: boolean }) {
                 <DialogDescription>{detailsAccount.marketplace_country} - {detailsAccount.account_type}</DialogDescription>
               </DialogHeader>
               <div className="grid gap-3 text-sm">
-                {detailsAccount.account_type === 'vendor' && canManageVendor && (
-                  <VendorReconnectControl account={detailsAccount} organizationId={organization.id} onReconnect={() => openOAuthDialog(detailsAccount)} />
-                )}
-                <div className="flex justify-between gap-4"><span className="text-muted-foreground">{t('accounts.spApiStatus')}</span><SpApiStateBadge account={detailsAccount} /></div>
+                <div className="flex flex-wrap justify-between gap-4"><span className="text-muted-foreground">{t('accounts.spApiStatus')}</span>{renderSpApiStatus(detailsAccount)}</div>
                 <div className="flex justify-between gap-4"><span className="text-muted-foreground">{t('accounts.adsStatus')}</span><AdsStateBadge account={detailsAccount} /></div>
                 {detailsAccount.ads_connection_detail && resolveAdsState(detailsAccount) !== 'ok' && (
                   <p className="text-xs text-muted-foreground">{detailsAccount.ads_connection_detail}</p>

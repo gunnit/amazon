@@ -1,7 +1,8 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useState, type ReactNode } from 'react'
 import { isAxiosError } from 'axios'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Button } from '@/components/ui/button'
+import { Badge } from '@/components/ui/badge'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { useToast } from '@/components/ui/use-toast'
 import { useTranslation } from '@/i18n'
@@ -18,10 +19,11 @@ function candidateStatus(candidate: VendorReconnectCandidate, now = Date.now()) 
   return candidate.status
 }
 
-export function VendorReconnectControl({ account, organizationId, onReconnect }: {
+export function VendorReconnectControl({ account, organizationId, onReconnect, children }: {
   account: AmazonAccount
   organizationId: string
   onReconnect: () => void
+  children: ReactNode
 }) {
   const { t } = useTranslation()
   const { toast } = useToast()
@@ -79,27 +81,37 @@ export function VendorReconnectControl({ account, organizationId, onReconnect }:
     },
   })
 
-  if (!account.is_active) return <p className="mt-1 max-w-56 text-xs text-muted-foreground">{t(prefix + 'inactive')}</p>
+  if (!account.is_active) return <>{children}<p className="mt-1 max-w-56 text-xs text-muted-foreground">{t(prefix + 'inactive')}</p></>
   if (query.isError) {
     return <div onClick={(event) => event.stopPropagation()} className="mt-1 grid justify-items-start gap-1 text-xs">
+      {children}
       <span>{t(prefix + 'unavailable')}</span>
       <Button variant="link" size="sm" className="h-auto p-0" onClick={() => query.refetch()}>{t(prefix + 'retry')}</Button>
     </div>
   }
   if (query.isPending) return <p className="mt-1 text-xs text-muted-foreground">{t('common.loading')}</p>
+  // The sync warning describes the previous grant. The new one already has consent.
+  const replacingMismatch = account.sync_error_code === 'VENDOR_MARKETPLACE_MISMATCH'
+    && (status === 'pending' || status === 'verified')
+  const invalidSales = candidate?.failure_code === 'REPORT_DOCUMENT_INVALID'
+    && candidate.inventory_verified_at && !candidate.sales_verified_at
   const showProofs = candidate && (status === 'pending' || status === 'verified' || status === 'failed')
   const allowConsent = status === 'stale' ? account.sync_error_code === 'VENDOR_MARKETPLACE_MISMATCH'
     : !candidate || status === 'failed' || status === 'expired' || status === 'activated' || status === 'superseded'
   return (
     <div className="mt-1 grid min-w-32 justify-items-start gap-1 text-xs" onClick={(event) => event.stopPropagation()}>
-      {status && <span className="font-medium">{t(prefix + status)}</span>}
+      {replacingMismatch
+        ? <Badge variant="secondary">{t(prefix + status)}</Badge>
+        : <>{children}{status && <span className="font-medium">{t(prefix + status)}</span>}</>}
       {showProofs && (
         <div className="text-muted-foreground">
           <div>{t(prefix + (candidate.sales_verified_at ? 'salesVerified' : status === 'failed' ? 'salesUnverified' : 'salesPending'))}</div>
           <div>{t(prefix + (candidate.inventory_verified_at ? 'inventoryVerified' : status === 'failed' ? 'inventoryUnverified' : 'inventoryPending'))}</div>
         </div>
       )}
-      {status === 'failed' && <p className="max-w-56">{errorText(candidate?.failure_code, 'failedHint')}</p>}
+      {status === 'failed' && <p className="max-w-56">
+        {invalidSales ? t(prefix + 'invalidSales') : errorText(candidate?.failure_code, 'failedHint')}
+      </p>}
       {allowConsent && <Button variant="link" size="sm" className="h-auto p-0" onClick={onReconnect}>{t('accounts.reconnectSp')}</Button>}
       {candidate && status === 'verified' && (
         <>

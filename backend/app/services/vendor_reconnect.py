@@ -230,6 +230,12 @@ async def activate_candidate(db, organization_id, account_id, candidate_id, acto
         or not candidate.sales_report_id
         or not candidate.inventory_report_id
         or candidate.sales_report_id == candidate.inventory_report_id
+        or (not candidate.rejected_sales_report_id and candidate.sales_verified_date not in (None, candidate.report_date))
+        or (candidate.rejected_sales_report_id and (
+            candidate.rejected_sales_report_id in {candidate.sales_report_id, candidate.inventory_report_id}
+            or not candidate.sales_verified_date
+            or not 1 <= (candidate.report_date - candidate.sales_verified_date).days <= 7
+        ))
         or not candidate.candidate_token_encrypted
     ):
         raise HTTPException(409, "VENDOR_RECONNECT_NOT_VERIFIED")

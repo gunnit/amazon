@@ -200,6 +200,7 @@ class VendorReconnectResponse(BaseModel):
     returned_partner_id: str
     status: str
     report_date: date
+    sales_verified_date: Optional[date] = None
     created_at: datetime
     expires_at: datetime
     sales_verified_at: Optional[datetime]

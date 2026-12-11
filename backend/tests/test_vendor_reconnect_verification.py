@@ -39,6 +39,19 @@ def test_inventory_proof_is_bound_to_the_requested_report_week_and_marketplace()
         client.check_vendor_inventory_report("123", start, end, "SOURCING")
 
 
+@pytest.mark.parametrize("asin", ["A ", "__DAILY_TOTAL__", " ", None, "outside"])
+def test_zero_total_cannot_validate_bad_asin_or_misdated_detail(asin):
+    from app.services.vendor_reconnect_verification import _verified_sales_day
+
+    day = date(2026, 12, 4)
+    money = {"currencyCode": "EUR", "amount": "0.00"}
+    row = {"startDate": str(day), "endDate": str(day), "shippedRevenue": money, "shippedCogs": money, "shippedUnits": 0}
+    item = dict(row, asin=asin)
+    if asin == "outside":
+        item["startDate"] = item["endDate"] = str(day - timedelta(days=1))
+    assert _verified_sales_day({"salesAggregate": [row], "salesByAsin": [item]}, day, day, "EUR") is None
+
+
 def test_candidate_inventory_requires_a_readable_snapshot_for_the_exact_week():
     from app.services.vendor_reconnect_verification import inventory_document_matches
 

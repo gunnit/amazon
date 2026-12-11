@@ -2,6 +2,7 @@ import os
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlparse
+from unittest.mock import Mock, call
 from uuid import uuid4
 
 import pytest
@@ -101,6 +102,98 @@ async def receive(db, state, code="one", identity="replacement-group"):
     return (await accounts.amazon_oauth_callback(db, state, code, identity, None)).headers["location"]
 
 
+@pytest.mark.parametrize("outcome", ["valid", "inconsistent", "missing_detail", "scope", "old", "duplicate", "write_error"])
+async def test_invalid_sales_day_gets_one_fresh_scoped_retry_without_losing_inventory(scope, monkeypatch, outcome):
+    from app.core.exceptions import AmazonAPIError
+    from app.services.data_extraction import DataExtractionService, vendor_inventory_week
+    from app.services.vendor_reconnect import latest_candidate
+    from app.services.vendor_reconnect_verification import verify_candidate
+
+    db, org, admin, _, account, _ = scope
+    assert "vendor_verification_pending" in await receive(db, await begin(db, org, admin, account))
+    candidate = await latest_candidate(db, org.id, account.id)
+    factory = async_sessionmaker(db.bind, expire_on_commit=False)
+    day, now = candidate.report_date, datetime.now(timezone.utc)
+    start, end = day - timedelta(days=7), day - timedelta(days=1)
+    ws, we = vendor_inventory_week(day)
+    client = Mock()
+    monkeypatch.setattr(DataExtractionService, "_create_sp_api_client", lambda *_: client)
+    client.marketplace.marketplace_id = account.marketplace_id
+    client.request_vendor_sales_report.side_effect = ["first", "retry" if outcome != "duplicate" else "first"]
+    client.request_vendor_inventory_report.return_value = "stock"
+    stock = {"startDate": str(ws), "endDate": str(we), "sellableOnHandInventoryUnits": 2}
+    client.check_vendor_inventory_report.return_value = ({
+        "inventoryAggregate": [stock], "inventoryByAsin": [dict(stock, asin="A")],
+    }, now)
+    money = {"currencyCode": "EUR", "amount": "5.00"}
+
+    def row(d):
+        return {"startDate": str(d), "endDate": str(d), "shippedRevenue": money, "shippedCogs": money, "shippedUnits": 1}
+
+    bad_day = {"salesAggregate": [row(day)], "salesByAsin": [dict(row(day), asin="A", shippedUnits=2)]}
+    # Only the first day in the retry reconciles. Never infer a zero for missing days.
+    retry = {"salesAggregate": [row(start), row(end)], "salesByAsin": [dict(row(start), asin="A")]}
+    if outcome == "inconsistent":
+        retry["salesByAsin"][0]["shippedUnits"] = 2
+    if outcome == "missing_detail":
+        zero = dict(money, amount="0.00")
+        retry = {"salesAggregate": [dict(row(start), shippedUnits=0, shippedRevenue=zero, shippedCogs=zero)]}
+    last = (retry, now if outcome != "old" else now - timedelta(days=1))
+    if outcome == "scope":
+        last = AmazonAPIError("wrong market", error_code="REPORT_SCOPE_MISMATCH")
+    client.check_vendor_sales_report.side_effect = [None, (bad_day, now), None, last, last]
+
+    assert await verify_candidate(candidate.id, factory) == 0
+    await db.refresh(candidate)
+    stock_verified = candidate.inventory_verified_at
+    assert stock_verified and not candidate.sales_verified_at
+    assert await verify_candidate(candidate.id, factory) == 0
+    await db.refresh(candidate)
+    assert candidate.status == "pending" and candidate.candidate_token_encrypted
+    assert candidate.rejected_sales_report_id == "first" and candidate.sales_report_id is None
+    assert await verify_candidate(candidate.id, factory) == 0
+    if outcome == "write_error":
+        from sqlalchemy.ext.asyncio import AsyncSession
+
+        execute = AsyncSession.execute
+
+        async def fail_proof_write(session, stmt, *args, **kwargs):
+            if getattr(stmt, "is_update", False) and "sales_verified_at" in stmt.compile().params:
+                raise RuntimeError("interrupted proof write")
+            return await execute(session, stmt, *args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(AsyncSession, "execute", fail_proof_write)
+            assert await verify_candidate(candidate.id, factory) == 0
+        await db.refresh(candidate)
+        assert candidate.status == "pending" and not candidate.sales_verified_at
+    valid = outcome in {"valid", "write_error"}
+    assert await verify_candidate(candidate.id, factory) == int(valid)
+    assert await verify_candidate(candidate.id, factory) == 0
+    await db.refresh(candidate)
+    assert candidate.inventory_verified_at == stock_verified and candidate.report_date == day
+    client.request_vendor_inventory_report.assert_called_once_with(ws, we, "SOURCING")
+    client.check_vendor_inventory_report.assert_called_once_with("stock", ws, we, "SOURCING")
+    assert client.request_vendor_sales_report.call_args_list == [call(day, day, "SOURCING"), call(start, end, "SOURCING")]
+    if valid:
+        assert candidate.status == "verified" and candidate.sales_report_id == "retry"
+        assert candidate.sales_verified_date == start and candidate.sales_verified_at
+        assert client.check_vendor_sales_report.call_args_list[-2:] == [call("retry", start, end, "SOURCING")] * 2
+    else:
+        assert candidate.status == "failed" and candidate.candidate_token_encrypted is None
+        assert not candidate.sales_verified_at and not candidate.verified_at
+        assert candidate.failure_code == {
+            "scope": "REPORT_SCOPE_MISMATCH", "old": "REPORT_PREDATES_CONSENT", "duplicate": "REPORT_SCOPE_MISMATCH",
+        }.get(outcome, "REPORT_DOCUMENT_INVALID")
+    await db.refresh(account)
+    assert decrypt_value(account.sp_api_refresh_token_encrypted) == "incumbent"
+    if valid:
+        jobs = []
+        monkeypatch.setattr("app.services.extraction_runner.initial_sync_in_thread", jobs.append)
+        await accounts.activate_vendor_reconnect(account.id, candidate.id, admin, org, db)
+        assert jobs == [account.id] and account.seller_id == "replacement-group"
+
+
 async def test_verified_candidate_is_separate_idempotent_and_requires_admin_promotion(scope, monkeypatch):
     from app.models.vendor_reconnect import VendorReconnectCandidate as Candidate
 
@@ -165,7 +258,8 @@ async def test_verified_return_zero_is_retail_history(scope, receipt_status):
 
 
 @pytest.mark.parametrize(
-    "reason", ["commercial_history", "changed_incumbent", "group_conflict", "missing_proof", "expired"]
+    "reason", ["commercial_history", "changed_incumbent", "group_conflict", "missing_proof", "expired",
+               "reused_rejection", "undated_retry", "outside_retry", "same_day_retry", "wrong_day"]
 )
 async def test_activation_rechecks_evidence_and_current_binding(scope, reason):
     from app.models.vendor_reconnect import VendorReconnectCandidate as Candidate
@@ -203,6 +297,13 @@ async def test_activation_rechecks_evidence_and_current_binding(scope, reason):
         )
     elif reason == "missing_proof":
         c.inventory_verified_at = None
+    elif reason == "wrong_day":
+        c.sales_verified_date = c.report_date - timedelta(days=1)
+    elif reason in {"reused_rejection", "undated_retry", "outside_retry", "same_day_retry"}:
+        c.rejected_sales_report_id = c.sales_report_id if reason == "reused_rejection" else "previous"
+        if reason != "undated_retry":
+            days = {"outside_retry": 8, "same_day_retry": 0}.get(reason, 1)
+            c.sales_verified_date = c.report_date - timedelta(days=days)
     else:
         c.expires_at = now - timedelta(seconds=1)
     await db.commit()

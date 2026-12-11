@@ -42,6 +42,8 @@ class VendorReconnectCandidate(Base):
     last_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     sales_report_id: Mapped[str | None] = mapped_column(String(128))
+    rejected_sales_report_id: Mapped[str | None] = mapped_column(String(128))
+    sales_verified_date: Mapped[date | None] = mapped_column(Date)
     inventory_report_id: Mapped[str | None] = mapped_column(String(128))
     sales_verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     inventory_verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

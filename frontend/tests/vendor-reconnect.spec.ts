@@ -13,12 +13,12 @@ const initial = {
   prior_partner_id: 'VENDOR-ORIGINALE', returned_partner_id: 'VENDOR-NUOVO',
   marketplace_country: 'IT', marketplace_id: 'TEST-IT', status: 'pending',
   report_date: '2026-01-02', created_at: '2026-01-04T00:00:00Z',
-  expires_at: '2099-01-04T00:00:00Z', sales_verified_at: '2026-01-04T00:01:00Z',
+  expires_at: '2099-01-04T00:00:00Z', sales_verified_at: '2026-01-04T00:01:00Z' as string | null,
   inventory_verified_at: null as string | null, verified_at: null as string | null,
   activated_at: null as string | null, failure_code: null as string | null,
 }
 
-async function setup(page: Page, role = 'admin', candidate = { ...initial }, active = true) {
+async function setup(page: Page, role = 'admin', candidate = { ...initial }, active = true, vendor = base) {
   const calls = { read: 0, activate: 0, accounts: 0, consent: 0 }
   await page.addInitScript(() => localStorage.setItem('access_token', 'test-token'))
   await page.route('**/api/v1/**', async (route) => {
@@ -26,7 +26,7 @@ async function setup(page: Page, role = 'admin', candidate = { ...initial }, act
     let response: unknown = []
     if (path === '/api/v1/accounts') {
       calls.accounts++
-      response = [{ ...base, is_active: active }, { ...base, id: sellerId, account_name: 'Esempio Seller', account_type: 'seller' }]
+      response = [{ ...vendor, is_active: active }, { ...base, id: sellerId, account_name: 'Esempio Seller', account_type: 'seller' }]
     } else if (path === '/api/v1/auth/me') {
       response = { id, email: 'example@test.invalid', full_name: 'Esempio', is_active: true }
     } else if (path === '/api/v1/auth/organization') {
@@ -83,6 +83,40 @@ test('admin resumes pending Vendor verification after reload and confirms both g
   await expect.poll(() => calls.accounts).toBeGreaterThan(oldReads)
   expect(calls.activate).toBe(1)
   expect(calls.consent).toBe(0)
+})
+
+const priorMismatch = {
+  ...base, sync_error_code: 'VENDOR_MARKETPLACE_MISMATCH', sync_error_kind: 'warning',
+  sync_error_message: 'Previous sync used another marketplace.',
+}
+
+for (const status of ['pending', 'verified']) {
+  test('a previous mismatch does not prompt another consent when the new grant is ' + status, async ({ page }) => {
+    const candidate = { ...initial, status, sales_verified_at: status === 'verified' ? initial.sales_verified_at : null,
+      inventory_verified_at: initial.sales_verified_at, verified_at: status === 'verified' ? initial.sales_verified_at : null }
+    await setup(page, 'admin', candidate, true, priorMismatch)
+    await page.goto('/accounts')
+    const row = page.getByRole('row').filter({ hasText: 'Esempio Vendor' })
+    for (const surface of [row, page.getByRole('dialog')]) {
+      if (surface !== row) await row.getByText('Esempio Vendor').click()
+      await expect(surface).toContainText(status === 'verified' ? 'Vendite e inventario verificati' : 'Verifica Vendor in corso')
+      await expect(surface).not.toContainText(/Marketplace da ricollegare|Ricollega SP-API/)
+      await expect(surface.getByRole('button', { name: 'Esamina e attiva' })).toHaveCount(status === 'verified' ? 1 : 0)
+    }
+  })
+}
+
+test('a rejected sales report after inventory verification asks for consent on this row only', async ({ page }) => {
+  const candidate = { ...initial, status: 'failed', failure_code: 'REPORT_DOCUMENT_INVALID',
+    sales_verified_at: null, inventory_verified_at: initial.sales_verified_at }
+  await setup(page, 'admin', candidate, true, priorMismatch)
+  await page.goto('/accounts')
+  const row = page.getByRole('row').filter({ hasText: 'Esempio Vendor' })
+  await expect(row).toContainText('Inventario verificato')
+  await expect(row).toContainText(/report delle vendite.*solo questo account/i)
+  await expect(row.getByRole('button', { name: 'Esamina e attiva' })).toHaveCount(0)
+  await row.getByRole('button', { name: 'Ricollega SP-API' }).click()
+  await expect(page.getByRole('dialog')).toContainText('Esempio Vendor · IT')
 })
 
 for (const state of ['expired','failed']) {
