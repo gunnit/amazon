@@ -186,3 +186,24 @@ class AccountSummary(BaseModel):
     syncing_accounts: int
     error_accounts: int
     accounts: List[AccountStatusResponse]
+
+
+class VendorReconnectResponse(BaseModel):
+    """Administrator-visible lineage and proof status. Credentials are excluded."""
+    model_config = {"from_attributes": True}
+
+    id: UUID
+    account_id: UUID
+    marketplace_id: str
+    marketplace_country: str
+    prior_partner_id: str
+    returned_partner_id: str
+    status: str
+    report_date: date
+    created_at: datetime
+    expires_at: datetime
+    sales_verified_at: Optional[datetime]
+    inventory_verified_at: Optional[datetime]
+    verified_at: Optional[datetime]
+    activated_at: Optional[datetime]
+    failure_code: Optional[str]

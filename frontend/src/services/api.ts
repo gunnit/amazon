@@ -1,7 +1,7 @@
 import axios from 'axios'
 import type {
   User, AuthTokens, Organization,
-  AmazonAccount, AccountSummary, AccountType, AdvertisingProfile, AdvertisingProfilesRequest,
+  AmazonAccount, AccountSummary, AccountType, AdvertisingProfile, AdvertisingProfilesRequest, VendorReconnectCandidate,
   DashboardKPIs, TrendData, SalesAggregated, ComparisonResponse, TodayMetrics,
   AdsVsOrganicResponse, AdvertisingInsights, CampaignDetail,
   HourlyOrdersData, ProductTrendsResponse, ProductTrendInsightsResponse, ReturnsAnalyticsResponse, TopPerformersResponse,
@@ -275,6 +275,16 @@ export const authApi = {
 export const accountsApi = {
   list: async (): Promise<AmazonAccount[]> => {
     const response = await api.get('/accounts')
+    return response.data
+  },
+
+  getVendorReconnect: async (accountId: string): Promise<VendorReconnectCandidate | null> => {
+    const response = await api.get(`/accounts/${accountId}/vendor-reconnect`)
+    return response.data
+  },
+
+  activateVendorReconnect: async (accountId: string, candidateId: string): Promise<VendorReconnectCandidate> => {
+    const response = await api.post(`/accounts/${accountId}/vendor-reconnect/${candidateId}/activate`)
     return response.data
   },
 

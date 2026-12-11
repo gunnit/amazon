@@ -1,0 +1,141 @@
+"""Verify a staged Vendor grant against Sales and Inventory without importing its data."""
+from datetime import datetime, timedelta, timezone
+import logging
+from types import SimpleNamespace
+
+from sqlalchemy import and_, func, or_, select, update
+
+from app.core.exceptions import AmazonAPIError
+from app.models.amazon_account import AccountType, AmazonAccount
+from app.models.user import Organization
+from app.services.catalog_service import _CURRENCY_BY_MARKETPLACE
+from app.services.data_extraction import DataExtractionService, _vendor_daily_report, vendor_inventory_week
+from app.services.vendor_reconnect import clear_candidate, incumbent_matches
+
+logger = logging.getLogger(__name__)
+
+
+def inventory_document_matches(document, start, end):
+    rows = document.get("inventoryByAsin")
+    totals = document.get("inventoryAggregate")
+    if not isinstance(rows, list) or not isinstance(totals, list) or len(totals) != 1:
+        return False
+    quantity_names = ("sellableOnHandInventoryUnits", "unsellableOnHandInventoryUnits", "openPurchaseOrderUnits")
+    for row in [*totals, *rows]:
+        if (not isinstance(row, dict) or str(row.get("startDate", ""))[:10] != start.isoformat()
+                or str(row.get("endDate", ""))[:10] != end.isoformat()
+                or not any(name in row for name in quantity_names)
+                or any(row.get(name) is not None and type(row[name]) is not int for name in quantity_names)):
+            return False
+    asins = [row.get("asin") for row in rows]
+    return (any(type(totals[0].get(name)) is int for name in quantity_names)
+            and all(isinstance(asin, str) and asin.strip() for asin in asins)
+            and len(asins) == len(set(asins))
+            and (bool(rows) or totals[0].get("sellableOnHandInventoryUnits") == 0))
+
+
+async def list_candidates(db):
+    from app.models.vendor_reconnect import VendorReconnectCandidate as Candidate
+
+    return list(await db.scalars(select(Candidate.id).where(
+        or_(Candidate.status == "pending", and_(Candidate.status == "verified", Candidate.expires_at <= func.now())),
+        or_(Candidate.lease_until.is_(None), Candidate.lease_until <= func.now()),
+    ).order_by(Candidate.last_checked_at.asc().nullsfirst(), Candidate.created_at).limit(30)))
+
+
+async def verify_candidate(candidate_id, session_factory):
+    from app.models.vendor_reconnect import VendorReconnectCandidate as Candidate
+
+    now = datetime.now(timezone.utc)
+    lease_until = now + timedelta(minutes=5)
+    async with session_factory() as db, db.begin():
+        candidate = await db.scalar(select(Candidate).where(Candidate.id == candidate_id).with_for_update(skip_locked=True))
+        if not candidate or candidate.status not in {"pending", "verified"}:
+            return 0
+        if candidate.expires_at <= now:
+            clear_candidate(candidate, "failed", "VENDOR_RECONNECT_EXPIRED")
+            return 0
+        if candidate.status == "verified" or (candidate.lease_until and candidate.lease_until > now):
+            return 0
+        account = await db.get(AmazonAccount, candidate.account_id)
+        if (not account or candidate.organization_id != account.organization_id
+                or not incumbent_matches(account, candidate.prior_partner_id, candidate.incumbent_token_fingerprint,
+                                         candidate.marketplace_id, candidate.marketplace_country)):
+            clear_candidate(candidate, "failed", "VENDOR_RECONNECT_STALE_BINDING")
+            return 0
+        organization = await db.get(Organization, candidate.organization_id)
+        # A detached credential source prevents accidental writes to the live account.
+        source = SimpleNamespace(account_name=account.account_name, account_type=AccountType.VENDOR,
+                                 marketplace_country=candidate.marketplace_country,
+                                 sp_api_refresh_token_encrypted=candidate.candidate_token_encrypted)
+        try:
+            client = DataExtractionService(db)._create_sp_api_client(source, organization)
+        except AmazonAPIError as exc:
+            if exc.error_code != "MISSING_CREDENTIALS":
+                raise
+            clear_candidate(candidate, "failed", "MISSING_CREDENTIALS")
+            return 0
+        if client.marketplace.marketplace_id != candidate.marketplace_id:
+            clear_candidate(candidate, "failed", "REPORT_SCOPE_MISMATCH")
+            return 0
+        candidate.lease_until, candidate.last_checked_at = lease_until, now
+        currency = _CURRENCY_BY_MARKETPLACE.get(candidate.marketplace_country)
+        report_date = candidate.report_date
+        inventory_start, inventory_end = vendor_inventory_week(report_date)
+        receipts = {"sales": candidate.sales_report_id, "inventory": candidate.inventory_report_id}
+        verified = {"sales": candidate.sales_verified_at, "inventory": candidate.inventory_verified_at}
+
+    async def save(**fields):
+        async with session_factory() as db, db.begin():
+            saved = await db.execute(update(Candidate).where(
+                Candidate.id == candidate_id, Candidate.status == "pending", Candidate.lease_until == lease_until,
+                Candidate.expires_at > func.now(),
+            ).values(**fields))
+            return bool(saved.rowcount)
+
+    try:
+        for capability, start, end, submit, check in (
+            ("sales", report_date, report_date, client.request_vendor_sales_report, client.check_vendor_sales_report),
+            ("inventory", inventory_start, inventory_end, client.request_vendor_inventory_report, client.check_vendor_inventory_report),
+        ):
+            if verified[capability]:
+                continue
+            receipt = receipts[capability]
+            if not receipt:
+                receipt = submit(start, end, "SOURCING")
+                if not await save(**{f"{capability}_report_id": receipt}):
+                    return 0
+            result = check(receipt, start, end, "SOURCING")
+            if result is None:
+                continue
+            document, _ = result
+            if capability == "sales":
+                valid = bool(currency and start in _vendor_daily_report(document, start, end, currency, "SOURCING"))
+            else:
+                valid = inventory_document_matches(document, start, end)
+            if not valid:
+                raise AmazonAPIError("Missing or inconsistent Vendor report metrics", error_code="REPORT_DOCUMENT_INVALID")
+            verified[capability] = datetime.now(timezone.utc)
+            if not await save(**{f"{capability}_verified_at": verified[capability]}):
+                return 0
+    except AmazonAPIError as exc:
+        if exc.error_code in {"REPORT_FATAL", "REPORT_CANCELLED", "REPORT_DOCUMENT_INVALID", "REPORT_SCOPE_MISMATCH",
+                              "REPORT_STATUS_INVALID", "MISSING_CREDENTIALS"}:
+            await save(status="failed", failure_code=exc.error_code, candidate_token_encrypted=None, lease_until=None)
+            return 0
+        # Provider outages and quota limits are retried against the same report IDs.
+        logger.info("Vendor verification deferred for candidate %s", candidate_id)
+    except Exception as exc:
+        logger.warning("Vendor verification deferred for candidate %s (%s)", candidate_id, type(exc).__name__)
+
+    if all(verified.values()):
+        recorded = await save(status="verified", verified_at=datetime.now(timezone.utc), lease_until=None)
+        return int(recorded)
+    await save(lease_until=None)
+    return 0
+
+
+def run_vendor_reconnect_verification():
+    from app.services.extraction_runner import _run_per_account_job
+
+    return _run_per_account_job("Vendor connection verification", verify_candidate, list_candidates)
