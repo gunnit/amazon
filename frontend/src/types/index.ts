@@ -213,6 +213,24 @@ export interface AmazonAccount {
   updated_at: string
 }
 
+export interface VendorReconnectCandidate {
+  id: string
+  account_id: string
+  marketplace_country: string
+  marketplace_id: string
+  prior_partner_id: string | null
+  returned_partner_id: string
+  status: 'pending' | 'verified' | 'failed' | 'superseded' | 'activated'
+  created_at: string
+  expires_at: string
+  report_date: string | null
+  sales_verified_at: string | null
+  inventory_verified_at: string | null
+  verified_at: string | null
+  activated_at: string | null
+  failure_code: string | null
+}
+
 export type BackfillStatus = 'running' | 'success' | 'partial' | 'error'
 
 export type AdsConnectionState =

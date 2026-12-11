@@ -1,7 +1,7 @@
 """Amazon account management endpoints."""
 import logging
 import secrets
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import Dict, List, Optional, Union
 from urllib.parse import quote, urlencode
 from uuid import UUID
@@ -19,7 +19,7 @@ from app.schemas.account import (
     AmazonAccountCreate, AmazonAccountUpdate, AmazonAccountResponse,
     AccountStatusResponse, AccountSummary, AdvertisingProfilesRequest,
     AdvertisingProfileResponse, AdsConnectionState,
-    AmazonOAuthStartRequest, AmazonOAuthStartResponse,
+    AmazonOAuthStartRequest, AmazonOAuthStartResponse, VendorReconnectResponse,
 )
 from app.core.security import decode_token, decrypt_value, encrypt_value
 from app.core.exceptions import AmazonAPIError
@@ -428,6 +428,7 @@ async def start_amazon_oauth(
             detail="SP-API client id/secret are not configured for this organization.",
         )
 
+    vendor_reconnect = None
     if oauth_in.account_id:
         result = await db.execute(
             select(AmazonAccount).where(
@@ -435,8 +436,29 @@ async def start_amazon_oauth(
                 AmazonAccount.organization_id == organization.id,
             )
         )
-        if not result.scalar_one_or_none():
+        account = result.scalar_one_or_none()
+        if not account:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Account not found")
+        if getattr(account, "account_type", None) == AccountType.VENDOR:
+            if (
+                oauth_in.account_type.value != "vendor"
+                or oauth_in.marketplace_id != account.marketplace_id
+                or oauth_in.marketplace_country != account.marketplace_country
+            ):
+                raise HTTPException(400, "Vendor account and consent marketplace differ")
+            if (
+                account.is_active
+                and account.sync_error_code == "VENDOR_MARKETPLACE_MISMATCH"
+                and account.seller_id
+                and account.sp_api_refresh_token_encrypted
+            ):
+                from app.services.vendor_reconnect import is_org_admin, token_fingerprint
+
+                if await is_org_admin(db, organization.id, current_user.id):
+                    vendor_reconnect = {
+                        "group": account.seller_id,
+                        "fingerprint": token_fingerprint(account.sp_api_refresh_token_encrypted),
+                    }
 
     if oauth_in.account_type.value == "vendor":
         consent_host = VENDOR_CONSENT_HOSTS.get(oauth_in.marketplace_country.upper())
@@ -451,6 +473,7 @@ async def start_amazon_oauth(
     state = jose_jwt.encode(
         {
             "type": "amazon_oauth",
+            **({"vendor_reconnect": vendor_reconnect} if vendor_reconnect else {}),
             "org": str(organization.id),
             "sub": str(current_user.id),
             "account_id": str(oauth_in.account_id) if oauth_in.account_id else None,
@@ -513,6 +536,20 @@ async def amazon_oauth_callback(
     if not org:
         return fail("organization_not_found")
 
+    if payload.get("vendor_reconnect"):
+        from app.services.vendor_reconnect import prior_callback
+
+        previous = await prior_callback(db, payload, selling_partner_id)
+        if previous:
+            if previous.status in ("failed", "superseded"):
+                return fail("vendor_reconnect_inactive")
+            if previous.status != "activated" and previous.expires_at <= datetime.now(timezone.utc):
+                return fail("vendor_reconnect_expired")
+            target = "connected" if previous.status == "activated" else "vendor_verification_pending"
+            return RedirectResponse(
+                f"{frontend}/accounts?amazon_status={target}&account={quote(payload.get('account_name') or '')}"
+            )
+
     client_id, client_secret = _resolve_sp_api_client_credentials(org)
     if not client_id or not client_secret:
         return fail("missing_client_credentials")
@@ -553,6 +590,10 @@ async def amazon_oauth_callback(
     if not refresh_token:
         return fail("token_exchange_failed")
 
+    if payload.get("account_type") == "vendor":
+        from app.services.vendor_reconnect import lock_vendor_market
+        await lock_vendor_market(db, org.id)
+
     account = None
     is_new = True
     if payload.get("account_id"):
@@ -568,7 +609,14 @@ async def amazon_oauth_callback(
         # An account is bound to one seller: writing another seller's refresh
         # token here would silently sync that seller's history into this
         # account (this has happened in production).
+        if account.seller_id and not selling_partner_id:
+            return fail("missing_partner_id")
         if account.seller_id and selling_partner_id and account.seller_id != selling_partner_id:
+            if payload.get("vendor_reconnect"):
+                from app.services.vendor_reconnect import stage_candidate
+                candidate = await stage_candidate(db, payload, account, selling_partner_id, refresh_token)
+                if candidate:
+                    return RedirectResponse(f"{frontend}/accounts?amazon_status=vendor_verification_pending&account={quote(account.account_name)}")
             logger.warning(
                 "Amazon OAuth seller mismatch for account %s: bound to %s, consent returned %s",
                 account.id, account.seller_id, selling_partner_id,
@@ -603,6 +651,10 @@ async def amazon_oauth_callback(
         )
         db.add(account)
 
+    if not is_new and getattr(account, "account_type", None) == AccountType.VENDOR:
+        from app.services.vendor_reconnect import retire_active_candidates
+
+        await retire_active_candidates(db, account.id)
     account.sp_api_refresh_token_encrypted = encrypt_value(refresh_token)
     if selling_partner_id:
         account.seller_id = selling_partner_id
@@ -628,6 +680,29 @@ async def amazon_oauth_callback(
     return RedirectResponse(
         f"{frontend}/accounts?amazon_status=connected&account={quote(account.account_name)}"
     )
+
+
+@router.get("/{account_id}/vendor-reconnect", response_model=Optional[VendorReconnectResponse])
+async def get_vendor_reconnect(
+    account_id: UUID, current_user: CurrentUser, organization: CurrentOrganization, db: DbSession
+):
+    from app.services.vendor_reconnect import latest_candidate, require_account_admin
+
+    await require_account_admin(db, organization.id, current_user.id, account_id)
+    return await latest_candidate(db, organization.id, account_id)
+
+
+@router.post("/{account_id}/vendor-reconnect/{candidate_id}/activate", response_model=VendorReconnectResponse)
+async def activate_vendor_reconnect(
+    account_id: UUID,
+    candidate_id: UUID,
+    current_user: CurrentUser,
+    organization: CurrentOrganization,
+    db: DbSession,
+):
+    from app.services.vendor_reconnect import activate_candidate
+
+    return await activate_candidate(db, organization.id, account_id, candidate_id, current_user.id)
 
 
 @router.get("/summary", response_model=AccountSummary)
@@ -800,6 +875,26 @@ async def update_account(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Account not found"
         )
+
+    if (
+        account_in.refresh_token is not None
+        and account.account_type == AccountType.VENDOR
+        and account.seller_id
+        and account.sp_api_refresh_token_encrypted
+    ):
+        from app.models.vendor_reconnect import VendorReconnectCandidate
+        from app.services.vendor_reconnect import locked_account
+
+        account = await locked_account(db, organization.id, account.id)
+        if account.sync_error_code == "VENDOR_MARKETPLACE_MISMATCH" or await db.scalar(
+            select(VendorReconnectCandidate.id)
+            .where(
+                VendorReconnectCandidate.account_id == account.id,
+                VendorReconnectCandidate.status.in_(("pending", "verified")),
+            )
+            .limit(1)
+        ):
+            raise HTTPException(409, "VENDOR_RECONNECT_OAUTH_REQUIRED")
 
     # Update fields
     if account_in.account_name is not None:

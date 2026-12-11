@@ -4,6 +4,7 @@
 // Known details map to an i18n key; anything else is dropped so the toast keeps
 // its localized title alone.
 const DETAIL_KEYS: Record<string, string> = {
+  'vendor_reconnect_oauth_required': 'accounts.vendorReconnect.manualHint',
   'account not found': 'apiError.accountNotFound',
   'account not found or does not belong to organization': 'apiError.accountNotFound',
   'one or more account ids are invalid': 'apiError.accountNotFound',

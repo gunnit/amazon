@@ -64,6 +64,7 @@ async def lifespan(app: FastAPI):
             )
             from app.services.catalog_monitor.scanner import run_catalog_scan_all
             from app.services.db_maintenance import run_partition_ensure
+            from app.services.vendor_reconnect_verification import run_vendor_reconnect_verification
             from app.services.forecast_service import run_weekly_forecast_generation
             from app.services.google_sheets_service import run_google_sheets_scan
             from app.services.scheduled_report_service import (
@@ -101,6 +102,14 @@ async def lifespan(app: FastAPI):
                 max_instances=1,
                 coalesce=True,
                 misfire_grace_time=600,
+            )
+            scheduler.add_job(
+                run_vendor_reconnect_verification,
+                IntervalTrigger(minutes=2),
+                id="vendor-reconnect-verification",
+                max_instances=1,
+                coalesce=True,
+                misfire_grace_time=120,
             )
             scheduler.add_job(
                 run_recent_seller_sales_sync_all,

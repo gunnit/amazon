@@ -1187,6 +1187,7 @@ async def list_pending_vendor_sales_account_ids(db: AsyncSession, *, limit: int 
             AmazonAccount.account_type == AccountType.VENDOR,
             AmazonAccount.sp_api_refresh_token_encrypted != "",
             Receipt.marketplace_id == AmazonAccount.marketplace_id,
+            Receipt.retired_by_candidate_id.is_(None),
             Receipt.report_period == "DAY",
             Receipt.status == "pending",
             or_(Receipt.poll_lease_until.is_(None), Receipt.poll_lease_until <= func.now()),
