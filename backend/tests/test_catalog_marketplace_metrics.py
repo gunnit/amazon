@@ -55,6 +55,16 @@ def test_search_and_research_use_the_requested_market_and_department_bsr():
         assert row["bsr_category"] == "Home"
 
 
+def test_rank_uses_its_published_department_when_the_item_is_merchandised_elsewhere():
+    from app.core.amazon.catalog_metrics import catalog_fields
+    item = catalog_item()
+    item["salesRanks"][1]["displayGroupRanks"] = [{"rank": 32, "websiteDisplayGroup": "appliances", "title": "Appliances"}]
+    fields = catalog_fields(item, MP)
+    assert (fields["bsr"], fields["bsr_category"]) == (32, "Appliances")
+    item["salesRanks"][1]["displayGroupRanks"].append({"rank": 9, "websiteDisplayGroup": "tools", "title": "Tools"})
+    assert catalog_fields(item, MP)["bsr"] is None
+
+
 def test_a_subcategory_rank_and_reference_price_are_not_a_department_rank_or_live_offer():
     item = catalog_item()
     item["salesRanks"][1].pop("displayGroupRanks")

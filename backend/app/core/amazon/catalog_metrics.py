@@ -15,8 +15,11 @@ def catalog_fields(item, marketplace_id):
     # A classification rank is local to one browse node. The catalogue's BSR
     # is the broader display-group rank; substituting the smaller number would
     # make that ASIN look better ranked than products measured at department level.
-    groups = [row for row in ranks.get("displayGroupRanks", []) if isinstance(row, dict)
-              and (not group or row.get("websiteDisplayGroup") == group)]
+    groups = [row for row in ranks.get("displayGroupRanks", []) if isinstance(row, dict)]
+    # An item can be merchandised outside the department Amazon ranks it in.
+    # Only use the summary group to disambiguate multiple published ranks.
+    if len(groups) > 1:
+        groups = [row for row in groups if group and row.get("websiteDisplayGroup") == group]
     rank = groups[0] if len(groups) == 1 else {}
     value = rank.get("rank")
     if type(value) is not int or value < 1:
