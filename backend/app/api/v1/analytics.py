@@ -623,6 +623,14 @@ async def get_dashboard_kpis(
     scoped = has_product_scope(brand, category)
     sales_current = await _get_sales_period_metrics(db, accounts_query, start_date, end_date, category, brand)
     sales_previous = await _get_sales_period_metrics(db, accounts_query, prev_start, prev_end, category, brand)
+    from app.services.return_metrics import return_period_metrics
+
+    returns_current = await return_period_metrics(
+        db, accounts_query, start_date, end_date, brand=brand, category=category, rate_only=True,
+    )
+    returns_previous = await return_period_metrics(
+        db, accounts_query, prev_start, prev_end, brand=brand, category=category, rate_only=True,
+    )
     ads_current = await _get_advertising_period_metrics(db, accounts_query, start_date, end_date)
     ads_previous = await _get_advertising_period_metrics(db, accounts_query, prev_start, prev_end)
     ads_data_from, ads_data_until = await _get_ads_coverage(db, accounts_query)
@@ -738,12 +746,9 @@ async def get_dashboard_kpis(
         total_units=_metric_value_from_comparison(units_metric),
         total_orders=_metric_value_from_comparison(orders_metric),
         average_order_value=_metric_value_from_comparison(aov_metric),
-        return_rate=MetricValue(
-            value=0,
-            trend="stable",
-            is_available=False,
-            unavailable_reason=MISSING_DATA_SOURCE,
-        ),
+        return_rate=_metric_value_from_comparison(_build_comparison_metric(
+            "return_rate", "Return Rate", "percent", returns_current.return_rate, returns_previous.return_rate,
+        )),
         total_ad_spend=_metric_value_from_comparison(ad_spend_metric),
         roas=_metric_value_from_comparison(roas_metric),
         acos=_metric_value_from_comparison(acos_metric),

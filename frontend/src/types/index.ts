@@ -509,7 +509,7 @@ export interface ReturnsSummary {
   total_ordered_units: number | null
   coverage?: ReturnCoverage
   missing_marketplaces?: string[]
-  sources?: ('seller_returns' | 'seller_fba' | 'vendor_manufacturing' | 'vendor_sourcing' | 'unknown')[]
+  sources?: ('seller_returns' | 'vendor_manufacturing' | 'vendor_sourcing' | 'unknown')[]
   denominator_sources?: ('seller_order_items' | 'seller_sales' | 'vendor_shipped')[]
   return_rate: number | null
   return_rate_available: boolean

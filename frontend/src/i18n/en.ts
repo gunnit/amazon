@@ -994,7 +994,6 @@ const en: Record<string, string> = {
   'analytics.returns.noEvidence': 'No verified returns data for this selection.',
   'analytics.returns.missingMarkets': 'Returns data is missing for {markets}.',
   'analytics.returns.sources': 'Recorded returns sources · {sources}.',
-  'analytics.returns.source.seller_fba': 'FBA customer returns',
   'analytics.returns.source.seller_returns': 'Seller customer returns',
   'analytics.returns.source.vendor_manufacturing': 'Vendor · Manufacturing',
   'analytics.returns.source.vendor_sourcing': 'Vendor · Sourcing',

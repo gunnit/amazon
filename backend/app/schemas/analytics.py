@@ -68,7 +68,7 @@ class ReturnsSummary(BaseModel):
     missing_marketplaces: list[str] = Field(default_factory=list)
     sources: list[str] = Field(default_factory=list)
     denominator_sources: list[str] = Field(default_factory=list)
-    total_ordered_units: int = 0
+    total_ordered_units: int | None = None
     return_rate: Optional[float] = None
     return_rate_available: bool = False
     top_reason: Optional[str] = None

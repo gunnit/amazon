@@ -22,7 +22,7 @@ class ReturnPeriodMetrics:
     coverage: str = "none"
     missing_marketplaces: list[str] = field(default_factory=list)
     sources: list[str] = field(default_factory=list)
-    total_units: int = 0
+    total_units: int | None = None
     denominator_sources: list[str] = field(default_factory=list)
     return_rate: float | None = None
     daily_returns: dict = field(default_factory=dict)
@@ -53,7 +53,7 @@ def _asin_selection(account_column, asin_column, asins, brand, category):
 
 
 async def return_period_metrics(db, account_ids, start_date, end_date, *, asin=None, asins=None,
-                                brand=None, category=None, include_denominator=True):
+                                brand=None, category=None, include_denominator=True, rate_only=False):
     """Use one native account total per published day, or its observed ASIN subtotal."""
     accounts = {r.id: r for r in (await db.execute(select(
         AmazonAccount.id, AmazonAccount.marketplace_country, AmazonAccount.account_type
@@ -71,13 +71,17 @@ async def return_period_metrics(db, account_ids, start_date, end_date, *, asin=N
         for aid, product in (await db.execute(catalogue)).all():
             selected[aid].add(product)
 
-    filters = [ReturnData.account_id.in_(accounts), *_between(ReturnData.return_date, start_date, end_date)]
-    filters.extend(_asin_selection(ReturnData.account_id, ReturnData.asin, scope, brand, category))
-    event_rows = (await db.execute(select(
-        ReturnData.account_id, ReturnData.return_date, ReturnData.asin, ReturnData.distributor_view,
-        func.sum(ReturnData.quantity)
-    ).where(*filters).group_by(ReturnData.account_id, ReturnData.return_date, ReturnData.asin,
-                               ReturnData.distributor_view))).all()
+    # A whole-account rate requires published daily totals. Per-ASIN events
+    # cannot qualify a missing day and would duplicate the receipt totals.
+    event_rows = []
+    if not rate_only or selected is not None:
+        filters = [ReturnData.account_id.in_(accounts), *_between(ReturnData.return_date, start_date, end_date)]
+        filters.extend(_asin_selection(ReturnData.account_id, ReturnData.asin, scope, brand, category))
+        event_rows = (await db.execute(select(
+            ReturnData.account_id, ReturnData.return_date, ReturnData.asin, ReturnData.distributor_view,
+            func.sum(ReturnData.quantity)
+        ).where(*filters).group_by(ReturnData.account_id, ReturnData.return_date, ReturnData.asin,
+                                   ReturnData.distributor_view))).all()
     values = defaultdict(int)
     source_sets = defaultdict(set)
     observed = set()
@@ -163,10 +167,13 @@ async def return_period_metrics(db, account_ids, start_date, end_date, *, asin=N
     # Vendor sell-through units are always SOURCING. MANUFACTURING returns
     # have a different distributor population, even when both counts are zero.
     comparable_days = {key for key in verified if source_sets[key] <= {"seller_returns", "vendor_sourcing"}}
+    if rate_only and (not complete or len(comparable_days) != len(verified)):
+        return result
+    event_asins = set() if rate_only else {row[2] for row in event_rows if row[2]}
     return await _add_unit_denominators(db, result, accounts, selected, scope, brand, category,
                                         start_date, end_date, expected_days, comparable_days, known_asins,
                                         {key for key, pair in account_totals.items() if pair == (0, "vendor_sourcing")},
-                                        {r[2] for r in event_rows if r[2]})
+                                        event_asins)
 
 
 async def _add_unit_denominators(db, result, accounts, selected, scope, brand, category,
@@ -238,7 +245,7 @@ async def _add_unit_denominators(db, result, accounts, selected, scope, brand, c
                 unit_keys.add(key)
             bases.add(basis)
             result.daily_units[day] = result.daily_units.get(day, 0) + count
-    result.total_units = sum(result.daily_units.values())
+    result.total_units = sum(result.daily_units.values()) if result.daily_units else None
     result.denominator_sources = sorted(bases)
     if result.coverage == "full" and len(comparable_days & unit_keys) == len(accounts) * expected_days and result.total_units:
         result.return_rate = round(100 * result.total_returns / result.total_units, 4)

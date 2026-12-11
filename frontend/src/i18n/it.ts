@@ -998,7 +998,6 @@ const it: Record<string, string> = {
   'analytics.returns.noEvidence': 'Nessun dato verificato sui resi per questa selezione.',
   'analytics.returns.missingMarkets': 'Dati sui resi mancanti per {markets}.',
   'analytics.returns.sources': 'Fonti dei resi registrati · {sources}.',
-  'analytics.returns.source.seller_fba': 'resi cliente Logistica di Amazon',
   'analytics.returns.source.seller_returns': 'resi cliente Seller',
   'analytics.returns.source.vendor_manufacturing': 'Vendor · Produzione (MANUFACTURING)',
   'analytics.returns.source.vendor_sourcing': 'Vendor · Approvvigionamento (SOURCING)',

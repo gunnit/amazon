@@ -38,7 +38,7 @@ class FakeDb:
 def metrics_stub(monkeypatch, **values):
     defaults = dict(coverage="full", missing_marketplaces=[], sources=["seller_fba"],
                     denominator_sources=[], daily_units={}, asin_units={}, rate_asins=set(), rate_days=set(),
-                    total_units=0, return_rate=None, superseded_events=set())
+                    total_units=None, return_rate=None, superseded_events=set())
     metric = SimpleNamespace(**(defaults | values))
     monkeypatch.setattr(return_metrics, "return_period_metrics", AsyncMock(return_value=metric))
 
@@ -124,7 +124,7 @@ async def test_returns_endpoint_gracefully_falls_back_without_order_data(monkeyp
     )
 
     assert response.summary.total_returns == 3
-    assert response.summary.total_ordered_units == 0
+    assert response.summary.total_ordered_units is None
     assert response.summary.return_rate_available is False
     assert response.summary.return_rate is None
     assert response.return_rate_over_time[0].return_rate is None
