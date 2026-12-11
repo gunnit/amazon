@@ -162,6 +162,11 @@ export function PeriodComparisonCard({
                 const isAdsMetricWithoutCoverage =
                   noAdsCoverage && (metric.metric_name === 'roas' || metric.metric_name === 'ctr')
                 const isAvailable = metric.is_available && !isAdsMetricWithoutCoverage
+                const hasReturnCoverage = metric.metric_name === 'returns' && metric.current_coverage != null
+                const returnsPeriods = hasReturnCoverage ? [
+                  { name: t('comparison.period1Label'), coverage: metric.current_coverage, missing: metric.current_missing_marketplaces },
+                  { name: t('comparison.period2Label'), coverage: metric.previous_coverage, missing: metric.previous_missing_marketplaces },
+                ] : []
                 const unavailableReason = isAdsMetricWithoutCoverage
                   ? t('comparison.unavailable.no_ads_coverage')
                   : metric.unavailable_reason
@@ -179,7 +184,7 @@ export function PeriodComparisonCard({
 
                     <div className="mt-2 flex items-center justify-between gap-3">
                       <p className="text-3xl font-semibold tracking-tight text-foreground tabular-nums">
-                        {isAvailable
+                        {hasReturnCoverage && metric.current_value == null ? t('comparison.valueNotAvailable') : isAvailable || hasReturnCoverage
                           ? formatMetricValue(metric, metric.current_value, comparison?.currency)
                           : isAdsMetricWithoutCoverage
                             ? t('comparison.valueNotAvailable')
@@ -190,16 +195,24 @@ export function PeriodComparisonCard({
                       )}
                     </div>
 
-                    {isAvailable ? (
+                    {isAvailable || hasReturnCoverage ? (
                       <p className="mt-2 text-xs text-muted-foreground">
                         {t('comparison.vsLabel')}{' '}
                         <span className="font-medium text-foreground/80 tabular-nums">
-                          {formatMetricValue(metric, metric.previous_value, comparison?.currency)}
+                          {hasReturnCoverage && metric.previous_value == null ? t('comparison.valueNotAvailable')
+                            : formatMetricValue(metric, metric.previous_value, comparison?.currency)}
                         </span>
                       </p>
                     ) : (
                       <p className="mt-2 text-xs text-muted-foreground">{unavailableReason}</p>
                     )}
+                    {returnsPeriods.map(({ name, coverage, missing }) => (
+                      (missing?.length || coverage === 'partial') ? <p key={name} className="mt-1 text-xs text-muted-foreground">
+                        {missing?.length
+                          ? t('analytics.returns.comparisonMissing', { period: name, markets: missing.join(', ') })
+                          : t('analytics.returns.comparisonPartial', { period: name })}
+                      </p> : null
+                    ))}
                   </div>
                 )
               })}

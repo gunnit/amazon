@@ -32,13 +32,13 @@ from app.models.catalog_monitor import CatalogAnomaly
 from app.models.competitor import Competitor, CompetitorHistory
 from app.models.listing_quality import ListingQualitySnapshot
 from app.models.product import Product
-from app.models.returns_data import ReturnData
 from app.models.sales_data import SalesData
 from app.services.ads_attribution import complete_sum, console_sales
 from app.services.analytics_service import AnalyticsService
 from app.services.catalog_service import _marketplace_currency
 from app.services.data_extraction import DAILY_TOTAL_ASIN
 from app.services.quarterly_report.deck import t
+from app.services.return_metrics import return_period_metrics
 from app.services.product_scope import product_scope_conditions
 from app.services.sales_metrics import display_revenue_expr, display_units_expr, has_display_sale
 
@@ -118,7 +118,7 @@ class PeriodTotals:
     units: Optional[float] = None
     ad_spend: Optional[float] = None
     ad_sales: Optional[float] = None
-    returned_units: float = 0.0
+    return_rate: Optional[float] = None
     retail_complete: bool = False
     ads_complete: bool = False
 
@@ -225,7 +225,7 @@ def derive_metrics(totals: PeriodTotals) -> dict[str, Optional[float]]:
         "roas": ratio(ad_sales, spend),
         "acos": ratio(spend, ad_sales),
         "tacos": ratio(spend, totals.revenue) if totals.retail_complete else None,
-        "return_rate": ratio(totals.returned_units, totals.units),
+        "return_rate": totals.return_rate,
     }
 
 
@@ -394,20 +394,6 @@ async def fetch_asin_ads(db, account_ids: list[UUID], start: date, end: date,
     if not row.rows:
         return None
     return float(row.spend or 0), float(row.sales) if row.sales is not None else None
-
-
-async def fetch_returned_units(db, account_ids: list[UUID], start: date, end: date,
-                               asins: Optional[list[str]]) -> float:
-    if asins is not None and not asins:
-        return 0.0
-    query = select(func.coalesce(func.sum(ReturnData.quantity), 0)).where(
-        ReturnData.account_id.in_(account_ids),
-        ReturnData.return_date >= start,
-        ReturnData.return_date <= end,
-    )
-    if asins is not None:
-        query = query.where(ReturnData.asin.in_(asins))
-    return float((await db.execute(query)).scalar() or 0)
 
 
 async def fetch_quality_states(db, account_ids: list[UUID], asins: Optional[list[str]]) -> list:
@@ -690,8 +676,8 @@ def _kpi_gaps(lang: str, label: str, totals: PeriodTotals, filtered: bool) -> li
             gaps.append(t(lang, "gap_acos_zero_sales"))
         if totals.retail_complete and totals.revenue is not None and not totals.revenue:
             gaps.append(t(lang, "gap_tacos_zero_revenue"))
-    if totals.units is not None and not totals.units:
-        gaps.append(t(lang, "gap_return_rate_zero_units"))
+    if totals.return_rate is None:
+        gaps.append(t(lang, "gap_return_rate_unavailable"))
     return gaps
 
 
@@ -748,13 +734,13 @@ async def collect_quarter_data(db, scope: QuarterScope) -> QuarterData:
             ads = await fetch_campaign_ads(db, account_ids, p_start, p_end)
         else:
             ads = await fetch_asin_ads(db, account_ids, p_start, p_end, scope_asins)
-        returned = await fetch_returned_units(db, account_ids, p_start, p_end, scope_asins)
+        returns = await return_period_metrics(db, account_ids, p_start, p_end, asins=scope_asins)
         totals[name] = PeriodTotals(
             revenue=revenue if currency else None,
             units=units,
             ad_spend=ads[0] if ads and currency else None,
             ad_sales=ads[1] if ads and currency else None,
-            returned_units=float(returned or 0),
+            return_rate=returns.return_rate / 100 if returns.return_rate is not None else None,
             retail_complete=coverage.retail_complete,
             ads_complete=coverage.ads == "full",
         )

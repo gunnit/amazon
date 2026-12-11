@@ -158,17 +158,23 @@ class VendorSalesReceipts:
         if scope != expected:
             raise AmazonAPIError("Vendor Sales request scope changed during download", error_code="REPORT_SCOPE_MISMATCH")
         if current.retired_by_candidate_id is not None or current.status != "pending":
-            return None, set(), set()
+            return None, set(), {}, {}
         current.requested_at = created
-        newer = (await self.db.execute(select(Receipt.distributor_view, Receipt.applied_dates, Receipt.applied_returns).where(
+        newer = (await self.db.execute(select(Receipt.distributor_view, Receipt.applied_dates,
+                Receipt.applied_returns, Receipt.applied_return_totals).where(
             Receipt.account_id == current.account_id, Receipt.marketplace_id == current.marketplace_id,
             Receipt.report_period == current.report_period,
             Receipt.retired_by_candidate_id.is_(None), Receipt.status == "completed", Receipt.id != current.id, Receipt.requested_at >= created,
             Receipt.start_date <= current.end_date, Receipt.end_date >= current.start_date,
-        ))).all()
-        protected_days = {day for view, days, _ in newer if view == current.distributor_view for day in days}
-        protected_returns = {(day, asin) for _, _, returns in newer for day, asins in returns.items() for asin in asins}
-        return current, protected_days, protected_returns
+        ).order_by(Receipt.requested_at, Receipt.id))).all()
+        protected_days = {day for view, days, _, _ in newer if view == current.distributor_view for day in days}
+        protected_returns = {}
+        protected_totals = {}
+        for _, _, returns, totals in newer:
+            for day, asins in (returns or {}).items():
+                protected_returns.setdefault(day, set()).update(asins)
+            protected_totals.update(totals or {})
+        return current, protected_days, protected_returns, protected_totals
 
     async def _sourcing_policy(self, receipt):
         if receipt.distributor_view != "SOURCING" or receipt.sourcing_only:

@@ -36,3 +36,4 @@ class VendorSalesReportRequest(Base):
     sourcing_only: Mapped[bool] = mapped_column(Boolean, default=False)
     applied_dates: Mapped[list[str]] = mapped_column(JSON, default=list)
     applied_returns: Mapped[dict[str, list[str]]] = mapped_column(JSON, default=dict)
+    applied_return_totals: Mapped[dict[str, int] | None] = mapped_column(JSON, nullable=True)

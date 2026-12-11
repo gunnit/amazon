@@ -99,8 +99,8 @@ def _install(monkeypatch, *, accounts=None, scope_asins=None, daily=None, asin_s
         record("asin_ads", asins)
         return (asin_ads or {}).get(start)
 
-    async def fake_returns(db, account_ids, start, end, asins):
-        return (returns or {}).get(start, 0)
+    async def fake_returns(db, account_ids, start, end, *, asins):
+        return SimpleNamespace(return_rate=(returns or {}).get(start))
 
     async def fake_states(db, account_ids, asins):
         return list(states or [])
@@ -130,7 +130,7 @@ def _install(monkeypatch, *, accounts=None, scope_asins=None, daily=None, asin_s
         "fetch_campaign_ads": fake_campaign_ads,
         "fetch_report_coverage": fake_coverage,
         "fetch_asin_ads": fake_asin_ads,
-        "fetch_returned_units": fake_returns,
+        "return_period_metrics": fake_returns,
         "fetch_quality_states": fake_states,
         "fetch_open_anomalies": fake_anomalies,
         "fetch_search_terms": fake_terms,
@@ -197,7 +197,7 @@ async def test_tacos_from_spend_and_revenue(monkeypatch):
             Q3_2025: [_day(date(2025, 7, 3), 500, 50)],
         },
         campaign_ads={Q3_2026: (150.0, 600.0), Q2_2026: (80.0, 400.0), Q3_2025: (50.0, 100.0)},
-        returns={Q3_2026: 5, Q2_2026: 8},
+        returns={Q3_2026: 5, Q2_2026: 10},
     )
 
     data = await collect_quarter_data(None, QuarterScope(ORG, [ACC], 2026, 3))
@@ -222,6 +222,15 @@ async def test_tacos_from_spend_and_revenue(monkeypatch):
     assert (july["month"], july["revenue"], july["revenue_last_year"]) == (7, 600, 500)
     assert (august["revenue"], august["revenue_last_year"]) == (400, None)
     assert (september["revenue"], september["revenue_last_year"]) == (None, None)
+
+
+@pytest.mark.asyncio
+async def test_quarterly_return_rate_requires_compatible_return_evidence(monkeypatch):
+    _install(monkeypatch, daily={Q3_2026: [_day(Q3_2026, 100, 8)]}, returns={Q2_2026: 0.0})
+    data = await collect_quarter_data(None, QuarterScope(ORG, [ACC], 2026, 3))
+    rate = _kpis(data)["return_rate"]
+    assert rate.value is None
+    assert rate.previous == 0.0
 
 
 @pytest.mark.asyncio
@@ -1060,7 +1069,7 @@ async def test_collect_quarter_data_against_postgres(pg):
     assert kpis["units"].value == pytest.approx(15)
     assert kpis["ad_spend"].value is None
     assert kpis["tacos"].value is None
-    assert kpis["return_rate"].value == pytest.approx(4 / 15)
+    assert kpis["return_rate"].value is None  # partial Seller return-event coverage
     assert [row["asin"] for row in whole.top_asins] == ["B0TEST0001", "B0TEST0002"]
     assert whole.top_asins[0]["revenue"] == pytest.approx(950)
     assert whole.top_asins[0]["title"] == "Uno"
@@ -1080,7 +1089,7 @@ async def test_collect_quarter_data_against_postgres(pg):
     assert kpis["revenue"].value == pytest.approx(950)
     assert kpis["revenue"].previous is None
     assert kpis["ad_spend"].value is None
-    assert kpis["return_rate"].value == pytest.approx(3 / 9)
+    assert kpis["return_rate"].value is None
     assert branded.catalogue["states"]["yellow"] == 0
     assert ADS_FILTER_GAP not in branded.data_gaps
     # The ASIN filter runs in SQL: a NULL top_clicked and a term without our brand drop out.

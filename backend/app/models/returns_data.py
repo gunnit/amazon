@@ -33,6 +33,7 @@ class ReturnData(Base):
     sku: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
     return_date: Mapped[date] = mapped_column(Date, nullable=False)
     quantity: Mapped[int] = mapped_column(Integer, default=0)
+    distributor_view: Mapped[Optional[str]] = mapped_column(String(24), nullable=True)
     reason: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     disposition: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     detailed_disposition: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)

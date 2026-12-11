@@ -81,7 +81,7 @@ async def test_receipts_outlive_rolled_window_preserve_other_view_and_are_idempo
             svc._create_sp_api_client = lambda *_: provider
             order = {"startDate": str(day), "endDate": str(day), "orderedUnits": 3,
                      "orderedRevenue": {"amount": 30, "currencyCode": "EUR"}}
-            ready["MANUFACTURING-test"] = ({"salesAggregate": [order], "salesByAsin": [dict(order, asin="A", customerReturns=5)]}, stamp)
+            ready["MANUFACTURING-test"] = ({"salesAggregate": [dict(order, customerReturns=5)], "salesByAsin": [dict(order, asin="A", customerReturns=5)]}, stamp)
             shipped = {"startDate": str(day), "endDate": str(day), "shippedUnits": 0,
                        "shippedRevenue": {"amount": 0, "currencyCode": "EUR"}, "shippedCogs": {"amount": 0, "currencyCode": "EUR"}}
             ready["SOURCING-test"] = ({"salesAggregate": [shipped], "salesByAsin": [dict(shipped, asin="A", customerReturns=1)]}, stamp)
@@ -91,6 +91,12 @@ async def test_receipts_outlive_rolled_window_preserve_other_view_and_are_idempo
             total = (await db.scalars(select(SalesData).where(SalesData.account_id == aid, SalesData.asin == DAILY_TOTAL_ASIN))).one()
             assert (total.units_ordered, total.shipped_units) == (3, 0)
             assert await db.scalar(select(ReturnData.quantity).where(ReturnData.account_id == aid)) == 5
+            event = (await db.scalars(select(ReturnData).where(ReturnData.account_id == aid))).one()
+            assert event.distributor_view == "MANUFACTURING"
+            for receipt in receipts:
+                await db.refresh(receipt)
+                expected_returns = {str(day): 5} if receipt.distributor_view == "MANUFACTURING" else None
+                assert receipt.applied_return_totals == expected_returns
 
             # The next date has a newer ordered source but no confirmed shipment.
             next_day = day + timedelta(days=1)
@@ -125,6 +131,40 @@ async def test_receipts_outlive_rolled_window_preserve_other_view_and_are_idempo
             await db.commit()
             await svc.resume_vendor_sales_reports(account)
             assert provider.request_vendor_sales_report.call_count == 2
+
+            next_source_day = next_day + timedelta(days=1)
+            zero_day = next_source_day + timedelta(days=1)
+            source = Receipt(account_id=aid, marketplace_id="market", report_id="source-only",
+                             distributor_view="SOURCING", report_period="DAY", start_date=next_source_day,
+                             end_date=zero_day, requested_at=stamp, sourcing_only=True)
+            db.add(source)
+            await db.flush()
+            one = dict(shipped, startDate=str(next_source_day), endDate=str(next_source_day))
+            zero = dict(shipped, startDate=str(zero_day), endDate=str(zero_day))
+            report = {"salesAggregate": [dict(one, customerReturns=7), dict(zero, customerReturns=0)],
+                      "salesByAsin": [dict(one, asin="A", customerReturns=2), dict(one, asin="B")]}
+            await svc._store_vendor_sales_documents(account, next_source_day, zero_day,
+                                                     {"SOURCING": (source, report, stamp)}, True)
+            assert source.applied_returns == {str(next_source_day): ["A"]}
+            assert source.applied_return_totals == {str(next_source_day): 7, str(zero_day): 0}
+            sourced = (await db.scalars(select(ReturnData).where(ReturnData.account_id == aid,
+                                        ReturnData.return_date == next_source_day))).one()
+            assert (sourced.distributor_view, sourced.quantity) == ("SOURCING", 2)
+
+            # A delayed ordered report cannot restore positives after a newer account zero.
+            previous = stamp - timedelta(hours=1)
+            stale_order = Receipt(account_id=aid, marketplace_id="market", report_id="stale-order",
+                                  distributor_view="MANUFACTURING", report_period="DAY", start_date=zero_day,
+                                  end_date=zero_day, requested_at=previous)
+            db.add(stale_order)
+            await db.flush()
+            order_zero_day = dict(order, startDate=str(zero_day), endDate=str(zero_day), customerReturns=5)
+            await svc._store_vendor_sales_documents(account, zero_day, zero_day, {"MANUFACTURING": (
+                stale_order, {"salesAggregate": [order_zero_day], "salesByAsin": [dict(order_zero_day, asin="A")]}, previous,
+            )}, False)
+            assert stale_order.applied_return_totals == {}
+            assert stale_order.applied_returns == {}
+            assert await db.scalar(select(ReturnData.id).where(ReturnData.account_id == aid, ReturnData.return_date == zero_day)) is None
     finally:
         async with factory() as db:
             await db.execute(delete(Organization).where(Organization.id == org_id))

@@ -738,6 +738,7 @@ export const analyticsApi = {
   getReturnsAnalysis: async (params: {
     account_id?: string
     account_ids?: string[]
+    language?: string
     date_from?: string
     date_to?: string
     asin?: string

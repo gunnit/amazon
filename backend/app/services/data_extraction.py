@@ -210,6 +210,22 @@ def _vendor_daily_report(report, start, end, currency, view):
     return days
 
 
+def _vendor_return_evidence(rows):
+    """Keep explicit ASIN counts and a consistent reported account total independently."""
+    known = {
+        asin: row["customerReturns"] for asin, row in rows.items()
+        if asin != DAILY_TOTAL_ASIN and type(row.get("customerReturns")) is int and row["customerReturns"] >= 0
+    }
+    aggregate = rows.get(DAILY_TOTAL_ASIN, {}).get("customerReturns")
+    known_total = sum(known.values())
+    if type(aggregate) is not int or aggregate < known_total:
+        return known, None
+    complete_breakdown = bool(known) and len(known) == len(rows) - 1
+    if complete_breakdown and aggregate != known_total:
+        return known, None
+    return known, aggregate
+
+
 class DataExtractionService:
     """Service for extracting data from Amazon."""
 
@@ -1027,8 +1043,10 @@ class DataExtractionService:
         by_view = {}
         accepted_dates = {}
         locked = {}
-        protected_returns = set()
+        protected_returns = {}
+        protected_totals = {}
         applied_returns = {}
+        applied_return_totals = {}
         return_view = "SOURCING" if sourcing_only else "MANUFACTURING"
         for view, (receipt, document, timestamp) in documents.items():
             spec = document.get("reportSpecification") or {}
@@ -1041,9 +1059,10 @@ class DataExtractionService:
             days = _vendor_daily_report(document, window_start, window_end, market_currency, view)
             accepted_dates[view] = set(days)
             if receipt is not None:
-                current, protected, newer_returns = await queue.lock_snapshot(account, receipt, timestamp)
+                current, protected, newer_returns, newer_totals = await queue.lock_snapshot(account, receipt, timestamp)
                 if view == return_view:
                     protected_returns = newer_returns
+                    protected_totals = newer_totals
                 if current is None:
                     days = {}
                 else:
@@ -1069,9 +1088,13 @@ class DataExtractionService:
                 SalesData.account_id == account.id, SalesData.date == day
             ).values(**reset))
             returns_rows = day_shipments if sourcing_only else day_orders
-            return_keys = [asin for asin, row in returns_rows.items()
-                           if asin != DAILY_TOTAL_ASIN and type(row.get("customerReturns")) is int
-                           and (day.isoformat(), asin) not in protected_returns]
+            known_returns, aggregate_returns = _vendor_return_evidence(returns_rows)
+            date_key = day.isoformat()
+            return_keys = set(known_returns) - protected_returns.get(date_key, set())
+            if protected_totals.get(date_key) == 0:
+                return_keys.clear()
+            if aggregate_returns is not None and date_key not in protected_totals and not protected_returns.get(date_key):
+                applied_return_totals[date_key] = aggregate_returns
             if return_keys:
                 applied_returns[day.isoformat()] = sorted(return_keys)
                 await self.db.execute(delete(ReturnData).where(
@@ -1090,10 +1113,10 @@ class DataExtractionService:
                     "shipped_cogs": Decimal(str(shipment.get("shippedCogs", {}).get("amount", 0))) if day_shipments else None,
                 })
                 count += 1
-                if asin in return_keys and returns_rows[asin]["customerReturns"] > 0:
+                if asin in return_keys and known_returns[asin] > 0:
                     await self._upsert_return_record({
                         "account_id": account.id, "amazon_order_id": None, "asin": asin,
-                        "sku": None, "return_date": day, "quantity": returns_rows[asin]["customerReturns"],
+                        "sku": None, "return_date": day, "quantity": known_returns[asin], "distributor_view": return_view,
                         "reason": None, "disposition": None, "detailed_disposition": None,
                     })
             if day_orders and not day_shipments:
@@ -1113,6 +1136,7 @@ class DataExtractionService:
             receipt.applied_dates = sorted(day.isoformat() for day in by_view[view])
             if view == return_view:
                 receipt.applied_returns = applied_returns
+                receipt.applied_return_totals = applied_return_totals
                 receipt.sourcing_only = sourcing_only
             receipt.status = "completed" if accepted_dates[view] else "failed"
             receipt.last_error_code = None if len(accepted_dates[view]) == expected else "VENDOR_SALES_INCOMPLETE"
@@ -1559,6 +1583,7 @@ class DataExtractionService:
             ],
             set_={
                 "quantity": stmt.excluded.quantity,
+                "distributor_view": stmt.excluded.distributor_view,
                 "amazon_order_id": stmt.excluded.amazon_order_id,
                 "asin": stmt.excluded.asin,
                 "sku": stmt.excluded.sku,

@@ -348,6 +348,10 @@ export interface ComparisonPeriod {
 }
 
 export interface ComparisonMetric {
+  current_coverage?: ReturnCoverage | null
+  previous_coverage?: ReturnCoverage | null
+  current_missing_marketplaces?: string[]
+  previous_missing_marketplaces?: string[]
   metric_name: 'revenue' | 'units' | 'orders' | 'returns' | 'roas' | 'ctr'
   label: string
   current_value: number | null
@@ -498,9 +502,15 @@ export interface HourlyOrdersData {
   orders: number
 }
 
+export type ReturnCoverage = 'none' | 'partial' | 'full'
+
 export interface ReturnsSummary {
-  total_returns: number
-  total_ordered_units: number
+  total_returns: number | null
+  total_ordered_units: number | null
+  coverage?: ReturnCoverage
+  missing_marketplaces?: string[]
+  sources?: ('seller_returns' | 'seller_fba' | 'vendor_manufacturing' | 'vendor_sourcing' | 'unknown')[]
+  denominator_sources?: ('seller_order_items' | 'seller_sales' | 'vendor_shipped')[]
   return_rate: number | null
   return_rate_available: boolean
   top_reason: string | null

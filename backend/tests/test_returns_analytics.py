@@ -169,15 +169,27 @@ class FakeDb:
         return self._responses.pop(0)
 
 
+def metrics_stub(monkeypatch, **values):
+    from unittest.mock import AsyncMock
+
+    defaults = dict(coverage="full", missing_marketplaces=[], sources=["seller_fba"],
+                    denominator_sources=[], daily_units={}, asin_units={}, rate_asins=set(), rate_days=set(),
+                    total_units=0, return_rate=None, superseded_events=set())
+    metric = SimpleNamespace(**(defaults | values))
+    monkeypatch.setitem(sys.modules, "app.services.return_metrics", SimpleNamespace(
+        return_period_metrics=AsyncMock(return_value=metric)))
+
+
 @pytest.mark.asyncio
-async def test_returns_endpoint_aggregates_counts_and_rates():
+async def test_returns_endpoint_aggregates_counts_and_rates(monkeypatch):
+    first, second = date(2026, 4, 1), date(2026, 4, 2)
+    metrics_stub(monkeypatch, total_returns=6, total_units=120, return_rate=5.0,
+                 daily_returns={first: 4, second: 2}, daily_units={first: 100, second: 20},
+                 rate_days={first, second}, asin_units={"B001TEST": 50, "B002TEST": 70},
+                 rate_asins={"B001TEST", "B002TEST"})
     account_id = uuid4()
     db = FakeDb([
         FakeResult(scalar_rows=[account_id]),
-        FakeResult(rows=[
-            SimpleNamespace(period_date=date(2026, 4, 1), returned_units=4),
-            SimpleNamespace(period_date=date(2026, 4, 2), returned_units=2),
-        ]),
         FakeResult(rows=[
             SimpleNamespace(reason="Damaged", quantity=4),
             SimpleNamespace(reason="No Longer Needed", quantity=2),
@@ -185,15 +197,6 @@ async def test_returns_endpoint_aggregates_counts_and_rates():
         FakeResult(rows=[
             SimpleNamespace(asin="B001TEST", sku="SKU-1", quantity_returned=4),
             SimpleNamespace(asin="B002TEST", sku="SKU-2", quantity_returned=2),
-        ]),
-        FakeResult(scalar_value=120),
-        FakeResult(rows=[
-            SimpleNamespace(period_date=date(2026, 4, 1), ordered_units=100),
-            SimpleNamespace(period_date=date(2026, 4, 2), ordered_units=20),
-        ]),
-        FakeResult(rows=[
-            SimpleNamespace(asin="B001TEST", ordered_units=50),
-            SimpleNamespace(asin="B002TEST", ordered_units=70),
         ]),
         FakeResult(rows=[
             SimpleNamespace(asin="B001TEST", reason="Damaged", disposition="SELLABLE", quantity=4),
@@ -229,23 +232,17 @@ async def test_returns_endpoint_aggregates_counts_and_rates():
 
 
 @pytest.mark.asyncio
-async def test_returns_endpoint_gracefully_falls_back_without_order_data():
+async def test_returns_endpoint_gracefully_falls_back_without_order_data(monkeypatch):
+    metrics_stub(monkeypatch, total_returns=3, daily_returns={date(2026, 4, 3): 3})
     account_id = uuid4()
     db = FakeDb([
         FakeResult(scalar_rows=[account_id]),
-        FakeResult(rows=[
-            SimpleNamespace(period_date=date(2026, 4, 3), returned_units=3),
-        ]),
         FakeResult(rows=[
             SimpleNamespace(reason="Unknown", quantity=3),
         ]),
         FakeResult(rows=[
             SimpleNamespace(asin="B009TEST", sku="SKU-9", quantity_returned=3),
         ]),
-        FakeResult(scalar_value=0),
-        FakeResult(scalar_value=0),
-        FakeResult(rows=[]),
-        FakeResult(rows=[]),
         FakeResult(rows=[
             SimpleNamespace(asin="B009TEST", reason="Unknown", disposition="SELLABLE", quantity=3),
         ]),

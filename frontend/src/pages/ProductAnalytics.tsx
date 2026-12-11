@@ -25,6 +25,7 @@ import { AREA_FILL, CHART_PRIMARY, CHART_SERIES } from '@/lib/chart-theme'
 import { FilterBar, DateRangeFilter, AccountFilter } from '@/components/filters'
 import { useFilterStore, getFilterDateRange } from '@/store/filterStore'
 import { useTranslation } from '@/i18n'
+import { ReturnsCoverageNote } from '@/components/analytics/ReturnsCoverageNote'
 import ProductTrendBadge from '@/components/analytics/ProductTrendBadge'
 import { SellerReportCoverage } from '@/components/analytics/SellerReportCoverage'
 import ProductTrendSparkline from '@/components/analytics/ProductTrendSparkline'
@@ -156,10 +157,11 @@ export default function ProductAnalytics() {
   })
 
   const { data: returnsData, isLoading: returnsLoading } = useQuery({
-    queryKey: ['product-returns', asin, dateRange, accountIds],
+    queryKey: ['product-returns', asin, dateRange, accountIds, language],
     queryFn: () =>
       analyticsApi.getReturnsAnalysis({
         asin,
+        language,
         date_from: dateRange.start,
         date_to: dateRange.end,
         account_ids: accountParam,
@@ -230,7 +232,7 @@ export default function ProductAnalytics() {
       ) : !kpiRow ? (
         <Card>
           <CardContent className="flex min-h-[320px] items-center justify-center text-sm text-muted-foreground">
-            {t('analytics.productPage.noData')}
+            {t('analytics.productPage.noSales')}
           </CardContent>
         </Card>
       ) : (
@@ -458,134 +460,137 @@ export default function ProductAnalytics() {
             </CardContent>
           </Card>
 
-          <Card>
-            <CardHeader>
-              <CardTitle>{t('analytics.productPage.returnsTitle')}</CardTitle>
-              <CardDescription>{t('analytics.productPage.returnsDesc')}</CardDescription>
-            </CardHeader>
-            <CardContent>
-              {returnsLoading ? (
-                <div className="flex min-h-[280px] items-center justify-center">
-                  <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" />
-                </div>
-              ) : (
-                <div className="space-y-6">
-                  <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
-                    <div className="rounded-lg border p-4">
-                      <p className="text-sm text-muted-foreground">{t('analytics.returns.totalReturns')}</p>
-                      <p className="mt-2 text-2xl font-bold tabular-nums">
-                        {formatNumber(returnsData?.summary.total_returns || 0)}
-                      </p>
-                    </div>
-                    <div className="rounded-lg border p-4">
-                      <p className="text-sm text-muted-foreground">{t('analytics.returns.overallRate')}</p>
-                      <p className="mt-2 text-2xl font-bold tabular-nums">
-                        {formatOptionalPercent(returnsData?.summary.return_rate)}
-                      </p>
-                    </div>
-                    <div className="rounded-lg border p-4">
-                      <p className="text-sm text-muted-foreground">{t('analytics.returns.topReason')}</p>
-                      <p className="mt-2 text-2xl font-bold">
-                        {!returnsData?.summary.total_returns
-                          ? '—'
-                          : returnsData.summary.top_reason && returnsData.summary.top_reason !== 'Unknown'
-                          ? returnsData.summary.top_reason
-                          : t('analytics.returns.unknownReason')}
-                      </p>
-                    </div>
-                  </div>
-
-                  <div className="grid gap-4 xl:grid-cols-2">
-                    <div className="rounded-lg border p-4">
-                      <p className="mb-3 text-sm font-medium">{t('analytics.returns.reasonBreakdown')}</p>
-                      <div className="h-[280px]">
-                        {reasonChartData.length > 0 ? (
-                          <ResponsiveContainer width="100%" height="100%">
-                            <PieChart>
-                              <Pie
-                                data={reasonChartData}
-                                dataKey="quantity"
-                                nameKey="reason"
-                                innerRadius={60}
-                                outerRadius={96}
-                                paddingAngle={3}
-                                stroke="hsl(var(--card))"
-                                strokeWidth={2}
-                              >
-                                {reasonChartData.map((entry, index) => (
-                                  <Cell key={entry.reason} fill={CHART_SERIES[index % CHART_SERIES.length]} />
-                                ))}
-                              </Pie>
-                              <Tooltip
-                                formatter={(value: number) => [
-                                  formatNumber(Number(value)),
-                                  t('analytics.returns.quantityReturned'),
-                                ]}
-                              />
-                              <Legend />
-                            </PieChart>
-                          </ResponsiveContainer>
-                        ) : (
-                          <div className="flex h-full items-center justify-center text-sm text-muted-foreground">
-                            {t('analytics.returns.noReasonData')}
-                          </div>
-                        )}
-                      </div>
-                    </div>
-
-                    <div className="rounded-lg border p-4">
-                      <p className="mb-3 text-sm font-medium">{t('analytics.returns.trend')}</p>
-                      <div className="h-[280px]">
-                        {returnTrendData.length > 0 ? (
-                          <ResponsiveContainer width="100%" height="100%">
-                            <LineChart data={returnTrendData} margin={{ top: 8, right: 16, bottom: 8, left: 8 }}>
-                              <CartesianGrid strokeDasharray="3 3" stroke="hsl(var(--border))" />
-                              <XAxis dataKey="displayDate" axisLine={false} tickLine={false} />
-                              <YAxis
-                                domain={[0, returnTrendAxisMax]}
-                                tickCount={6}
-                                axisLine={false}
-                                tickLine={false}
-                              />
-                              <Tooltip
-                                labelFormatter={(_label, payload) => payload?.[0]?.payload?.displayDate || ''}
-                                formatter={(value: number) => [
-                                  formatNumber(Number(value)),
-                                  t('analytics.returns.quantityReturned'),
-                                ]}
-                              />
-                              <Line
-                                type="monotone"
-                                dataKey="returned_units"
-                                stroke={CHART_PRIMARY}
-                                strokeWidth={2.5}
-                                dot={false}
-                                activeDot={{ r: 4 }}
-                              />
-                            </LineChart>
-                          </ResponsiveContainer>
-                        ) : (
-                          <div className="flex h-full items-center justify-center text-sm text-muted-foreground">
-                            {t('analytics.returns.noData')}
-                          </div>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-                </div>
-              )}
-            </CardContent>
-          </Card>
-
-          {trendProduct && trendsData && (
-            <TrendInsightsCard
-              insights={insightsData?.insights ?? trendsData.insights}
-              generatedWithAi={insightsData?.generated_with_ai ?? false}
-              aiAvailable={insightsData?.ai_available ?? trendsData.ai_available}
-              loading={!insightsData && insightsFetching}
-            />
-          )}
         </>
+      )}
+
+      <Card>
+        <CardHeader>
+          <CardTitle>{t('analytics.productPage.returnsTitle')}</CardTitle>
+          <CardDescription>{t('analytics.productPage.returnsDesc')}</CardDescription>
+        </CardHeader>
+        <CardContent>
+          {returnsLoading ? (
+            <div className="flex min-h-[280px] items-center justify-center">
+              <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" />
+            </div>
+          ) : (
+            <div className="space-y-6">
+              <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
+                <div className="rounded-lg border p-4">
+                  <p className="text-sm text-muted-foreground">{t('analytics.returns.totalReturns')}</p>
+                  <p className="mt-2 text-2xl font-bold tabular-nums">
+                    {returnsData?.summary.total_returns == null
+                      ? t('comparison.valueNotAvailable') : formatNumber(returnsData.summary.total_returns)}
+                  </p>
+                </div>
+                <div className="rounded-lg border p-4">
+                  <p className="text-sm text-muted-foreground">{t('analytics.returns.overallRate')}</p>
+                  <p className="mt-2 text-2xl font-bold tabular-nums">
+                    {formatOptionalPercent(returnsData?.summary.return_rate)}
+                  </p>
+                </div>
+                <div className="rounded-lg border p-4">
+                  <p className="text-sm text-muted-foreground">{t('analytics.returns.topReason')}</p>
+                  <p className="mt-2 text-2xl font-bold">
+                    {!returnsData?.summary.total_returns
+                      ? '—'
+                      : returnsData.summary.top_reason && returnsData.summary.top_reason !== 'Unknown'
+                      ? returnsData.summary.top_reason
+                      : t('analytics.returns.unknownReason')}
+                  </p>
+                </div>
+              </div>
+
+              <ReturnsCoverageNote summary={returnsData?.summary} />
+              <div className="grid gap-4 xl:grid-cols-2">
+                <div className="rounded-lg border p-4">
+                  <p className="mb-3 text-sm font-medium">{t('analytics.returns.reasonBreakdown')}</p>
+                  <div className="h-[280px]">
+                    {reasonChartData.length > 0 ? (
+                      <ResponsiveContainer width="100%" height="100%">
+                        <PieChart>
+                          <Pie
+                            data={reasonChartData}
+                            dataKey="quantity"
+                            nameKey="reason"
+                            innerRadius={60}
+                            outerRadius={96}
+                            paddingAngle={3}
+                            stroke="hsl(var(--card))"
+                            strokeWidth={2}
+                          >
+                            {reasonChartData.map((entry, index) => (
+                              <Cell key={entry.reason} fill={CHART_SERIES[index % CHART_SERIES.length]} />
+                            ))}
+                          </Pie>
+                          <Tooltip
+                            formatter={(value: number) => [
+                              formatNumber(Number(value)),
+                              t('analytics.returns.quantityReturned'),
+                            ]}
+                          />
+                          <Legend />
+                        </PieChart>
+                      </ResponsiveContainer>
+                    ) : (
+                      <div className="flex h-full items-center justify-center text-sm text-muted-foreground">
+                        {t('analytics.returns.noReasonData')}
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                <div className="rounded-lg border p-4">
+                  <p className="mb-3 text-sm font-medium">{t('analytics.returns.trend')}</p>
+                  <div className="h-[280px]">
+                    {returnTrendData.length > 0 ? (
+                      <ResponsiveContainer width="100%" height="100%">
+                        <LineChart data={returnTrendData} margin={{ top: 8, right: 16, bottom: 8, left: 8 }}>
+                          <CartesianGrid strokeDasharray="3 3" stroke="hsl(var(--border))" />
+                          <XAxis dataKey="displayDate" axisLine={false} tickLine={false} />
+                          <YAxis
+                            domain={[0, returnTrendAxisMax]}
+                            tickCount={6}
+                            axisLine={false}
+                            tickLine={false}
+                          />
+                          <Tooltip
+                            labelFormatter={(_label, payload) => payload?.[0]?.payload?.displayDate || ''}
+                            formatter={(value: number) => [
+                              formatNumber(Number(value)),
+                              t('analytics.returns.quantityReturned'),
+                            ]}
+                          />
+                          <Line
+                            type="monotone"
+                            dataKey="returned_units"
+                            stroke={CHART_PRIMARY}
+                            strokeWidth={2.5}
+                            dot={false}
+                            activeDot={{ r: 4 }}
+                          />
+                        </LineChart>
+                      </ResponsiveContainer>
+                    ) : (
+                      <div className="flex h-full items-center justify-center text-sm text-muted-foreground">
+                        {t('analytics.returns.noData')}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+        </CardContent>
+      </Card>
+
+      {kpiRow && trendProduct && trendsData && (
+        <TrendInsightsCard
+          insights={insightsData?.insights ?? trendsData.insights}
+          generatedWithAi={insightsData?.generated_with_ai ?? false}
+          aiAvailable={insightsData?.ai_available ?? trendsData.ai_available}
+          loading={!insightsData && insightsFetching}
+        />
       )}
     </div>
   )

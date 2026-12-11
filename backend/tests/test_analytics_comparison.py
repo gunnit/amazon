@@ -135,7 +135,7 @@ async def test_comparison_includes_returns_metric_and_daily_series_with_category
         }
 
     async def fake_returns(_db, _accounts, start_date, _end_date, _category=None, _brand=None):
-        return 12 if start_date.month == 3 else 9
+        return types.SimpleNamespace(total_returns=12 if start_date.month == 3 else 9, coverage="full", missing_marketplaces=[])
 
     async def fake_daily_revenue(_db, _accounts, start_date, _end_date, _category=None, _brand=None):
         if start_date.month == 3:
@@ -150,7 +150,7 @@ async def test_comparison_includes_returns_metric_and_daily_series_with_category
 
     monkeypatch.setattr(analytics, "_accounts_query", lambda *args, **kwargs: None)
     monkeypatch.setattr(analytics, "_get_sales_period_metrics", fake_sales)
-    monkeypatch.setattr(analytics, "_get_returns_period_count", fake_returns)
+    monkeypatch.setattr(analytics, "_get_returns_period_metrics", fake_returns)
     monkeypatch.setattr(analytics, "_get_sales_daily_revenue", fake_daily_revenue)
 
     comparison = await analytics._build_period_comparison(
@@ -213,7 +213,7 @@ async def test_comparison_includes_ad_metrics_without_category(monkeypatch):
         return {"roas": 3.6, "acos": 27.8, "ctr": 1.4}
 
     async def fake_returns(_db, _accounts, start_date, _end_date, _category=None, _brand=None):
-        return 18 if start_date.month == 3 else 10
+        return types.SimpleNamespace(total_returns=18 if start_date.month == 3 else 10, coverage="full", missing_marketplaces=[])
 
     async def fake_daily_revenue(_db, _accounts, start_date, _end_date, _category=None, _brand=None):
         if start_date.month == 3:
@@ -229,7 +229,7 @@ async def test_comparison_includes_ad_metrics_without_category(monkeypatch):
     monkeypatch.setattr(analytics, "_accounts_query", lambda *args, **kwargs: None)
     monkeypatch.setattr(analytics, "_get_sales_period_metrics", fake_sales)
     monkeypatch.setattr(analytics, "_get_advertising_period_metrics", fake_ads)
-    monkeypatch.setattr(analytics, "_get_returns_period_count", fake_returns)
+    monkeypatch.setattr(analytics, "_get_returns_period_metrics", fake_returns)
     monkeypatch.setattr(analytics, "_get_sales_daily_revenue", fake_daily_revenue)
 
     comparison = await analytics._build_period_comparison(

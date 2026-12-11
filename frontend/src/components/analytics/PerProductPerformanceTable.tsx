@@ -110,6 +110,11 @@ export function PerProductPerformanceTable({ dateRange, accountIds, enabled }: P
       <CardHeader>
         <CardTitle>{t('analytics.perProduct.title')}</CardTitle>
         <CardDescription>{t('analytics.perProduct.desc')}</CardDescription>
+        <details className="text-sm text-muted-foreground">
+          <summary className="cursor-pointer">{t('analytics.perProduct.attributionWindows')}</summary>
+          <p className="mt-1">{t('analytics.perProduct.spAttribution')}</p>
+          <p>{t('analytics.perProduct.sdAttribution')}</p>
+        </details>
         <SellerReportCoverage data={query.data} />
         {items.length > 0 && !currency && (
           <p className="text-xs text-muted-foreground">{t('comparison.unavailable.mixed_currency')}</p>
