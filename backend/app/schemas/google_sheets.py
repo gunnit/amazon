@@ -40,8 +40,7 @@ class GoogleSheetsConnectionResponse(BaseModel):
     connected_at: Optional[datetime] = None
     scopes: list[str] = Field(default_factory=list)
 
-    class Config:
-        from_attributes = True
+    model_config = {"from_attributes": True}
 
 
 class GoogleSheetsExportRequest(BaseModel):
@@ -146,8 +145,7 @@ class GoogleSheetsSyncResponse(BaseModel):
     created_at: datetime
     updated_at: datetime
 
-    class Config:
-        from_attributes = True
+    model_config = {"from_attributes": True}
 
 
 class GoogleSheetsSyncRunResponse(BaseModel):
@@ -164,5 +162,4 @@ class GoogleSheetsSyncRunResponse(BaseModel):
     spreadsheet_url: Optional[str]
     data_types_snapshot: list[GoogleSheetsDataType]
 
-    class Config:
-        from_attributes = True
+    model_config = {"from_attributes": True}

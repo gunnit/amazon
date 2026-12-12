@@ -183,9 +183,7 @@ class Settings(BaseSettings):
     # local dev. Anything else falls back to "text".
     LOG_FORMAT: str = "json"
 
-    class Config:
-        env_file = ".env"
-        case_sensitive = True
+    model_config = {"env_file": ".env", "case_sensitive": True}
 
     @field_validator("CATALOG_SCAN_ENABLED", mode="before")
     @classmethod

@@ -30,8 +30,7 @@ class SalesDataResponse(BaseModel):
     shipped_units: int | None = None
     currency: str
 
-    class Config:
-        from_attributes = True
+    model_config = {"from_attributes": True}
 
 
 class SalesDataAggregated(BaseModel):
@@ -62,8 +61,7 @@ class InventoryDataResponse(BaseModel):
     mfn_fulfillable_quantity: int | None
     unverified_fields: list[str] = Field(default_factory=list)
 
-    class Config:
-        from_attributes = True
+    model_config = {"from_attributes": True}
 
 
 class OrderItemResponse(BaseModel):
@@ -77,8 +75,7 @@ class OrderItemResponse(BaseModel):
     item_price: Optional[Decimal]
     item_tax: Optional[Decimal]
 
-    class Config:
-        from_attributes = True
+    model_config = {"from_attributes": True}
 
 
 class OrderResponse(BaseModel):
@@ -97,8 +94,7 @@ class OrderResponse(BaseModel):
     created_at: datetime
     items: List[OrderItemResponse] = Field(default_factory=list)
 
-    class Config:
-        from_attributes = True
+    model_config = {"from_attributes": True}
 
 
 class OrderListResponse(BaseModel):
@@ -133,8 +129,7 @@ class AdvertisingMetricsResponse(BaseModel):
     acos: Optional[Decimal]
     roas: Optional[Decimal]
 
-    class Config:
-        from_attributes = True
+    model_config = {"from_attributes": True}
 
 
 class AdvertisingAggregated(BaseModel):
@@ -167,8 +162,7 @@ class ProductResponse(BaseModel):
     source: Optional[str] = None
     has_sales_in_period: Optional[bool] = None
 
-    class Config:
-        from_attributes = True
+    model_config = {"from_attributes": True}
 
 
 class ReportScheduleCreate(BaseModel):
@@ -190,8 +184,7 @@ class ReportScheduleResponse(BaseModel):
     last_run_status: Optional[str]
     next_run_at: Optional[datetime]
 
-    class Config:
-        from_attributes = True
+    model_config = {"from_attributes": True}
 
 
 ScheduledReportType = Literal["sales", "inventory", "advertising", "quarterly_review"]

@@ -316,6 +316,9 @@ class ForecastProductOption(BaseModel):
 
 class ForecastResponse(BaseModel):
     """Forecast response."""
+    # Keep the existing public model_used field while protecting Pydantic methods.
+    model_config = {"protected_namespaces": ("model_validate", "model_dump")}
+
     id: str
     account_id: str
     asin: Optional[str]

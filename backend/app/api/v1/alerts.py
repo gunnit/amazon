@@ -79,8 +79,7 @@ class AlertRuleResponse(BaseModel):
     last_triggered_at: Optional[datetime] = None
     alert_count: int = 0
 
-    class Config:
-        from_attributes = True
+    model_config = {"from_attributes": True}
 
 
 class AlertSummaryResponse(BaseModel):
@@ -116,8 +115,7 @@ class AlertResponse(BaseModel):
     # emptied the notification dropdown while the unread badge stayed non-zero).
     alert_type: Optional[str] = None
 
-    class Config:
-        from_attributes = True
+    model_config = {"from_attributes": True}
 
 
 class AlertListResponse(BaseModel):
