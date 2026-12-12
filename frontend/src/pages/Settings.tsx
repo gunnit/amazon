@@ -90,9 +90,9 @@ export default function Settings() {
     enabled: activeTab === 'notifications',
   })
   const verified = emailStatus?.status === 'configured' && !emailStatus.email_issue &&
-    (emailStatus.sender_verified === true || emailStatus.sender_verified === undefined)
+    emailStatus.sender_verified === true
   const emailNotes = verified ? [t('settings.emailVerificationNote')] : emailStatus
-    ? emailIssueDescriptions(t, emailStatus, emailStatus.detail, emailStatus.status === 'missing_credentials')
+    ? emailIssueDescriptions(t, emailStatus, emailStatus.status === 'configured' ? null : emailStatus.detail, emailStatus.status === 'missing_credentials')
     : []
 
   useEffect(() => {

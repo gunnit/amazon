@@ -313,21 +313,8 @@ async def update_notification_preferences(
 
 @router.get("/me/email-status", response_model=EmailDeliveryStatus)
 async def get_email_delivery_status(_current_user: CurrentUser):
-    """Report whether outbound email is deliverable, without sending anything."""
-    if not settings.SENDGRID_API_KEY:
-        return EmailDeliveryStatus(
-            status="missing_credentials",
-            from_email=settings.SENDGRID_FROM_EMAIL,
-            detail="Invio email non configurato: chiave SendGrid mancante sul server.",
-        )
-    return EmailDeliveryStatus(
-        status="configured",
-        from_email=settings.SENDGRID_FROM_EMAIL,
-        detail=(
-            f"Invio email attivo tramite il mittente {settings.SENDGRID_FROM_EMAIL}. "
-            "La consegna richiede che questo mittente sia verificato su SendGrid."
-        ),
-    )
+    """Check the account and sender without sending an email."""
+    return await NotificationService(settings.SENDGRID_API_KEY).delivery_readiness(settings.SENDGRID_FROM_EMAIL)
 
 
 @router.delete("/me", status_code=status.HTTP_204_NO_CONTENT)

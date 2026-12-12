@@ -1807,7 +1807,7 @@ const en: Record<string, string> = {
   'settings.emailDeliveryMissing': 'Email delivery not configured',
   'emailStatus.senderUnverified': 'The email provider has not verified the sender address. Ask your administrator to verify it.',
   'emailStatus.checkUnavailable': 'Could not check the email sender. Try again later.',
-  'emailStatus.creditsExhausted': 'The email account has run out of sending credits. Ask your administrator to check the plan.',
+  'emailStatus.creditsExhausted': 'The email account has no available sending credits. Ask your administrator to check the plan.',
   'emailStatus.accessDenied': 'The email provider denied access. Ask your administrator to check the API key permissions.',
   'emailStatus.missingCredentials': 'The server is missing email credentials. Ask your administrator to configure them.',
   'settings.dailyDigest': 'Daily Digest',

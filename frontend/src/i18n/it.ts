@@ -1811,7 +1811,7 @@ const it: Record<string, string> = {
   'settings.emailDeliveryMissing': 'Invio email non configurato',
   'emailStatus.senderUnverified': 'Il servizio email non ha verificato l’indirizzo del mittente. Chiedi all’amministratore di verificarlo.',
   'emailStatus.checkUnavailable': 'Impossibile verificare il mittente email. Riprova più tardi.',
-  'emailStatus.creditsExhausted': 'I crediti per l’invio delle email sono esauriti. Chiedi all’amministratore di controllare il piano.',
+  'emailStatus.creditsExhausted': 'Non ci sono crediti disponibili per l’invio delle email. Chiedi all’amministratore di controllare il piano.',
   'emailStatus.accessDenied': 'Il servizio email ha negato l’accesso. Chiedi all’amministratore di controllare i permessi della chiave API.',
   'emailStatus.missingCredentials': 'Mancano le credenziali email sul server. Chiedi all’amministratore di configurarle.',
   'settings.dailyDigest': 'Riepilogo giornaliero',
