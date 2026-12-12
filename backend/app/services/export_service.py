@@ -539,14 +539,17 @@ class ExportService:
         accounts = await self._get_accounts(organization_id, account_ids)
 
         all_files: list[tuple[str, str]] = []
-        for report_type in report_types:
+        selected = list(dict.fromkeys(report_types))
+        for report_type in selected:
             if report_type == "sales":
                 files = await self._build_sales_package(accounts, start_date, end_date, group_by, lang, include_comparison)
             elif report_type == "inventory":
                 files = await self._build_inventory_package(accounts, low_stock_only, lang, include_comparison)
             else:
                 files = await self._build_advertising_package(accounts, start_date, end_date, lang, include_comparison)
-            all_files.extend(files)
+            # Single-section downloads retain their original file names.
+            prefix = f"{report_type}/" if len(selected) > 1 else ""
+            all_files.extend((prefix + name, content) for name, content in files)
 
         archive = io.BytesIO()
         with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as zip_file:

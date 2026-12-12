@@ -71,7 +71,7 @@ async def list_products(
         select(Product, AmazonAccount.account_type)
         .join(AmazonAccount, AmazonAccount.id == Product.account_id)
         .where(AmazonAccount.organization_id == organization.id)
-        .order_by(Product.updated_at.desc())
+        .order_by(Product.updated_at.desc(), Product.id)
         .limit(limit)
         .offset(offset)
     )

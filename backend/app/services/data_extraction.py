@@ -32,6 +32,7 @@ logger = logging.getLogger(__name__)
 DAILY_TOTAL_ASIN = "__DAILY_TOTAL__"
 
 VENDOR_MARKETPLACE_MISMATCH = "VENDOR_MARKETPLACE_MISMATCH"
+VENDOR_PENDING_MESSAGE = "Amazon accepted Vendor Retail sales reports for automatic recovery after processing."
 
 # Vendor sales data settles with a few days of lag; the current (incomplete)
 # reporting period is never requested.
@@ -652,7 +653,7 @@ class DataExtractionService:
                         warning_messages.append("Amazon rejected the selected marketplace for this Vendor account.")
                         warning_codes.append(VENDOR_MARKETPLACE_MISMATCH)
                     elif self.vendor_sales_months_skipped and self.vendor_sales_months_skipped == self.vendor_sales_windows_pending:
-                        warning_messages.append("Amazon accepted Vendor Retail sales reports for automatic recovery after processing.")
+                        warning_messages.append(VENDOR_PENDING_MESSAGE)
                         warning_codes.append("VENDOR_REPORT_PENDING")
                     elif self.vendor_sales_months_skipped:
                         warning_messages.append("Amazon did not supply all requested Vendor Retail sales dates.")
@@ -724,6 +725,12 @@ class DataExtractionService:
             account.sync_error_code = warning_codes[0] if warning_codes else None
             account.sync_error_kind = "warning" if warning_messages else None
             await self.db.flush()
+            if warning_messages == [VENDOR_PENDING_MESSAGE]:
+                # Recovery can finish while the inventory / Ads steps are running.
+                from app.services.vendor_sales_receipts import reconcile_pending_vendor_warning
+
+                if await reconcile_pending_vendor_warning(self.db, account.id):
+                    warning_messages.clear()
 
             return {
                 "status": "success",
@@ -744,7 +751,7 @@ class DataExtractionService:
 
     # ---- Sales Data ----
 
-    async def _upsert_sales_record(self, values: dict) -> None:
+    async def _upsert_sales_record(self, values: dict, *, seller_report_at: datetime | None = None) -> bool:
         """Insert or update a sales record using ON CONFLICT DO UPDATE."""
         stmt = pg_insert(SalesData).values(**values)
         columns = ("currency",)
@@ -761,21 +768,31 @@ class DataExtractionService:
                 "mobile_sessions", "page_views",
             )
         updates = {name: stmt.excluded[name] for name in columns if name in values}
-        if values["asin"] == DAILY_TOTAL_ASIN and "asin_report_at" not in values:
-            # A change in Amazon's later aggregate re-queues this day for a new
-            # child report while keeping the previous report ahead of order estimates.
-            updates["asin_report_at"] = case(
-                (SalesData.asin_report_at.is_not(None) & (
-                    SalesData.units_ordered.is_distinct_from(stmt.excluded.units_ordered)
-                    | SalesData.ordered_product_sales.is_distinct_from(stmt.excluded.ordered_product_sales)
-                ), func.least(SalesData.asin_report_at, SalesData.date)),
-                else_=SalesData.asin_report_at,
+        eligible = None
+        if seller_report_at is not None:
+            # Keep the original child report and its timestamp. A later total
+            # invalidates daily and period detail until a fresh report arrives.
+            changed = or_(*(
+                getattr(SalesData, key).is_distinct_from(stmt.excluded[key])
+                for key in ("units_ordered", "ordered_product_sales", "total_order_items", "currency")
+            ))
+            legacy_revision = (SalesData.asin_report_at <= SalesData.date) & SalesData.asin_revision_at.is_(None)
+            updates["asin_revision_at"] = case(
+                (changed | legacy_revision, seller_report_at), else_=SalesData.asin_revision_at,
+            )
+            # A slower overlapping request cannot replace a newer correction
+            # or a day already reconciled by another worker.
+            eligible = (
+                or_(SalesData.asin_report_at.is_(None), SalesData.asin_report_at <= seller_report_at)
+                & or_(SalesData.asin_revision_at.is_(None), SalesData.asin_revision_at <= seller_report_at)
             )
         stmt = stmt.on_conflict_do_update(
             constraint="uq_sales_data_account_date_asin",
             set_=updates,
+            where=eligible,
         )
-        await self.db.execute(stmt)
+        result = await self.db.execute(stmt)
+        return result.rowcount != 0
 
     @staticmethod
     def _check_seller_day(report, day):
@@ -786,20 +803,26 @@ class DataExtractionService:
                 raise ValueError
             summary = aggregate["salesByDate"]
             units = 0
+            orders = 0
             revenue = Decimal(0)
             currency = summary["orderedProductSales"]["currencyCode"]
+            if not currency or type(summary["unitsOrdered"]) is not int or type(summary["totalOrderItems"]) is not int:
+                raise ValueError
             seen = set()
             for entry in report["by_asin"]:
                 asin = entry["childAsin"]
                 sales = entry["salesByAsin"]
                 money = sales["orderedProductSales"]
                 if (not asin or asin == DAILY_TOTAL_ASIN or asin in seen or
-                        money["currencyCode"] != currency or type(sales["unitsOrdered"]) is not int):
+                        money["currencyCode"] != currency or type(sales["unitsOrdered"]) is not int or
+                        type(sales["totalOrderItems"]) is not int):
                     raise ValueError
                 seen.add(asin)
                 units += sales["unitsOrdered"]
+                orders += sales["totalOrderItems"]
                 revenue += Decimal(str(money["amount"]))
-            if units != summary["unitsOrdered"] or revenue != Decimal(str(summary["orderedProductSales"]["amount"])):
+            if (not revenue.is_finite() or units != summary["unitsOrdered"] or orders != summary["totalOrderItems"]
+                    or revenue != Decimal(str(summary["orderedProductSales"]["amount"]))):
                 raise ValueError
         except (KeyError, TypeError, ValueError, InvalidOperation) as exc:
             raise AmazonAPIError(f"Incomplete child-ASIN Sales and Traffic report for {day}",
@@ -876,15 +899,28 @@ class DataExtractionService:
 
         count = 0
         single_day = start_date == end_date
-        if not single_day:
-            await self.store_seller_asin_period(account.id, start_date, end_date, captured_at, report)
         if single_day:
             self._check_seller_day(report, start_date)
-            await self._lock_seller_asin_sync(account.id)
-            await self.db.execute(delete(SalesData).where(
-                SalesData.account_id == account.id, SalesData.date == start_date,
-                SalesData.asin != DAILY_TOTAL_ASIN,
-            ))
+        else:
+            # Missing fields are not evidence of zero. Validate the entire
+            # response before replacing a prior aggregate or period snapshot.
+            days = set()
+            try:
+                for entry in report.get("by_date", []):
+                    day = date.fromisoformat(entry["date"])
+                    sales = entry["salesByDate"]
+                    money = sales["orderedProductSales"]
+                    if (not start_date <= day <= end_date or day in days or not money["currencyCode"]
+                            or not Decimal(str(money["amount"])).is_finite()
+                            or type(sales["unitsOrdered"]) is not int or type(sales["totalOrderItems"]) is not int):
+                        raise ValueError
+                    days.add(day)
+            except (TypeError, KeyError, ValueError, InvalidOperation) as exc:
+                raise AmazonAPIError("Incomplete Seller Sales and Traffic totals",
+                                     error_code="INCOMPLETE_SELLER_TOTALS") from exc
+        await self._lock_seller_asin_sync(account.id)
+        if not single_day:
+            await self.store_seller_asin_period(account.id, start_date, end_date, captured_at, report)
 
         # --- Daily aggregate rows (salesAndTrafficByDate) ---
         for entry in report.get("by_date", []):
@@ -898,7 +934,7 @@ class DataExtractionService:
             ordered_sales_b2b = sales_by_date.get("orderedProductSalesB2B", {})
             traffic_by_date = entry.get("trafficByDate", {})
 
-            await self._upsert_sales_record({
+            accepted = await self._upsert_sales_record({
                 "account_id": account.id,
                 "date": entry_date,
                 "asin": DAILY_TOTAL_ASIN,
@@ -912,8 +948,17 @@ class DataExtractionService:
                 "mobile_sessions": traffic_by_date.get("mobileAppSessions", 0),
                 "page_views": traffic_by_date.get("pageViews", 0),
                 "currency": ordered_sales.get("currencyCode", "EUR"),
-                **({"asin_report_at": datetime.now(timezone.utc)} if single_day else {}),
-            })
+                **({"asin_report_at": captured_at} if single_day else {}),
+            }, seller_report_at=captured_at)
+            if not accepted:
+                if single_day:
+                    return 0
+                continue
+            if single_day:
+                await self.db.execute(delete(SalesData).where(
+                    SalesData.account_id == account.id, SalesData.date == start_date,
+                    SalesData.asin != DAILY_TOTAL_ASIN,
+                ))
             count += 1
 
         # --- Per-ASIN rows (salesAndTrafficByAsin) ---
@@ -964,9 +1009,11 @@ class DataExtractionService:
         return await VendorSalesReceipts(self).load(client, account, start, end, view, wait, sourcing_only)
 
     async def resume_vendor_sales_reports(self, account, organization=None, *, limit=20):
-        from app.services.vendor_sales_receipts import VendorSalesReceipts
+        from app.services.vendor_sales_receipts import VendorSalesReceipts, reconcile_pending_vendor_warning
 
-        return await VendorSalesReceipts(self).resume(account, organization, limit)
+        count = await VendorSalesReceipts(self).resume(account, organization, limit)
+        await reconcile_pending_vendor_warning(self.db, account.id)
+        return count
 
     async def sync_vendor_sales_data(
         self,
@@ -974,6 +1021,8 @@ class DataExtractionService:
         organization=None,
         start_date: Optional[date] = None,
         end_date: Optional[date] = None,
+        *,
+        wait_for_reports: bool | None = None,
     ) -> int:
         """Sync vendor sales from the SP-API Vendor Sales report.
 
@@ -983,7 +1032,7 @@ class DataExtractionService:
         uniform daily series. Vendor data settles with a few days of lag, so the
         trailing unsettled days are excluded. Missing reports leave gaps available
         for retry. Purchase orders measure wholesale procurement separately."""
-        wait = start_date is not None or end_date is not None
+        wait = (start_date is not None or end_date is not None) if wait_for_reports is None else wait_for_reports
         if not start_date:
             start_date = date.today() - timedelta(days=VENDOR_SYNC_DEFAULT_DAYS)
         if not end_date:

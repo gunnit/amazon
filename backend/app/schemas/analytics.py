@@ -316,6 +316,9 @@ class ForecastProductOption(BaseModel):
 
 class ForecastResponse(BaseModel):
     """Forecast response."""
+    # Keep the existing public model_used field while protecting Pydantic methods.
+    model_config = {"protected_namespaces": ("model_validate", "model_dump")}
+
     id: str
     account_id: str
     asin: Optional[str]
@@ -436,6 +439,8 @@ class ProductTrendTimeseriesPoint(BaseModel):
 class ProductTrendItem(BaseModel):
     """Single product trend record."""
     asin: str
+    observed_window_days: int = 0
+    currency: Optional[str] = None
     account_id: Optional[UUID] = None
     title: Optional[str] = None
     category: Optional[str] = None
@@ -480,6 +485,8 @@ class ProductTrendClassCounts(BaseModel):
 class ProductTrendSummary(BaseModel):
     """Aggregate summary for product trends."""
     eligible_products: int
+    incomplete_products: int = 0
+    mixed_currency_products: int = 0
     rising_count: int
     declining_count: int
     stable_count: int

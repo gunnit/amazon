@@ -227,9 +227,31 @@ function metric(job: BrandAnalysisJob | undefined, key: string): unknown {
   return job?.metrics?.[key]
 }
 
-function objectMetric(job: BrandAnalysisJob | undefined, key: string): Record<string, any> {
-  const value = metric(job, key)
-  return typeof value === 'object' && value !== null ? (value as Record<string, any>) : {}
+interface ReadinessReport {
+  years?: Partial<Record<2024 | 2025, {
+    classification?: string
+    asin_count?: number
+    first_date?: string
+    last_date?: string
+    row_count?: number
+    recoverable_window?: { start_date: string; end_date: string }
+    limitations?: string[]
+    missing_months?: string[]
+    complete_year?: boolean
+    account_sales_asins?: number
+    first_sales_date?: string
+    last_sales_date?: string
+    has_sales?: boolean
+    missing_periods?: string[]
+  }>>
+  catalog_enrichment?: { partial?: boolean; failed_asins?: string[]; attempted?: number }
+}
+
+function objectMetric<T extends object = Record<string, unknown>>(
+  job: BrandAnalysisJob | undefined, key: string, primary?: Record<string, unknown> | null,
+): Partial<T> {
+  const value = primary ?? metric(job, key)
+  return typeof value === 'object' && value !== null && !Array.isArray(value) ? value as Partial<T> : {}
 }
 
 function downloadBlob(blob: Blob, filename: string) {
@@ -478,7 +500,7 @@ export default function BrandAnalysis() {
           ? `${selectedJob.brand_name} — ${t('brandAnalysis.toast.completedWithLimitationsBody')}`
           : selectedJob.brand_name,
     })
-  }, [selectedJob?.id, selectedJob?.status, selectedJob?.brand_name, t, toast])
+  }, [selectedJob, t, toast])
 
   const selectedJobFromList = jobsQuery.data?.find((job) => job.id === selectedJobId)
   const selectedJobDataSource = modeToDataSource(selectedJob?.mode)
@@ -495,14 +517,14 @@ export default function BrandAnalysis() {
   const currentStatus: BrandAnalysisStatus =
     selectedJob?.status || selectedJobFromList?.status || 'pending'
 
-  const readiness = objectMetric(selectedJob, 'data_readiness')
-  const coverage = (selectedJob?.data_coverage || objectMetric(selectedJob, 'data_coverage')) as Record<string, any>
-  const capabilityMatrix = (selectedJob?.capability_matrix || objectMetric(selectedJob, 'capability_matrix')) as Record<string, any>
-  const limitations = (selectedJob?.limitations || objectMetric(selectedJob, 'limitations')) as Record<string, any>
+  const readiness = objectMetric<ReadinessReport>(selectedJob, 'data_readiness')
+  const coverage = objectMetric<ReadinessReport>(selectedJob, 'data_coverage', selectedJob?.data_coverage)
+  const capabilityMatrix = objectMetric(selectedJob, 'capability_matrix', selectedJob?.capability_matrix)
+  const limitations = objectMetric(selectedJob, 'limitations', selectedJob?.limitations)
   const completeness = objectMetric(selectedJob, 'data_completeness')
-  const marketAnalysis = objectMetric(selectedJob, 'market_analysis')
-  const contentHealth = objectMetric(selectedJob, 'content_health')
-  const sellerSummary = objectMetric(selectedJob, 'seller_buy_box_summary')
+  const marketAnalysis = objectMetric<{ status: string; market_size_2025: number; limitation: string }>(selectedJob, 'market_analysis')
+  const contentHealth = objectMetric<{ short_title_count: number; asins_missing_description: number }>(selectedJob, 'content_health')
+  const sellerSummary = objectMetric<{ buy_box_owner_available: boolean; asins_missing_buy_box_owner: number }>(selectedJob, 'seller_buy_box_summary')
 
   const errorCodeKey = selectedJob?.error_code ? `brandAnalysis.errorCode.${selectedJob.error_code}` : null
   const errorCodeTranslated = errorCodeKey ? t(errorCodeKey) : null
@@ -713,8 +735,7 @@ export default function BrandAnalysis() {
   const statusLabel = (status: BrandAnalysisStatus): string => t(statusGroupLabelKey[statusGroupOf[status]])
 
   const yearState = (year: 2024 | 2025): { state: ReadinessState; label: string; detail: string } => {
-    const coverageReport = coverage.years?.[year] || coverage.years?.[String(year)]
-    const yearReport = coverageReport || readiness.years?.[year] || readiness.years?.[String(year)]
+    const yearReport = coverage.years?.[year] ?? readiness.years?.[year]
     if (selectedJob?.error_code === `missing_${year}_data`) {
       return {
         state: 'missing',

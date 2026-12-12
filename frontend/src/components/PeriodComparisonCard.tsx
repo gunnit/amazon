@@ -157,7 +157,7 @@ export function PeriodComparisonCard({
       <CardContent>
         {comparison ? (
           <>
-            <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
+            <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
               {comparison.metrics.map((metric) => {
                 const isAdsMetricWithoutCoverage =
                   noAdsCoverage && (metric.metric_name === 'roas' || metric.metric_name === 'ctr')
@@ -182,7 +182,7 @@ export function PeriodComparisonCard({
                       {t(`comparison.metric.${metric.metric_name}`)}
                     </p>
 
-                    <div className="mt-2 flex items-center justify-between gap-3">
+                    <div className="mt-2 flex flex-wrap items-center justify-between gap-3">
                       <p className="text-3xl font-semibold tracking-tight text-foreground tabular-nums">
                         {hasReturnCoverage && metric.current_value == null ? t('comparison.valueNotAvailable') : isAvailable || hasReturnCoverage
                           ? formatMetricValue(metric, metric.current_value, comparison?.currency)

@@ -125,7 +125,7 @@ export async function captureChartAsBase64(
  */
 function inlineStylesFromSource(source: SVGSVGElement, target: SVGSVGElement) {
   const sourceEls = source.querySelectorAll('*')
-  const targetEls = target.querySelectorAll('*')
+  const targetEls = target.querySelectorAll<SVGElement>('*')
 
   sourceEls.forEach((srcEl, i) => {
     const tgtEl = targetEls[i]
@@ -136,7 +136,7 @@ function inlineStylesFromSource(source: SVGSVGElement, target: SVGSVGElement) {
     styleProps.forEach((prop) => {
       const value = computed.getPropertyValue(prop)
       if (value && value !== 'none' && value !== '' && value !== 'inherit') {
-        ;(tgtEl as SVGElement).style.setProperty(prop, value)
+        tgtEl.style.setProperty(prop, value)
       }
     })
 
@@ -145,7 +145,7 @@ function inlineStylesFromSource(source: SVGSVGElement, target: SVGSVGElement) {
       fontProps.forEach((prop) => {
         const value = computed.getPropertyValue(prop)
         if (value) {
-          ;(tgtEl as SVGElement).style.setProperty(prop, value)
+          tgtEl.style.setProperty(prop, value)
         }
       })
     }

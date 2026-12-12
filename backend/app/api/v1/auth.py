@@ -107,14 +107,16 @@ async def refresh_token(
 
     payload = decode_token(token)
 
-    if payload is None or payload.get("type") != "refresh":
+    if not payload or payload.get("type") != "refresh" or not payload.get("sub"):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid refresh token",
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    if is_token_revoked(payload.get("jti")):
+    if is_token_revoked(payload.get("jti")) or not await revoke_token(
+        db, payload.get("jti"), payload.get("exp")
+    ):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Refresh token has been revoked",
@@ -132,12 +134,9 @@ async def refresh_token(
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    # Create new tokens, then revoke the old refresh token so rotation
-    # actually invalidates it (best-effort: degrades open without Redis,
-    # same as the rest of the revocation infrastructure).
     access_token = create_access_token(data={"sub": str(user.id)})
     new_refresh_token = create_refresh_token(data={"sub": str(user.id)})
-    revoke_token(payload.get("jti"), payload.get("exp"))
+    await db.commit()
 
     return Token(
         access_token=access_token,
@@ -149,21 +148,20 @@ async def refresh_token(
 @router.post("/logout", status_code=status.HTTP_200_OK)
 async def logout(
     current_user: CurrentUser,
+    db: DbSession,
     credentials: HTTPAuthorizationCredentials = Depends(security),
     body: Optional[RefreshRequest] = None,
 ):
     """Revoke the caller's access token (and refresh token if supplied)."""
     access_payload = decode_token(credentials.credentials) or {}
-    if not revoke_token(access_payload.get("jti"), access_payload.get("exp")):
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Token revocation is currently unavailable",
-        )
+    await revoke_token(db, access_payload.get("jti"), access_payload.get("exp"))
 
     if body and body.refresh_token:
         refresh_payload = decode_token(body.refresh_token) or {}
-        revoke_token(refresh_payload.get("jti"), refresh_payload.get("exp"))
+        if refresh_payload.get("type") == "refresh" and refresh_payload.get("sub") == str(current_user.id):
+            await revoke_token(db, refresh_payload.get("jti"), refresh_payload.get("exp"))
 
+    await db.commit()
     return {"message": "Logged out successfully"}
 
 

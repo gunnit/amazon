@@ -1,4 +1,7 @@
-import { useEffect, useState } from 'react'
+import { lazy, Suspense, useEffect, useState } from 'react'
+import { Button } from '@/components/ui/button'
+import { useTranslation } from '@/i18n'
+import { Loader2 } from 'lucide-react'
 import { Routes, Route, Navigate } from 'react-router-dom'
 import { useAuthStore } from '@/store/authStore'
 import { Toaster } from '@/components/ui/toaster'
@@ -8,22 +11,23 @@ import Login from '@/pages/Login'
 import ForgotPassword from '@/pages/ForgotPassword'
 import ResetPassword from '@/pages/ResetPassword'
 import AmazonOAuthForward from '@/pages/AmazonOAuthForward'
-import Dashboard from '@/pages/Dashboard'
-import Performance from '@/pages/Performance'
-import ProductAnalytics from '@/pages/ProductAnalytics'
-import Forecasts from '@/pages/Forecasts'
-import MarketResearch from '@/pages/MarketResearch'
-import BrandAnalysis from '@/pages/BrandAnalysis'
-import BrandIntelligence from '@/pages/BrandIntelligence'
-import Catalog from '@/pages/Catalog'
-import Recommendations from '@/pages/Recommendations'
-import Settings from '@/pages/Settings'
-import Advertising from '@/pages/Advertising'
-import CampaignDetails from '@/pages/CampaignDetails'
-import Alerts from '@/pages/Alerts'
-import Accounts from '@/pages/Accounts'
-import Docs from '@/pages/Docs'
-import NotFound from '@/pages/NotFound'
+
+const Dashboard = lazy(() => import('@/pages/Dashboard'))
+const Performance = lazy(() => import('@/pages/Performance'))
+const ProductAnalytics = lazy(() => import('@/pages/ProductAnalytics'))
+const Forecasts = lazy(() => import('@/pages/Forecasts'))
+const MarketResearch = lazy(() => import('@/pages/MarketResearch'))
+const BrandAnalysis = lazy(() => import('@/pages/BrandAnalysis'))
+const BrandIntelligence = lazy(() => import('@/pages/BrandIntelligence'))
+const Catalog = lazy(() => import('@/pages/Catalog'))
+const Recommendations = lazy(() => import('@/pages/Recommendations'))
+const Settings = lazy(() => import('@/pages/Settings'))
+const Advertising = lazy(() => import('@/pages/Advertising'))
+const CampaignDetails = lazy(() => import('@/pages/CampaignDetails'))
+const Alerts = lazy(() => import('@/pages/Alerts'))
+const Accounts = lazy(() => import('@/pages/Accounts'))
+const Docs = lazy(() => import('@/pages/Docs'))
+const NotFound = lazy(() => import('@/pages/NotFound'))
 
 function ProtectedRoute({ children }: { children: React.ReactNode }) {
   const { isAuthenticated } = useAuthStore()
@@ -36,94 +40,108 @@ function ProtectedRoute({ children }: { children: React.ReactNode }) {
 }
 
 function App() {
-  const { isAuthenticated, loadUser, logout } = useAuthStore()
+  const { isAuthenticated, loadUser, logout, error, isLoading } = useAuthStore()
+  const { t, language } = useTranslation()
   const [authChecked, setAuthChecked] = useState(false)
 
   useEffect(() => {
-    const bootstrapAuth = async () => {
-      const token = localStorage.getItem('access_token')
+    document.documentElement.lang = language
+  }, [language])
 
-      if (!token) {
-        logout()
-        setAuthChecked(true)
-        return
-      }
-
-      try {
-        await loadUser()
-      } finally {
-        setAuthChecked(true)
+  useEffect(() => {
+    void loadUser().finally(() => setAuthChecked(true))
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === 'access_token' && !localStorage.getItem('access_token')) {
+        window.location.replace('/login')
       }
     }
+    window.addEventListener('storage', onStorage)
+    return () => window.removeEventListener('storage', onStorage)
+  }, [loadUser])
 
-    void bootstrapAuth()
-  }, [loadUser, logout])
+  const loading = (
+    <div role="status" className="grid min-h-48 place-items-center">
+      <Loader2 className="h-7 w-7 animate-spin text-primary" />
+      <span className="sr-only">{t('common.loading')}</span>
+    </div>
+  )
 
-  if (!authChecked) {
-    return null
+  if (!authChecked) return loading
+  if (error === 'sessionUnavailable') {
+    return (
+      <main className="mx-auto max-w-md space-y-4 p-6">
+        <p role="alert">{t('login.sessionUnavailable')}</p>
+        <div className="flex flex-wrap gap-3">
+          <Button disabled={isLoading} onClick={() => void loadUser()}>{t('common.retry')}</Button>
+          <Button disabled={isLoading} variant="outline" onClick={() => void logout()}>{t('nav.logout')}</Button>
+        </div>
+      </main>
+    )
   }
 
   return (
     <ErrorBoundary>
-      <Routes>
-        <Route path="/login" element={
-          isAuthenticated ? <Navigate to="/" replace /> : <Login />
-        } />
-        <Route path="/forgot-password" element={
-          isAuthenticated ? <Navigate to="/" replace /> : <ForgotPassword />
-        } />
-        <Route path="/reset-password" element={
-          isAuthenticated ? <Navigate to="/" replace /> : <ResetPassword />
-        } />
-        <Route path="/amazon/callback" element={<AmazonOAuthForward />} />
+      <Suspense fallback={loading}>
+        <Routes>
+          <Route path="/login" element={
+            isAuthenticated ? <Navigate to="/" replace /> : <Login />
+          } />
+          <Route path="/forgot-password" element={
+            isAuthenticated ? <Navigate to="/" replace /> : <ForgotPassword />
+          } />
+          <Route path="/reset-password" element={
+            isAuthenticated ? <Navigate to="/" replace /> : <ResetPassword />
+          } />
+          <Route path="/amazon/callback" element={<AmazonOAuthForward />} />
 
-        <Route path="/" element={
-          <ProtectedRoute>
-            <Layout />
-          </ProtectedRoute>
-        }>
-          <Route index element={<Dashboard />} />
-          <Route path="accounts" element={<Accounts />} />
-          <Route path="performance" element={<Performance />} />
-          <Route path="reports" element={<Navigate to="/performance" replace />} />
-          <Route path="analytics" element={<Navigate to="/performance" replace />} />
-          <Route path="analytics/product/:asin" element={<ProductAnalytics />} />
-          <Route path="advertising" element={<Advertising />} />
-          <Route path="advertising/campaigns/:accountId/:campaignId" element={<CampaignDetails />} />
-          <Route path="forecasts" element={<Forecasts />} />
-          <Route path="market-research" element={<MarketResearch />} />
-          <Route
-            path="brand-analysis"
-            element={
-              <ErrorBoundary>
-                <BrandAnalysis />
-              </ErrorBoundary>
-            }
-          />
-          <Route
-            path="brand-intelligence"
-            element={
-              <ErrorBoundary>
-                <BrandIntelligence />
-              </ErrorBoundary>
-            }
-          />
-          {/* Old Brand Pulse path redirects to the repositioned reader. */}
-          <Route path="brand-pulse" element={<Navigate to="/brand-intelligence" replace />} />
-          <Route path="catalog" element={<Catalog />} />
-          <Route path="recommendations" element={<Recommendations />} />
-          <Route path="alerts" element={<Alerts />} />
-          <Route path="settings" element={<Settings />} />
-          <Route path="docs" element={<Docs />} />
-          <Route path="docs/:slug" element={<Docs />} />
-          <Route path="*" element={<NotFound />} />
-        </Route>
+          <Route path="/" element={
+            <ProtectedRoute>
+              <Layout />
+            </ProtectedRoute>
+          }>
+            <Route index element={<Dashboard />} />
+            <Route path="accounts" element={<Accounts />} />
+            <Route path="performance" element={<Performance />} />
+            <Route path="reports" element={<Navigate to="/performance" replace />} />
+            <Route path="analytics" element={<Navigate to="/performance" replace />} />
+            <Route path="analytics/product/:asin" element={<ProductAnalytics />} />
+            <Route path="advertising" element={<Advertising />} />
+            <Route path="advertising/campaigns/:accountId/:campaignId" element={<CampaignDetails />} />
+            <Route path="forecasts" element={<Forecasts />} />
+            <Route path="market-research" element={<MarketResearch />} />
+            <Route
+              path="brand-analysis"
+              element={
+                <ErrorBoundary>
+                  <BrandAnalysis />
+                </ErrorBoundary>
+              }
+            />
+            <Route
+              path="brand-intelligence"
+              element={
+                <ErrorBoundary>
+                  <BrandIntelligence />
+                </ErrorBoundary>
+              }
+            />
+            {/* Old Brand Pulse path redirects to the repositioned reader. */}
+            <Route path="brand-pulse" element={<Navigate to="/brand-intelligence" replace />} />
+            <Route path="catalog" element={<Catalog />} />
+            <Route path="recommendations" element={<Recommendations />} />
+            <Route path="alerts" element={<Alerts />} />
+            <Route path="settings" element={<Settings />} />
+            <Route path="docs" element={<Docs />} />
+            <Route path="docs/:slug" element={<Docs />} />
+            <Route path="*" element={<NotFound />} />
+          </Route>
 
-        <Route
-          path="*"
-          element={isAuthenticated ? <Navigate to="/" replace /> : <Navigate to="/login" replace />}
-        />
-      </Routes>
+          <Route
+            path="*"
+            element={isAuthenticated ? <Navigate to="/" replace /> : <Navigate to="/login" replace />}
+          />
+        </Routes>
+      </Suspense>
       <Toaster />
     </ErrorBoundary>
   )

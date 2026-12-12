@@ -198,7 +198,8 @@ def _make_account(account_id, *, name: str, **overrides):
 
 
 @pytest.mark.asyncio
-async def test_get_accounts_summary_includes_account_metrics(monkeypatch):
+@pytest.mark.parametrize("sales,units", [(1234.56, 78), (0.0, 0), (None, None)])
+async def test_get_accounts_summary_includes_account_metrics(monkeypatch, sales, units):
     account_id = uuid4()
     account = _make_account(account_id, name="real")
 
@@ -209,8 +210,8 @@ async def test_get_accounts_summary_includes_account_metrics(monkeypatch):
         assert account_ids == [account_id]
         return {
             account_id: {
-                "total_sales_30d": 1234.56,
-                "total_units_30d": 78,
+                "total_sales_30d": sales,
+                "total_units_30d": units,
                 "active_asins": 9,
             }
         }
@@ -224,13 +225,13 @@ async def test_get_accounts_summary_includes_account_metrics(monkeypatch):
     )
 
     assert summary.total_accounts == 1
-    assert summary.accounts[0].total_sales_30d == 1234.56
-    assert summary.accounts[0].total_units_30d == 78
+    assert summary.accounts[0].total_sales_30d == sales
+    assert summary.accounts[0].total_units_30d == units
     assert summary.accounts[0].active_asins == 9
 
 
 @pytest.mark.asyncio
-async def test_get_accounts_summary_keeps_zero_defaults_without_metrics(monkeypatch):
+async def test_get_accounts_summary_preserves_unknown_sales_without_metrics(monkeypatch):
     account_id = uuid4()
     account = _make_account(account_id, name="second account")
 
@@ -248,8 +249,8 @@ async def test_get_accounts_summary_keeps_zero_defaults_without_metrics(monkeypa
         db=FakeDb([account]),
     )
 
-    assert summary.accounts[0].total_sales_30d == 0
-    assert summary.accounts[0].total_units_30d == 0
+    assert summary.accounts[0].total_sales_30d is None
+    assert summary.accounts[0].total_units_30d is None
     assert summary.accounts[0].active_asins == 0
 
 

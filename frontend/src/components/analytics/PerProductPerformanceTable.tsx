@@ -1,6 +1,7 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
+import { QueryError } from '@/components/QueryError'
 import { useNavigate } from 'react-router-dom'
-import { useQuery, keepPreviousData } from '@tanstack/react-query'
+import { useQuery } from '@tanstack/react-query'
 import { ArrowDown, ArrowUp, ChevronLeft, ChevronRight, Loader2, Search } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
@@ -67,7 +68,6 @@ export function PerProductPerformanceTable({ dateRange, accountIds, enabled }: P
         search: search || undefined,
       }),
     enabled,
-    placeholderData: keepPreviousData,
   })
 
   const currency = query.data?.currency
@@ -85,6 +85,10 @@ export function PerProductPerformanceTable({ dateRange, accountIds, enabled }: P
   const columnCount = 8 + [showOrders, showBsr, showRating, showBuyBox, showMargin].filter(Boolean).length
   const page = Math.floor(offset / limit) + 1
   const lastPage = total === 0 ? 1 : Math.ceil(total / limit)
+
+  useEffect(() => {
+    if (query.isSuccess && page > lastPage) setOffset((lastPage - 1) * limit)
+  }, [query.isSuccess, page, lastPage, limit])
 
   const toggleSort = (key: PerProductSortKey) => {
     if (sortBy === key) {
@@ -126,8 +130,9 @@ export function PerProductPerformanceTable({ dateRange, accountIds, enabled }: P
         )}
       </CardHeader>
       <CardContent className="space-y-4">
+        {query.isError && <QueryError message={t('analytics.productsError')} retry={query.refetch} />}
         <div className="flex flex-wrap items-end gap-3">
-          <div className="flex-1 min-w-[240px] relative">
+          <div className="min-w-0 flex-auto basis-60 relative">
             <Search className="absolute left-2 top-2.5 h-4 w-4 text-muted-foreground" />
             <Input
               className="pl-8"
@@ -242,7 +247,7 @@ export function PerProductPerformanceTable({ dateRange, accountIds, enabled }: P
                   </TableCell>
                 </TableRow>
               )}
-              {!query.isLoading && items.length === 0 && (
+              {query.isSuccess && items.length === 0 && page <= lastPage && (
                 <TableRow>
                   <TableCell colSpan={columnCount} className="text-center py-8 text-muted-foreground">
                     {search
@@ -349,7 +354,7 @@ export function PerProductPerformanceTable({ dateRange, accountIds, enabled }: P
           </Table>
         </div>
 
-        <div className="flex items-center justify-between text-sm">
+        {query.isSuccess && page <= lastPage && <div className="flex flex-wrap gap-2 items-center justify-between text-sm">
           <span className="text-muted-foreground">
             {t('analytics.perProduct.showing', {
               from: total === 0 ? 0 : offset + 1,
@@ -361,6 +366,7 @@ export function PerProductPerformanceTable({ dateRange, accountIds, enabled }: P
             <Button
               variant="outline"
               size="sm"
+              aria-label={t('alerts.previousPage')}
               disabled={offset === 0 || query.isFetching}
               onClick={() => setOffset(Math.max(0, offset - limit))}
             >
@@ -372,13 +378,14 @@ export function PerProductPerformanceTable({ dateRange, accountIds, enabled }: P
             <Button
               variant="outline"
               size="sm"
+              aria-label={t('alerts.nextPage')}
               disabled={offset + limit >= total || query.isFetching}
               onClick={() => setOffset(offset + limit)}
             >
               <ChevronRight className="h-4 w-4" />
             </Button>
           </div>
-        </div>
+        </div>}
       </CardContent>
     </Card>
   )

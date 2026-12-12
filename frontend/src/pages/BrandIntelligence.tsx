@@ -126,7 +126,7 @@ export default function BrandIntelligence() {
     })
     // Refresh the history list when a new report lands.
     void queryClient.invalidateQueries({ queryKey: ['brand-intelligence-reports', effectiveAccountId] })
-  }, [report?.id, report?.status, report?.brand_label, t, toast, queryClient, effectiveAccountId])
+  }, [report, t, toast, queryClient, effectiveAccountId])
 
   const generateMutation = useMutation({
     mutationFn: () => brandIntelligenceApi.generate({ account_id: effectiveAccountId }),

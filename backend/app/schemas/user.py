@@ -23,8 +23,7 @@ class UserResponse(BaseModel):
     is_superuser: bool
     created_at: datetime
 
-    class Config:
-        from_attributes = True
+    model_config = {"from_attributes": True}
 
 
 class UserLogin(BaseModel):
@@ -47,8 +46,7 @@ class OrganizationResponse(BaseModel):
     created_at: datetime
     my_role: Optional[UserRole] = None
 
-    class Config:
-        from_attributes = True
+    model_config = {"from_attributes": True}
 
 
 class OrganizationMemberResponse(BaseModel):
@@ -58,8 +56,7 @@ class OrganizationMemberResponse(BaseModel):
     role: UserRole
     user: UserResponse
 
-    class Config:
-        from_attributes = True
+    model_config = {"from_attributes": True}
 
 
 class MemberCreate(BaseModel):

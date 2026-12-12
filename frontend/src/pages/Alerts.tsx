@@ -1,4 +1,5 @@
-import { useEffect, useState } from 'react'
+import { QueryError } from '@/components/QueryError'
+import { useEffect, useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useLocation, useNavigate } from 'react-router-dom'
 import {
@@ -755,7 +756,7 @@ function HistoryTab({
     queryFn: () => alertsApi.getAlerts(params as Parameters<typeof alertsApi.getAlerts>[0]),
   })
 
-  const alerts = alertsResponse?.items ?? []
+  const alerts = useMemo(() => alertsResponse?.items ?? [], [alertsResponse?.items])
   const unreadCount = unreadData?.count ?? 0
   const hasMore = alertsResponse?.has_more ?? false
   const total = alertsResponse?.total ?? 0
@@ -1036,7 +1037,7 @@ export default function Alerts() {
   const [highlightedAlertId, setHighlightedAlertId] = useState<string | null>(null)
   const [activeTab, setActiveTab] = useState('history')
 
-  const { data: summary, isLoading: summaryLoading } = useQuery({
+  const { data: summary, isLoading: summaryLoading, isError: summaryError, refetch: retrySummary } = useQuery({
     queryKey: ['alerts-summary'],
     queryFn: alertsApi.getSummary,
   })
@@ -1066,6 +1067,7 @@ export default function Alerts() {
         <p className="text-muted-foreground">{t('alerts.subtitle')}</p>
       </div>
 
+      {summaryError && <QueryError message={t('alerts.summaryError')} retry={retrySummary} />}
       <div className="grid gap-4 md:grid-cols-3">
         <Card className="border-border/60">
           <CardHeader className="flex flex-row items-start justify-between space-y-0 pb-3">
@@ -1074,7 +1076,7 @@ export default function Alerts() {
                 {t('alerts.summaryUnread')}
               </CardDescription>
               <CardTitle className="text-3xl font-semibold tracking-tight">
-                {summaryLoading ? '—' : formatNumber(summary?.unread_count ?? 0)}
+                {summaryLoading || summaryError || !summary ? '—' : formatNumber(summary.unread_count)}
               </CardTitle>
             </div>
             <BellRing className="h-4 w-4 text-muted-foreground" />
@@ -1091,7 +1093,7 @@ export default function Alerts() {
                 {t('alerts.summaryCritical')}
               </CardDescription>
               <CardTitle className="text-3xl font-semibold tracking-tight">
-                {summaryLoading ? '—' : formatNumber(summary?.critical_count ?? 0)}
+                {summaryLoading || summaryError || !summary ? '—' : formatNumber(summary.critical_count)}
               </CardTitle>
             </div>
             <AlertCircle className="h-4 w-4 text-muted-foreground" />
@@ -1108,13 +1110,13 @@ export default function Alerts() {
                 {t('alerts.summaryActiveRules')}
               </CardDescription>
               <CardTitle className="text-3xl font-semibold tracking-tight">
-                {summaryLoading ? '—' : formatNumber(summary?.active_rule_count ?? 0)}
+                {summaryLoading || summaryError || !summary ? '—' : formatNumber(summary.active_rule_count)}
               </CardTitle>
             </div>
             <Mail className="h-4 w-4 text-muted-foreground" />
           </CardHeader>
           <CardContent className="pt-0 text-sm text-muted-foreground">
-            {t('alerts.summaryActiveRulesDesc', { total: summary?.total_rule_count ?? 0 })}
+            {t('alerts.summaryActiveRulesDesc', { total: summary?.total_rule_count ?? '—' })}
           </CardContent>
         </Card>
       </div>
@@ -1124,13 +1126,13 @@ export default function Alerts() {
           <TabsTrigger value="history" className="gap-2">
             <span>{t('alerts.history')}</span>
             <Badge variant="secondary" className="px-2 py-0 text-[11px]">
-              {formatNumber(summary?.unread_count ?? 0)}
+              {summary && !summaryError ? formatNumber(summary.unread_count) : '—'}
             </Badge>
           </TabsTrigger>
           <TabsTrigger value="rules" className="gap-2">
             <span>{t('alerts.rules')}</span>
             <Badge variant="secondary" className="px-2 py-0 text-[11px]">
-              {formatNumber(summary?.active_rule_count ?? 0)}
+              {summary && !summaryError ? formatNumber(summary.active_rule_count) : '—'}
             </Badge>
           </TabsTrigger>
         </TabsList>

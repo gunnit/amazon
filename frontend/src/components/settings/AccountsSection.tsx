@@ -1,3 +1,4 @@
+import { QueryError } from '@/components/QueryError'
 import { useEffect, useMemo, useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
@@ -735,7 +736,7 @@ export function AccountsSection({ embedded = false }: { embedded?: boolean }) {
 
   const detailsAccount = accounts.find(account => account.id === detailsAccountId)
 
-  const { data: summary } = useQuery<AccountSummary>({
+  const { data: summary, isError: summaryError, refetch: retrySummary } = useQuery<AccountSummary>({
     queryKey: ['accounts-summary'],
     queryFn: () => accountsApi.getSummary(),
   })
@@ -864,11 +865,12 @@ export function AccountsSection({ embedded = false }: { embedded?: boolean }) {
         </Alert>
       )}
 
+      {summaryError && <QueryError message={t('accounts.summaryError')} retry={retrySummary} />}
       <div className="grid gap-3 md:grid-cols-4">
-        <Card><CardContent className="pt-5"><div className="text-2xl font-bold">{summary?.total_accounts || 0}</div><p className="text-sm text-muted-foreground">{t('accounts.totalAccounts')}</p></CardContent></Card>
+        <Card><CardContent className="pt-5"><div className="text-2xl font-bold">{summary?.total_accounts ?? accounts.length}</div><p className="text-sm text-muted-foreground">{t('accounts.totalAccounts')}</p></CardContent></Card>
         <Card><CardContent className="pt-5"><div className="text-2xl font-bold text-emerald-600">{fullConnectionCount}</div><p className="text-sm text-muted-foreground">{t('accounts.fullConnected')}</p></CardContent></Card>
         <Card><CardContent className="pt-5"><div className="text-2xl font-bold text-amber-600">{partialConnectionCount}</div><p className="text-sm text-muted-foreground">{t('accounts.partialConnected')}</p></CardContent></Card>
-        <Card><CardContent className="pt-5"><div className="text-2xl font-bold text-red-600">{summary?.error_accounts || 0}</div><p className="text-sm text-muted-foreground">{t('accounts.errors')}</p></CardContent></Card>
+        <Card><CardContent className="pt-5"><div className="text-2xl font-bold text-red-600">{summaryError ? '—' : summary?.error_accounts ?? '—'}</div><p className="text-sm text-muted-foreground">{t('accounts.errors')}</p></CardContent></Card>
       </div>
 
       <div className="flex flex-col gap-3 md:flex-row">
@@ -973,7 +975,7 @@ export function AccountsSection({ embedded = false }: { embedded?: boolean }) {
                     <TableCell><AdsStateBadge account={account} /></TableCell>
                     <TableCell className="font-mono text-xs">{account.advertising_profile_id || '-'}</TableCell>
                     <TableCell>{account.last_sync_at ? formatDate(account.last_sync_at) : t('common.never')}</TableCell>
-                    <TableCell><StatusBadge status={account.sync_status} hasWarning={!!account.sync_error_message} /></TableCell>
+                    <TableCell><StatusBadge status={account.sync_status} hasWarning={account.sync_error_kind === 'warning' || !!account.sync_error_message} /></TableCell>
                     <TableCell><BackfillBadge account={account} /></TableCell>
                     <TableCell>
                       <div className="flex justify-end gap-1" onClick={(event) => event.stopPropagation()}>
@@ -1032,7 +1034,7 @@ export function AccountsSection({ embedded = false }: { embedded?: boolean }) {
                 )}
                 <div className="flex justify-between gap-4"><span className="text-muted-foreground">{t('accounts.advertisingProfile')}</span><span className="font-mono">{detailsAccount.advertising_profile_id || '-'}</span></div>
                 <div className="flex justify-between gap-4"><span className="text-muted-foreground">{t('accounts.lastSync')}</span><span>{detailsAccount.last_sync_at ? formatDate(detailsAccount.last_sync_at) : t('common.never')}</span></div>
-                <div className="flex justify-between gap-4"><span className="text-muted-foreground">{t('accounts.syncStatus')}</span><StatusBadge status={detailsAccount.sync_status} hasWarning={!!detailsAccount.sync_error_message} /></div>
+                <div className="flex justify-between gap-4"><span className="text-muted-foreground">{t('accounts.syncStatus')}</span><StatusBadge status={detailsAccount.sync_status} hasWarning={detailsAccount.sync_error_kind === 'warning' || !!detailsAccount.sync_error_message} /></div>
                 <div className="flex justify-between gap-4"><span className="text-muted-foreground">{t('accounts.backfill.column')}</span><BackfillBadge account={detailsAccount} /></div>
                 {detailsAccount.last_backfill_range_start && detailsAccount.last_backfill_range_end && (
                   <div className="flex justify-between gap-4">

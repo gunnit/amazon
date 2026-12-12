@@ -73,6 +73,18 @@ api.interceptors.request.use((config) => {
   return config
 })
 
+async function withSessionLock<T>(task: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!navigator.locks) return task()
+  return await navigator.locks.request('inthezon-session', { signal }, task)
+}
+
+async function requestRefresh(refreshToken: string, signal?: AbortSignal): Promise<AuthTokens> {
+  const { data } = await axios.post<AuthTokens>(`${API_URL}/api/v1/auth/refresh`, {
+    refresh_token: refreshToken,
+  }, { timeout: 15000, signal })
+  return data
+}
+
 // Response interceptor for token refresh: one refresh for every request that
 // answered 401 (see tokenRefresh.ts for the rules).
 const tokenRefresher = createTokenRefresher({
@@ -88,12 +100,8 @@ const tokenRefresher = createTokenRefresher({
       localStorage.removeItem('refresh_token')
     },
   },
-  requestRefresh: async (refreshToken) => {
-    const response = await axios.post(`${API_URL}/api/v1/auth/refresh`, {
-      refresh_token: refreshToken,
-    })
-    return response.data
-  },
+  withLock: withSessionLock,
+  requestRefresh,
   redirectToLogin: () => {
     window.location.href = '/login'
   },
@@ -106,6 +114,11 @@ api.interceptors.response.use(
   (response) => response,
   async (error) => {
     const originalRequest = error.config
+
+    // Let public forms display their own errors. Redirecting here clears the form.
+    if (['/auth/login', '/auth/forgot-password', '/auth/reset-password'].includes(originalRequest?.url)) {
+      return Promise.reject(error)
+    }
 
     // 403 from HTTPBearer means no/invalid Authorization header — redirect to login
     if (error.response?.status === 403 && !originalRequest?._retry) {
@@ -156,6 +169,34 @@ export interface MemberInvite {
 
 // Auth API
 export const authApi = {
+  logout: async (): Promise<void> => {
+    // Bound the entire sign-out, including any wait for another tab to rotate.
+    const controller = new AbortController()
+    const { signal } = controller
+    const timer = setTimeout(() => controller.abort(), 5000)
+    const revoke = (access: string, refresh: string | null) =>
+      axios.post(`${API_URL}/api/v1/auth/logout`, refresh ? { refresh_token: refresh } : null, {
+        headers: { Authorization: `Bearer ${access}` }, signal,
+      })
+    try {
+      await withSessionLock(async () => {
+        const access = localStorage.getItem('access_token')
+        const refresh = localStorage.getItem('refresh_token')
+        if (!access) return
+        try {
+          await revoke(access, refresh)
+        } catch (error) {
+          if (!refresh || !axios.isAxiosError(error) || error.response?.status !== 401) throw error
+          // Expired access. Revoke the rotated pair without persisting it.
+          const tokens = await requestRefresh(refresh, signal)
+          await revoke(tokens.access_token, tokens.refresh_token)
+        }
+      }, signal)
+    } finally {
+      clearTimeout(timer)
+    }
+  },
+
   login: async (email: string, password: string): Promise<AuthTokens> => {
     const response = await api.post('/auth/login', { email, password })
     return response.data
@@ -1063,11 +1104,19 @@ export const catalogApi = {
     active_only?: boolean
     date_from?: string
     date_to?: string
-    limit?: number
     account_ids?: string[]
-  }): Promise<Product[]> => {
-    const response = await api.get('/catalog/products', { params })
-    return response.data
+  }, signal?: AbortSignal): Promise<Product[]> => {
+    // Catalog sorting, filtering, CSV export and the ASIN selectors need the
+    // complete result. The API returns a plain list, so stop on a short page.
+    const products: Product[] = []
+    const limit = 500
+    for (let offset = 0; ; offset += limit) {
+      const { data } = await api.get<Product[]>('/catalog/products', {
+        params: { ...params, limit, offset }, signal,
+      })
+      products.push(...data)
+      if (data.length < limit) return products
+    }
   },
 
   getBrands: async (params?: { account_ids?: string[] }): Promise<string[]> => {
@@ -1253,6 +1302,7 @@ export const exportsApi = {
   },
 
   exportPowerPoint: async (params: {
+    report_types?: ('sales' | 'inventory' | 'advertising')[]
     start_date: string
     end_date: string
     account_ids?: string[]

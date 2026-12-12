@@ -188,8 +188,10 @@ async def test_invalid_sales_day_gets_one_fresh_scoped_retry_without_losing_inve
     await db.refresh(account)
     assert decrypt_value(account.sp_api_refresh_token_encrypted) == "incumbent"
     if valid:
+        from app.services import extraction_runner
+
         jobs = []
-        monkeypatch.setattr("app.services.extraction_runner.initial_sync_in_thread", jobs.append)
+        monkeypatch.setattr(extraction_runner, "initial_sync_in_thread", jobs.append)
         await accounts.activate_vendor_reconnect(account.id, candidate.id, admin, org, db)
         assert jobs == [account.id] and account.seller_id == "replacement-group"
 

@@ -147,8 +147,7 @@ class AmazonAccountResponse(BaseModel):
     created_at: datetime
     updated_at: datetime
 
-    class Config:
-        from_attributes = True
+    model_config = {"from_attributes": True}
 
 
 class AccountStatusResponse(BaseModel):
@@ -174,8 +173,8 @@ class AccountStatusResponse(BaseModel):
     last_backfill_error: Optional[str] = None
     last_backfill_range_start: Optional[date] = None
     last_backfill_range_end: Optional[date] = None
-    total_sales_30d: float = 0
-    total_units_30d: int = 0
+    total_sales_30d: Optional[float] = None
+    total_units_30d: Optional[int] = None
     active_asins: int = 0
 
 

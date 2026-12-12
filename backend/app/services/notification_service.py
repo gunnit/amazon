@@ -1,5 +1,6 @@
 """Notification service for email and alerts."""
 import base64
+from html import escape
 from typing import List, Optional, Dict, Any
 import logging
 
@@ -236,14 +237,37 @@ class NotificationService:
     async def send_daily_digest(
         self,
         to_email: str,
-        kpis: Dict[str, Any],
+        kpis: List[Dict[str, Any]],
         alerts: List[Dict[str, Any]],
         from_email: Optional[str] = None,
     ) -> bool:
-        """Send daily digest email (Italian, EUR formatting)."""
+        """Render daily metrics separately for each account and report date."""
+        from app.config import settings
         from app.services.export_service import format_int_eu, format_money_eu
 
-        alert_lines = ''.join(f'<p>- {a.get("message", "")}</p>' for a in alerts[:5]) or (
+        def percent(value):
+            return f"{value:+.1f}%".replace(".", ",") if value is not None else "—"
+
+        rows = []
+        for item in kpis:
+            name = escape(item["account_name"])
+            day = item["date"].strftime("%d/%m/%Y")
+            basis = "Vendor · spedizioni" if item["vendor"] else "Seller · ordini"
+            amount = (escape(format_money_eu(item["revenue"], item["currency"]))
+                      if item["revenue"] is not None and item["currency"] else "—")
+            units = format_int_eu(item["units"]) if item["units"] is not None else "—"
+            rows.append(f"""
+                <tr><th colspan="3" style="padding: 10px; text-align: left; background-color: #edf2fa;">
+                    {name} · {day} · {basis}</th></tr>
+                <tr><td style="padding: 10px;">Fatturato</td>
+                    <td style="padding: 10px; text-align: right;">{amount}</td>
+                    <td style="padding: 10px; text-align: right;">{percent(item['revenue_change'])}</td></tr>
+                <tr><td style="padding: 10px;">Unità vendute</td>
+                    <td style="padding: 10px; text-align: right;">{units}</td>
+                    <td style="padding: 10px; text-align: right;">{percent(item['units_change'])}</td></tr>
+            """)
+
+        alert_lines = ''.join(f'<p>- {escape(str(a.get("message", "")))}</p>' for a in alerts[:5]) or (
             '<p>Nessun avviso nelle ultime 24 ore.</p>'
         )
         html_content = f"""
@@ -258,24 +282,17 @@ class NotificationService:
                     <th style="padding: 10px; text-align: right;">Valore</th>
                     <th style="padding: 10px; text-align: right;">Variazione</th>
                 </tr>
-                <tr>
-                    <td style="padding: 10px; border-bottom: 1px solid #ddd;">Fatturato</td>
-                    <td style="padding: 10px; text-align: right;">{format_money_eu(float(kpis.get('revenue', 0) or 0))}</td>
-                    <td style="padding: 10px; text-align: right;">{kpis.get('revenue_change', 0):+.1f}%</td>
-                </tr>
-                <tr>
-                    <td style="padding: 10px; border-bottom: 1px solid #ddd;">Unità vendute</td>
-                    <td style="padding: 10px; text-align: right;">{format_int_eu(float(kpis.get('units', 0) or 0))}</td>
-                    <td style="padding: 10px; text-align: right;">{kpis.get('units_change', 0):+.1f}%</td>
-                </tr>
+                {''.join(rows)}
             </table>
+            <p>La variazione confronta la data indicata con il giorno precedente.
+            Un trattino indica un dato mancante o un confronto non disponibile.</p>
 
             <h2>Avvisi ({len(alerts)})</h2>
             {alert_lines}
 
             <hr>
             <p style="color: #666; font-size: 12px;">
-                Tutti i dettagli nella tua <a href="https://inthezon-frontend.onrender.com">dashboard Inthezon</a>
+                Tutti i dettagli nella tua <a href="{escape(settings.APP_FRONTEND_URL)}">dashboard Inthezon</a>
             </p>
         </body>
         </html>

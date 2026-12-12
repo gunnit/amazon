@@ -14,6 +14,7 @@ from app.models.sales_data import SalesData
 from app.models.vendor_sales_report import RETURN_EVIDENCE_STATUSES, VendorSalesReportRequest as Receipt
 from app.services.data_extraction import DAILY_TOTAL_ASIN
 from app.services.product_scope import has_product_scope, product_scope_conditions
+from app.services.seller_product_reports import current_seller_day
 
 
 @dataclass
@@ -221,7 +222,7 @@ async def _add_unit_denominators(db, result, accounts, selected, scope, brand, c
     sales_parts = defaultdict(dict)
     markers = {}
     sales = select(SalesData.account_id, SalesData.date, SalesData.asin, SalesData.shipped_units,
-                   SalesData.units_ordered, SalesData.asin_report_at).where(
+                   SalesData.units_ordered, case((current_seller_day(SalesData), SalesData.asin_report_at))).where(
                        SalesData.account_id.in_(accounts), *_between(SalesData.date, start_date, end_date),
                        or_(SalesData.asin == DAILY_TOTAL_ASIN, and_(*_asin_selection(
                            SalesData.account_id, SalesData.asin, product_scope, brand, category))))

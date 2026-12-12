@@ -280,8 +280,8 @@ export interface AccountStatus {
   last_sync_heartbeat_at?: string | null
   sync_error_code?: string | null
   sync_error_kind?: string | null
-  total_sales_30d: number
-  total_units_30d: number
+  total_sales_30d: number | null
+  total_units_30d: number | null
   active_asins: number
 }
 
@@ -575,6 +575,8 @@ export interface ProductTrendTimeseriesPoint {
 }
 
 export interface ProductTrendItem {
+  observed_window_days?: number
+  currency?: string
   asin: string
   account_id: string | null
   title: string | null
@@ -617,6 +619,8 @@ export interface ProductTrendClassCounts {
 }
 
 export interface ProductTrendSummary {
+  incomplete_products?: number
+  mixed_currency_products?: number
   eligible_products: number
   rising_count: number
   declining_count: number

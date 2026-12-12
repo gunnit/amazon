@@ -138,7 +138,8 @@ def _resolve_optional_date_range(
 ) -> tuple[Optional[date], Optional[date]]:
     """Default an empty date range to the last 30 days while allowing partial bounds."""
     if date_from is None and date_to is None:
-        return date.today() - timedelta(days=30), date.today()
+        today = date.today()
+        return today - timedelta(days=29), today
     return date_from, date_to
 
 
@@ -604,8 +605,8 @@ async def get_dashboard_kpis(
     current_user: CurrentUser,
     organization: CurrentOrganization,
     db: DbSession,
-    start_date: date = Query(default=date.today() - timedelta(days=30)),
-    end_date: date = Query(default=date.today()),
+    start_date: date = Query(default_factory=lambda: date.today() - timedelta(days=29)),
+    end_date: date = Query(default_factory=lambda: date.today()),
     account_ids: Optional[List[UUID]] = Query(default=None),
     brand: Optional[str] = Query(default=None),
     category: Optional[str] = Query(default=None),
@@ -772,8 +773,8 @@ async def get_ads_vs_organic(
     db: DbSession,
     account_id: Optional[UUID] = Query(default=None),
     account_ids: Optional[List[UUID]] = Query(default=None),
-    date_from: date = Query(default=date.today() - timedelta(days=30)),
-    date_to: date = Query(default=date.today()),
+    date_from: date = Query(default_factory=lambda: date.today() - timedelta(days=29)),
+    date_to: date = Query(default_factory=lambda: date.today()),
     group_by: str = Query(default="day", pattern="^(day|week|month)$"),
     asin: Optional[str] = Query(default=None),
     language: str = Query(default="it", pattern="^(en|it)$"),
@@ -803,8 +804,8 @@ async def get_trends(
     organization: CurrentOrganization,
     db: DbSession,
     metrics: List[str] = Query(default=["revenue", "units"]),
-    start_date: date = Query(default=date.today() - timedelta(days=30)),
-    end_date: date = Query(default=date.today()),
+    start_date: date = Query(default_factory=lambda: date.today() - timedelta(days=29)),
+    end_date: date = Query(default_factory=lambda: date.today()),
     account_ids: Optional[List[UUID]] = Query(default=None),
     brand: Optional[str] = Query(default=None),
     category: Optional[str] = Query(default=None),
@@ -1091,8 +1092,8 @@ async def get_top_performers(
     current_user: CurrentUser,
     organization: CurrentOrganization,
     db: DbSession,
-    start_date: date = Query(default=date.today() - timedelta(days=30)),
-    end_date: date = Query(default=date.today()),
+    start_date: date = Query(default_factory=lambda: date.today() - timedelta(days=29)),
+    end_date: date = Query(default_factory=lambda: date.today()),
     account_ids: Optional[List[UUID]] = Query(default=None),
     limit: int = Query(default=10, le=50),
 ):
@@ -1125,8 +1126,8 @@ async def get_per_product_performance(
     current_user: CurrentUser,
     organization: CurrentOrganization,
     db: DbSession,
-    start_date: date = Query(default=date.today() - timedelta(days=30)),
-    end_date: date = Query(default=date.today()),
+    start_date: date = Query(default_factory=lambda: date.today() - timedelta(days=29)),
+    end_date: date = Query(default_factory=lambda: date.today()),
     account_ids: Optional[List[UUID]] = Query(default=None),
     offset: int = Query(default=0, ge=0),
     limit: int = Query(default=50, ge=1, le=500),
@@ -1150,7 +1151,7 @@ async def _product_performance_page(db, organization_id, start_date, end_date, a
                                     offset, limit, sort_by, sort_dir, search, asin):
     from app.models.amazon_account import AccountType
     from app.services.catalog_service import _CURRENCY_BY_MARKETPLACE
-    from app.services.seller_product_reports import exact_seller_periods, seller_period_products
+    from app.services.seller_product_reports import current_seller_day, exact_seller_periods, seller_period_products
 
     await _validate_account_ids(db, organization_id, account_ids)
     asin = _normalize_optional_asin(asin)
@@ -1176,7 +1177,7 @@ async def _product_performance_page(db, organization_id, start_date, end_date, a
     published_days = select(SalesData.account_id, SalesData.date).where(
         SalesData.account_id.in_(seller_ids), SalesData.date.between(start_date, end_date),
         SalesData.account_id.not_in(exact_accounts),
-        SalesData.asin == DAILY_TOTAL_ASIN, SalesData.asin_report_at.is_not(None),
+        SalesData.asin == DAILY_TOTAL_ASIN, current_seller_day(SalesData),
     ).subquery()
     reported_days, last_report_date = (await db.execute(
         select(func.count(), func.max(published_days.c.date)).select_from(published_days)
@@ -1466,8 +1467,8 @@ async def get_product_trends(
     current_user: CurrentUser,
     organization: CurrentOrganization,
     db: DbSession,
-    start_date: date = Query(default=date.today() - timedelta(days=30)),
-    end_date: date = Query(default=date.today()),
+    start_date: date = Query(default_factory=lambda: date.today() - timedelta(days=29)),
+    end_date: date = Query(default_factory=lambda: date.today()),
     account_id: Optional[UUID] = Query(default=None),
     account_ids: Optional[List[UUID]] = Query(default=None),
     asin: Optional[str] = Query(default=None),
@@ -1535,8 +1536,8 @@ async def get_product_trend_insights(
     current_user: CurrentUser,
     organization: CurrentOrganization,
     db: DbSession,
-    start_date: date = Query(default=date.today() - timedelta(days=30)),
-    end_date: date = Query(default=date.today()),
+    start_date: date = Query(default_factory=lambda: date.today() - timedelta(days=29)),
+    end_date: date = Query(default_factory=lambda: date.today()),
     account_id: Optional[UUID] = Query(default=None),
     account_ids: Optional[List[UUID]] = Query(default=None),
     asin: Optional[str] = Query(default=None),
@@ -1618,8 +1619,8 @@ async def get_orders_by_hour(
     current_user: CurrentUser,
     organization: CurrentOrganization,
     db: DbSession,
-    start_date: date = Query(default=date.today() - timedelta(days=30)),
-    end_date: date = Query(default=date.today()),
+    start_date: date = Query(default_factory=lambda: date.today() - timedelta(days=29)),
+    end_date: date = Query(default_factory=lambda: date.today()),
     account_ids: Optional[List[UUID]] = Query(default=None),
     max_pages_per_account: int = Query(default=10, ge=1, le=50),
 ):
@@ -1751,8 +1752,8 @@ async def get_advertising_insights(
     current_user: CurrentUser,
     organization: CurrentOrganization,
     db: DbSession,
-    start_date: date = Query(default=date.today() - timedelta(days=30)),
-    end_date: date = Query(default=date.today()),
+    start_date: date = Query(default_factory=lambda: date.today() - timedelta(days=29)),
+    end_date: date = Query(default_factory=lambda: date.today()),
     account_ids: Optional[List[UUID]] = Query(default=None),
 ):
     """Get advertising performance insights."""

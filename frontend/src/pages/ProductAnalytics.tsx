@@ -26,6 +26,7 @@ import { FilterBar, DateRangeFilter, AccountFilter } from '@/components/filters'
 import { useFilterStore, getFilterDateRange } from '@/store/filterStore'
 import { useTranslation } from '@/i18n'
 import { ReturnsCoverageNote } from '@/components/analytics/ReturnsCoverageNote'
+import { ObservedDays, TrendCoverage } from '@/components/analytics/TrendCoverage'
 import ProductTrendBadge from '@/components/analytics/ProductTrendBadge'
 import { SellerReportCoverage } from '@/components/analytics/SellerReportCoverage'
 import ProductTrendSparkline from '@/components/analytics/ProductTrendSparkline'
@@ -126,7 +127,7 @@ export default function ProductAnalytics() {
   })
 
   const trendProduct = trendsData?.products?.[0] ?? null
-  const trendWindowDays = trendsData?.comparison_window_days ?? 7
+  const trendWindowDays = trendsData?.comparison_window_days ?? 0
 
   const { data: insightsData, isFetching: insightsFetching } = useQuery({
     queryKey: ['product-trend-insights-single', asin, dateRange, accountIds, language],
@@ -279,6 +280,8 @@ export default function ProductAnalytics() {
                   {trendProduct && <ProductTrendBadge trendClass={trendProduct.trend_class} />}
                 </div>
 
+                <TrendCoverage data={trendsData} />
+                {trendProduct && <ObservedDays product={trendProduct} />}
                 {trendsLoading ? (
                   <div className="flex min-h-[140px] items-center justify-center">
                     <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" />
@@ -302,13 +305,13 @@ export default function ProductAnalytics() {
                       <div className="rounded-lg border p-3">
                         <p className="text-xs text-muted-foreground">{t('analytics.current7DaySales', { n: trendWindowDays })}</p>
                         <p className="mt-2 text-xl font-semibold tabular-nums">
-                          {formatAmount(trendProduct.current_revenue)}
+                          {trendProduct.currency ? formatCurrency(trendProduct.current_revenue, trendProduct.currency) : '—'}
                         </p>
                       </div>
                       <div className="rounded-lg border p-3">
                         <p className="text-xs text-muted-foreground">{t('analytics.previous7DaySales', { n: trendWindowDays })}</p>
                         <p className="mt-2 text-xl font-semibold tabular-nums">
-                          {formatAmount(trendProduct.previous_revenue)}
+                          {trendProduct.currency ? formatCurrency(trendProduct.previous_revenue, trendProduct.currency) : '—'}
                         </p>
                       </div>
                     </div>
@@ -317,6 +320,7 @@ export default function ProductAnalytics() {
                         <div className="h-32 rounded-lg border p-3">
                           <ProductTrendSparkline
                             data={trendProduct.recent_sales}
+                            currency={trendProduct.currency}
                             trendClass={trendProduct.trend_class}
                             metric="revenue"
                             height={104}
