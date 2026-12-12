@@ -5,7 +5,7 @@ import sys
 import types
 from types import SimpleNamespace
 from uuid import uuid4
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -195,6 +195,89 @@ async def test_inventory_retries_the_view_allowed_by_vendor_central(monkeypatch)
     monkeypatch.setattr(service, "_create_sp_api_client", lambda *args: client)
     await service.sync_vendor_inventory(SimpleNamespace(id=uuid4(), account_name="Vendor IT"))
     assert views == ["MANUFACTURING", "SOURCING"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("view", ["MANUFACTURING", "SOURCING"])
+@pytest.mark.parametrize("outcome", [
+    "success", "pending", "empty", "wrong_week", "bad_total", "unreported", "failed", "stale_grant",
+])
+async def test_inventory_timeout_retries_one_scoped_request_and_preserves_warning(monkeypatch, view, outcome):
+    from app.services import vendor_sales_receipts
+
+    module = DATA_EXTRACTION_MODULE
+    service = module.DataExtractionService(FakeDb())
+    account = SimpleNamespace(id=uuid4(), account_name="Vendor IT", marketplace_id="market")
+    client = Mock()
+    client.marketplace.marketplace_id = account.marketplace_id
+    monkeypatch.setattr(service, "_create_sp_api_client", lambda *_: client)
+    service._upsert_inventory_record = AsyncMock()
+    sleep = AsyncMock()
+    monkeypatch.setattr(module.asyncio, "sleep", sleep)
+    grant = AsyncMock()
+    monkeypatch.setattr(vendor_sales_receipts, "lock_current_vendor_grant", grant)
+    original = module.AmazonAPIError("Initial inventory timeout", error_code="REPORT_TIMEOUT")
+    unsupported = module.AmazonAPIError(
+        "distributorView parameter contains an invalid value. Valid values are SOURCING", error_code="REPORT_FATAL",
+    )
+    client.get_vendor_inventory_report.side_effect = [unsupported, original] if view == "SOURCING" else [original]
+    client.request_vendor_inventory_report.return_value = "fresh"
+    first, last = module.vendor_inventory_week(date.today())
+    total = {"startDate": str(first), "endDate": str(last), "sellableOnHandInventoryUnits": 0}
+    row = dict(total, asin="B001VEND")
+    if outcome == "wrong_week":
+        row["startDate"] = "1900-01-01"
+    elif outcome == "bad_total":
+        row["sellableOnHandInventoryUnits"] = 4
+    elif outcome == "unreported":
+        row["sellableOnHandInventoryUnits"] = None
+    elif outcome == "stale_grant":
+        grant.side_effect = module.AmazonAPIError("Grant changed", error_code="VENDOR_MARKETPLACE_MISMATCH")
+    document = {"inventoryAggregate": [total], "inventoryByAsin": [] if outcome == "empty" else [row]}
+    if outcome == "failed":
+        client.check_vendor_inventory_report.side_effect = module.AmazonAPIError("Rejected", error_code="REPORT_FATAL")
+    elif outcome == "pending":
+        client.check_vendor_inventory_report.return_value = None
+    else:
+        client.check_vendor_inventory_report.side_effect = [None, (document, object())]
+
+    if outcome == "success":
+        assert await service.sync_vendor_inventory(account) == 1
+        values = service._upsert_inventory_record.await_args.args[0]
+        assert values["snapshot_date"] == last
+        assert values["afn_fulfillable_quantity"] == 0
+    else:
+        with pytest.raises(module.AmazonAPIError) as error:
+            await service.sync_vendor_inventory(account)
+        if outcome == "stale_grant":
+            assert error.value.error_code == "VENDOR_MARKETPLACE_MISMATCH"
+        else:
+            assert error.value is original
+        service._upsert_inventory_record.assert_not_awaited()
+    assert grant.await_count == int(outcome in {"success", "stale_grant"})
+    assert client.get_vendor_inventory_report.call_count == (2 if view == "SOURCING" else 1)
+    client.request_vendor_inventory_report.assert_called_once_with(first, last, view)
+    assert all(call.args == ("fresh", first, last, view) for call in client.check_vendor_inventory_report.call_args_list)
+    assert client.check_vendor_inventory_report.call_count == sleep.await_count
+    if outcome == "pending":
+        assert sum(call.args[0] for call in sleep.await_args_list) == 75
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", ["REPORT_FATAL", "THROTTLED", "REPORT_TIMEOUT"])
+async def test_no_inventory_retry_on_other_errors_or_mismatched_market(monkeypatch, code):
+    module = DATA_EXTRACTION_MODULE
+    service = module.DataExtractionService(FakeDb())
+    account = SimpleNamespace(id=uuid4(), marketplace_id="market")
+    client = Mock()
+    client.marketplace.marketplace_id = "other" if code == "REPORT_TIMEOUT" else "market"
+    original = module.AmazonAPIError("Inventory unavailable", error_code=code)
+    client.get_vendor_inventory_report.side_effect = original
+    monkeypatch.setattr(service, "_create_sp_api_client", lambda *_: client)
+    with pytest.raises(module.AmazonAPIError) as error:
+        await service.sync_vendor_inventory(account)
+    assert error.value is original
+    client.request_vendor_inventory_report.assert_not_called()
 
 
 @pytest.mark.asyncio
