@@ -7,6 +7,7 @@ import {
   YAxis,
   CartesianGrid,
   Tooltip,
+  type TooltipProps,
   ResponsiveContainer,
   Area,
   ComposedChart,
@@ -522,11 +523,13 @@ export default function Forecasts() {
 
   // Follow the global account switcher so the page never shows another
   // account's forecasts under the selected one.
+  const globalAccount = globalAccountIds[0]
   useEffect(() => {
-    if (globalAccountIds.length > 0 && globalAccountIds[0] !== selectedAccount) {
-      setSelectedAccount(globalAccountIds[0])
-    }
-  }, [globalAccountIds])
+    if (!globalAccount) return
+    setSelectedAccount(globalAccount)
+    setSelectedAsin(ALL_ASINS_VALUE)
+    setPastedAsin('')
+  }, [globalAccount])
 
   const { data: forecasts, isLoading } = useQuery<Forecast[]>({
     queryKey: ['forecasts', globalAccountIds],
@@ -678,13 +681,13 @@ export default function Forecasts() {
   }, [latestForecast])
 
   // Custom tooltip component
-  const CustomTooltip = ({ active, payload, label }: any) => {
+  const CustomTooltip = ({ active, payload, label }: TooltipProps<number, string>) => {
     if (!active || !payload?.length) return null
 
-    const histVal = payload.find((p: any) => p.dataKey === 'historical_value')?.value
-    const predVal = payload.find((p: any) => p.dataKey === 'predicted_value')?.value
-    const upperVal = payload.find((p: any) => p.dataKey === 'ci_range')
-    const lowerBound = payload.find((p: any) => p.dataKey === 'ci_base')?.value
+    const histVal = payload.find((p) => p.dataKey === 'historical_value')?.value
+    const predVal = payload.find((p) => p.dataKey === 'predicted_value')?.value
+    const upperVal = payload.find((p) => p.dataKey === 'ci_range')
+    const lowerBound = payload.find((p) => p.dataKey === 'ci_base')?.value
 
     return (
       <div className="rounded-lg border bg-background p-3 shadow-md">

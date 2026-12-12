@@ -33,7 +33,6 @@ export class ErrorBoundary extends Component<Props, State> {
   componentDidCatch(error: Error, info: ErrorInfo) {
     this.setState({ info })
     // Surface to the dev console as well — the inline UI may be scrolled away.
-    // eslint-disable-next-line no-console
     console.error('[ErrorBoundary]', error, info)
   }
 

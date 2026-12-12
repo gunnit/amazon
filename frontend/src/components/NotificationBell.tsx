@@ -139,10 +139,9 @@ export function NotificationBell() {
   })
 
   const count = unreadData?.count ?? 0
-  const recentAlerts = recentAlertsResponse?.items ?? []
   const prioritizedAlerts = useMemo(
-    () => sortAlertsByPriority(recentAlerts).slice(0, 6),
-    [recentAlerts]
+    () => sortAlertsByPriority(recentAlertsResponse?.items ?? []).slice(0, 6),
+    [recentAlertsResponse?.items]
   )
 
   const handleOpenAlert = (alert: Alert) => {

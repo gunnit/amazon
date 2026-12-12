@@ -87,9 +87,7 @@ test.describe('Dashboard Validation', () => {
     const dashboardTitle = page.getByRole('heading', { level: 1 });
     await expect(dashboardTitle).toBeVisible();
 
-    // Check KPI cards are present - look for the card structure
-    // Total Revenue card
-    const kpiCards = page.locator('[class*="Card"]').filter({ has: page.locator('text=/REVENUE|ORDERS|UNITS|Revenue|Orders|Units/i') });
+    await expect(page.getByText(/^(Total Revenue|Fatturato totale)$/i).first()).toBeVisible();
 
     // Take screenshot of the full dashboard
     await page.screenshot({ path: 'tests/screenshots/02-dashboard-kpis.png', fullPage: true });
@@ -107,15 +105,10 @@ test.describe('Dashboard Validation', () => {
     await page.waitForSelector('[class*="animate-spin"]', { state: 'detached', timeout: 15000 }).catch(() => {});
     await page.waitForTimeout(2000);
 
-    // The Dashboard should have KPI sections for Total Revenue, Total Orders, Units Sold
-    // Check for the card titles (they are uppercase per the component)
-    const pageContent = await page.textContent('body');
-
-    // Verify the KPI labels exist somewhere on the page (they may be translated)
-    // Check for monetary format or number format
-    const cards = page.locator('.grid > div').filter({
-      has: page.locator('[class*="CardHeader"]'),
-    });
+    // Both supported locales expose the same three KPI cards.
+    for (const label of [/^(Total Revenue|Fatturato totale)$/i, /^(Total Orders|Ordini totali)$/i, /^(Units Sold|Unità vendute)$/i]) {
+      await expect(page.getByText(label).first()).toBeVisible();
+    }
 
     // Screenshot the KPI section
     const kpiGrid = page.locator('.grid.gap-4').first();
@@ -123,8 +116,6 @@ test.describe('Dashboard Validation', () => {
       await kpiGrid.screenshot({ path: 'tests/screenshots/03-kpi-grid.png' });
     }
 
-    // Check that we have the expected card count (Revenue spans 2 cols, then Orders, Units = 3 cards visible)
-    // With the grid layout, there should be 4 grid items, but the revenue card spans 2
     await page.screenshot({ path: 'tests/screenshots/03-dashboard-full.png', fullPage: true });
   });
 
