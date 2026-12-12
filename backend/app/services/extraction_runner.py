@@ -866,7 +866,39 @@ def _missing_date_windows(
     return windows
 
 
-async def _vendor_gap_windows(db, account, existing, start, end):
+def _anchored_vendor_windows(first, last, shipments, existing, blocked, recent):
+    """Include a known shipment when Amazon returned an empty sparse interval."""
+    from app.services.data_extraction import VENDOR_DAY_WINDOW_MAX_DAYS
+
+    reach = timedelta(days=VENDOR_DAY_WINDOW_MAX_DAYS - 1)
+    one = timedelta(days=1)
+    before = max((d for d in shipments if first - reach <= d < first), default=None)
+    after = min((d for d in shipments if last < d <= last + reach), default=None)
+    # At most one attempt from either side. Use the closest shipment first
+    # so a single request can cover as many missing dates as possible.
+    anchors = [day for day in (after, before) if day is not None]
+    for day in sorted(anchors, key=lambda d: min(abs(first - d), abs(last - d))):
+        if first > last:
+            break
+        if day < first:
+            left, right = day, min(last, day + reach)
+        else:
+            left, right = max(first, day - reach), day
+        days = {left + timedelta(days=n) for n in range((right - left).days + 1)}
+        if (left, right) in recent or days & blocked:
+            continue
+        # Do not bridge another gap, even if a shipment is nearby.
+        if any(not first <= d <= last for d in days - existing):
+            continue
+        blocked.update(days)
+        yield left, right
+        if day < first:
+            first = right + one
+        else:
+            last = left - one
+
+
+async def _vendor_gap_windows(db, account, existing, shipments, start, end):
     """Leave pending reports to receipt recovery and pace repeat requests for the same gap."""
     from app.models.vendor_sales_report import PENDING_SALES_STATUSES, VendorSalesReportRequest as Receipt
     from app.services.data_extraction import VENDOR_DAY_WINDOW_MAX_DAYS
@@ -882,21 +914,32 @@ async def _vendor_gap_windows(db, account, existing, start, end):
     ))
     covered = set(existing)
     deferred = set()
+    incomplete = set()
+    recent = set()
+    blocked = set()
     for first, last, status, code in receipts.all():
+        recent.add((first, last))
         if status in PENDING_SALES_STATUSES:
             day = max(first, start)
             while day <= min(end, last):
                 covered.add(day)
+                blocked.add(day)
                 day += timedelta(days=1)
         elif code != "VENDOR_SOURCING_ONLY" and (status == "failed" or code == "VENDOR_SALES_INCOMPLETE"):
             # A larger partial report may still be repaired by a narrower request.
             deferred.add((first, last))
+            if code == "VENDOR_SALES_INCOMPLETE":
+                incomplete.add((first, last))
 
     windows = []
     for first, last in _missing_date_windows(covered, start, end):
         while last >= first:
             left = max(first, last - timedelta(days=VENDOR_DAY_WINDOW_MAX_DAYS - 1))
-            if (left, last) not in deferred:
+            if (left, last) in incomplete:
+                # Only bridge observed days. Other gaps get their own quota
+                # and no request crosses a pending or already planned window.
+                windows.extend(_anchored_vendor_windows(left, last, shipments, existing, blocked, recent))
+            elif (left, last) not in deferred:
                 windows.append((left, last))
             last = left - timedelta(days=1)
     return windows
@@ -949,12 +992,17 @@ async def _repair_sales_gaps_one(account_id: UUID, session_factory) -> int:
         if is_vendor:
             # A MANUFACTURING total says nothing about SOURCING shipments.
             # Amazon's explicit zero is a complete observation.
-            observed = observed.where(SalesData.shipped_revenue.is_not(None), SalesData.shipped_units.is_not(None))
-        rows = await db.execute(observed)
-        existing = {row[0] for row in rows.all()}
+            observed = observed.add_columns(SalesData.shipped_units > 0).where(
+                SalesData.shipped_revenue.is_not(None), SalesData.shipped_units.is_not(None),
+            )
+        rows = (await db.execute(observed)).all()
+        existing = {row[0] for row in rows}
 
-        windows = (await _vendor_gap_windows(db, account, existing, start, end)
-                   if is_vendor else _missing_date_windows(existing, start, end))
+        if is_vendor:
+            shipments = {day for day, positive in rows if positive and start <= day <= end}
+            windows = await _vendor_gap_windows(db, account, existing, shipments, start, end)
+        else:
+            windows = _missing_date_windows(existing, start, end)
         if not windows:
             return 0
         if len(windows) > SALES_GAP_MAX_WINDOWS_PER_ACCOUNT:

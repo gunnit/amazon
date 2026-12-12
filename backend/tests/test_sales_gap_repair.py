@@ -77,11 +77,11 @@ class FakeRepairDb:
     """Answers `_repair_sales_gaps_one`'s queries in order: account lookup,
     earliest sentinel date, then existing sentinel dates."""
 
-    def __init__(self, account, earliest, existing, receipts=()):
+    def __init__(self, account, earliest, existing, receipts=(), shipments=()):
         self._results = [
             FakeResult(account),
             FakeResult(earliest),
-            FakeResult([(d,) for d in sorted(existing)]),
+            FakeResult([(d, d in shipments) for d in sorted(existing)]),
             FakeResult(receipts),
         ]
         self.commits = 0
@@ -216,6 +216,56 @@ async def test_vendor_gap_budget_counts_real_report_windows(fake_service):
     assert fake_service.calls == [
         ("vendor", end - timedelta(days=15 * idx + 14), end - timedelta(days=15 * idx))
         for idx in range(SALES_GAP_MAX_WINDOWS_PER_ACCOUNT)
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["prior", "both", "later", "none", "far", "pending", "duplicate", "fatal", "bounds"])
+async def test_sparse_vendor_gap_uses_only_proven_nearby_shipments(fake_service, case):
+    # Analogous to Apr 14–28, where Apr 9–23 yields explicit totals from Amazon.
+    end = date.today() - timedelta(days=VENDOR_REPORT_LAG_DAYS)
+    last = end - timedelta(days=6)
+    first = last - timedelta(days=14)
+    anchor = first - timedelta(days=5)
+    later = last + timedelta(days=5)
+    earliest = first - timedelta(days=18)
+    existing = {end - timedelta(days=n) for n in range((end - earliest).days + 1)}
+    existing -= {first + timedelta(days=n) for n in range(15)}
+    code = "REPORT_FATAL" if case == "fatal" else "VENDOR_SALES_INCOMPLETE"
+    receipts = [(first, last, "failed", code)]
+    shipments = {
+        "both": {anchor, later}, "none": set(), "later": {later},
+        "far": {first - timedelta(days=15)},
+    }.get(case, {anchor})
+    if case == "pending":
+        receipts.append((anchor, first - timedelta(days=1), "pending", None))
+    if case == "duplicate":
+        receipts.append((anchor, anchor + timedelta(days=14), "completed", "VENDOR_SALES_INCOMPLETE"))
+    if case == "bounds":
+        shipments = {earliest - timedelta(days=1), end + timedelta(days=1)}
+        existing.update(shipments)
+    db = FakeRepairDb(_account(AccountType.VENDOR), earliest, existing, receipts, shipments)
+    await _repair_sales_gaps_one(uuid4(), _session_factory(db))
+    expected = []
+    if case in {"both", "later"}:
+        expected.append(("vendor", later - timedelta(days=14), later))
+    if case in {"both", "prior"}:
+        expected.append(("vendor", anchor, anchor + timedelta(days=9 if case == "both" else 14)))
+    assert fake_service.calls == expected
+
+
+@pytest.mark.asyncio
+async def test_anchored_vendor_requests_share_five_window_budget(fake_service):
+    end = date.today() - timedelta(days=VENDOR_REPORT_LAG_DAYS)
+    earliest = end - timedelta(days=99)
+    gaps = [end - timedelta(days=15 * n) for n in range(7)]
+    existing = {end - timedelta(days=n) for n in range(100)} - set(gaps)
+    receipts = [(day, day, "completed", "VENDOR_SALES_INCOMPLETE") for day in gaps]
+    anchors = {day - timedelta(days=1) for day in gaps}
+    db = FakeRepairDb(_account(AccountType.VENDOR), earliest, existing, receipts, anchors)
+    await _repair_sales_gaps_one(uuid4(), _session_factory(db))
+    assert fake_service.calls == [
+        ("vendor", day - timedelta(days=1), day) for day in gaps[:SALES_GAP_MAX_WINDOWS_PER_ACCOUNT]
     ]
 
 
