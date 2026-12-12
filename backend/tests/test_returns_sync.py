@@ -99,7 +99,7 @@ class FakeSyncDb(FakeDb):
         self.account = account
         self.execute_calls = 0
 
-    async def execute(self, _query):
+    async def execute(self, _query, **_kwargs):
         self.execute_calls += 1
         return FakeLookupResult(self.account)
 
@@ -254,7 +254,7 @@ async def test_sync_account_continues_when_inventory_step_fails(monkeypatch):
         def where(self, *_args, **_kwargs):
             return self
 
-        def with_for_update(self):
+        def with_for_update(self, **_kwargs):
             return self
 
         def execution_options(self, **_kwargs):
@@ -361,7 +361,7 @@ async def test_sync_account_allows_ads_only_accounts(monkeypatch):
         def where(self, *_args, **_kwargs):
             return self
 
-        def with_for_update(self):
+        def with_for_update(self, **_kwargs):
             return self
 
         def execution_options(self, **_kwargs):

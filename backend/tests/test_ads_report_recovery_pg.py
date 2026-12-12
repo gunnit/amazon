@@ -3,6 +3,8 @@ import asyncio
 import os
 from datetime import date, timedelta
 from decimal import Decimal
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
@@ -14,10 +16,10 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.config import settings
 from app.core.exceptions import AmazonAPIError
-from app.models.advertising import AdvertisingCampaign, AdvertisingMetrics, AdvertisingMetricsByAsin
+from app.models.advertising import AdvertisingCampaign, AdvertisingMetrics, AdvertisingMetricsByAsin, AdvertisingReportRequest
 from app.models.amazon_account import AccountType, AmazonAccount
 from app.models.user import Organization
-from app.services.data_extraction import DataExtractionService
+from app.services.data_extraction import ADS_REPORTS_BY_PRODUCT, DataExtractionService
 
 pytestmark = [
     pytest.mark.asyncio,
@@ -160,6 +162,42 @@ async def test_two_workers_submit_and_consume_a_report_once(accounts):
     )
     assert sorted(imported) == [0, 1]
     assert await costs(sessions, account) == {day: Decimal("8")}
+
+
+@pytest.mark.parametrize("ads_only", [False, True])
+async def test_seller_sync_keeps_independent_ads_receipts_without_blocking_itself(accounts, ads_only):
+    """Run the actual sync, including the account claim, journal, FK and campaign lock."""
+    sessions, (account_id, _) = accounts
+    provider = AmazonReports()
+    provider.list_campaigns = lambda _: [{"campaignId": "123", "name": "Test"}]
+
+    def sp_client(*args):
+        if ads_only:
+            raise AmazonAPIError("Ads only", error_code="MISSING_CREDENTIALS")
+        return SimpleNamespace(smoke_test=lambda: None, resolve_seller_id=lambda: "TEST")
+
+    async with sessions() as db:
+        # Warm the compiled cache with the stronger lock, as another operation can do.
+        await db.execute(select(AmazonAccount).where(AmazonAccount.id == account_id).with_for_update())
+        await db.rollback()
+        service = DataExtractionService(db)
+        service._create_sp_api_client = sp_client
+        service._create_advertising_api_client = lambda a, _: (provider, a.advertising_profile_id)
+        for operation in ("sync_sales_data", "sync_inventory", "sync_orders", "sync_returns", "sync_products"):
+            setattr(service, operation, AsyncMock(return_value=0))
+        result = await asyncio.wait_for(service.sync_account(account_id), timeout=8)
+        assert not any("Advertising sync warning" in warning for warning in result["warnings"])
+        await db.rollback()  # A subsequent failure must not discard the accepted provider IDs.
+
+    async with sessions() as reader:
+        receipts = (await reader.scalars(select(AdvertisingReportRequest).where(
+            AdvertisingReportRequest.account_id == account_id
+        ))).all()
+    assert {row.report_type for row in receipts} == {
+        kind for formats in ADS_REPORTS_BY_PRODUCT.values() for kind in formats
+    }
+    assert {row.report_id for row in receipts} == set(provider.requests)
+    assert all(row.status == "pending" for row in receipts)
 
 
 async def test_scheduler_discovers_pending_reports_for_current_and_fallback_profiles(accounts, monkeypatch):
