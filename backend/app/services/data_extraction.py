@@ -1951,6 +1951,33 @@ class DataExtractionService:
         """Backward-compatible alias for inventory sync."""
         return await self.sync_inventory(account, organization)
 
+    @staticmethod
+    async def _retry_vendor_inventory(client, start, end, view):
+        """One new weekly request, checked against the exact scope and published totals."""
+        from app.services.vendor_reconnect_verification import inventory_document_matches
+
+        report_id = await asyncio.to_thread(client.request_vendor_inventory_report, start, end, view)
+        if not report_id:
+            return None
+        for _ in range(5):
+            await asyncio.sleep(15)
+            result = await asyncio.to_thread(client.check_vendor_inventory_report, report_id, start, end, view)
+            if result is None:
+                continue
+            document, _created = result
+            if (not isinstance(document, dict) or not document.get("inventoryByAsin")
+                    or not inventory_document_matches(document, start, end)):
+                return None
+            # A zero aggregate and only unreported ASIN quantities is not a
+            # replacement snapshot. An observed zero, however, counts.
+            rows = document["inventoryByAsin"]
+            if any(row["asin"] != row["asin"].strip() for row in rows):
+                return None
+            if any(value is not None for row in rows for value in vendor_inventory_quantities(row).values()):
+                return document
+            return None
+        return None
+
     async def sync_vendor_inventory(self, account: AmazonAccount, organization=None) -> int:
         """Sync vendor inventory from GET_VENDOR_INVENTORY_REPORT.
 
@@ -1961,12 +1988,30 @@ class DataExtractionService:
         """
         client = self._create_sp_api_client(account, organization)
         week_start, week_end = vendor_inventory_week(date.today())
+        view = "MANUFACTURING"
         try:
-            payload = client.get_vendor_inventory_report(week_start, week_end)
+            try:
+                payload = client.get_vendor_inventory_report(week_start, week_end)
+            except AmazonAPIError as exc:
+                if not _requires_sourcing_view(exc):
+                    raise
+                view = "SOURCING"
+                payload = client.get_vendor_inventory_report(week_start, week_end, distributor_view=view)
         except AmazonAPIError as exc:
-            if not _requires_sourcing_view(exc):
+            if exc.error_code != "REPORT_TIMEOUT" or client.marketplace.marketplace_id != account.marketplace_id:
                 raise
-            payload = client.get_vendor_inventory_report(week_start, week_end, distributor_view="SOURCING")
+            # The normal polling budget was exhausted. Bound the new request
+            # and its checks together, then retain the original sync warning
+            # if Amazon cannot provide a verified replacement.
+            try:
+                payload = await asyncio.wait_for(
+                    self._retry_vendor_inventory(client, week_start, week_end, view), timeout=90,
+                )
+            except Exception as retry_error:
+                logger.warning("Vendor inventory retry failed for %s (%s)", account.id, type(retry_error).__name__)
+                payload = None
+            if payload is None:
+                raise
         rows = payload.get("inventoryByAsin") or []
         if rows:
             from app.services.vendor_sales_receipts import lock_current_vendor_grant
