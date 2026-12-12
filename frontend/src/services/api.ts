@@ -26,6 +26,7 @@ import type {
   AlertRule, AlertBulkMutationResponse, AlertListResponse, AlertMutationResponse, AlertStatus, AlertSummary, AlertType,
 } from '@/types'
 import { createTokenRefresher } from './tokenRefresh'
+import type { EmailIssue } from '@/lib/emailStatus'
 
 const API_URL = import.meta.env.VITE_API_URL || ''
 
@@ -247,6 +248,8 @@ export const authApi = {
 
   getEmailStatus: async (): Promise<{
     status: 'configured' | 'missing_credentials' | 'error'
+    email_issue?: EmailIssue | null
+    sender_verified?: boolean | null
     provider: string
     from_email: string | null
     detail: string | null
@@ -418,6 +421,7 @@ export const reportsApi = {
     worker_available: boolean
     // True/False when known via SendGrid's read-only sender check, null when unknown.
     sender_verified: boolean | null
+    email_issue?: EmailIssue | null
     email_status_message: string | null
   }> => {
     const response = await api.get('/reports/email-status')
