@@ -1,5 +1,5 @@
 """Export endpoints for Excel, PowerPoint, CSV, and PDF packages."""
-from typing import Dict, List, Optional
+from typing import Annotated, Dict, List, Literal, Optional
 from datetime import date, timedelta
 from uuid import UUID
 import io
@@ -512,13 +512,13 @@ async def export_to_csv_package(
     current_user: CurrentUser,
     organization: CurrentOrganization,
     db: DbSession,
-    report_type: str = Query(..., regex="^(sales|inventory|advertising)$"),
-    start_date: date = Query(default_factory=lambda: date.today() - timedelta(days=30)),
+    report_type: str = Query(..., pattern="^(sales|inventory|advertising)$"),
+    start_date: date = Query(default_factory=lambda: date.today() - timedelta(days=29)),
     end_date: date = Query(default_factory=lambda: date.today()),
     account_ids: Optional[List[UUID]] = Query(default=None),
-    group_by: str = Query(default="day", regex="^(day|week|month)$"),
+    group_by: str = Query(default="day", pattern="^(day|week|month)$"),
     low_stock_only: bool = Query(default=False),
-    language: str = Query(default="en", regex="^(en|it)$"),
+    language: str = Query(default="en", pattern="^(en|it)$"),
     include_comparison: bool = Query(default=True),
 ):
     """Generate a professional CSV ZIP package for the selected report."""
@@ -548,12 +548,12 @@ async def export_bundle(
     organization: CurrentOrganization,
     db: DbSession,
     report_types: List[str] = Query(...),
-    start_date: date = Query(default_factory=lambda: date.today() - timedelta(days=30)),
+    start_date: date = Query(default_factory=lambda: date.today() - timedelta(days=29)),
     end_date: date = Query(default_factory=lambda: date.today()),
     account_ids: Optional[List[UUID]] = Query(default=None),
-    group_by: str = Query(default="day", regex="^(day|week|month)$"),
+    group_by: str = Query(default="day", pattern="^(day|week|month)$"),
     low_stock_only: bool = Query(default=False),
-    language: str = Query(default="en", regex="^(en|it)$"),
+    language: str = Query(default="en", pattern="^(en|it)$"),
     include_comparison: bool = Query(default=True),
 ):
     """Generate a bundled CSV ZIP package with multiple report types."""
@@ -591,14 +591,14 @@ async def export_excel_bundle(
     organization: CurrentOrganization,
     db: DbSession,
     report_types: List[str] = Query(...),
-    start_date: date = Query(default_factory=lambda: date.today() - timedelta(days=30)),
+    start_date: date = Query(default_factory=lambda: date.today() - timedelta(days=29)),
     end_date: date = Query(default_factory=lambda: date.today()),
     account_ids: Optional[List[UUID]] = Query(default=None),
-    group_by: str = Query(default="day", regex="^(day|week|month)$"),
+    group_by: str = Query(default="day", pattern="^(day|week|month)$"),
     low_stock_only: bool = Query(default=False),
-    language: str = Query(default="en", regex="^(en|it)$"),
+    language: str = Query(default="en", pattern="^(en|it)$"),
     include_comparison: bool = Query(default=True),
-    template: str = Query(default="corporate", regex="^(clean|corporate|executive)$"),
+    template: str = Query(default="corporate", pattern="^(clean|corporate|executive)$"),
 ):
     """Generate a styled Excel workbook with multiple report types."""
     valid_types = {"sales", "inventory", "advertising"}
@@ -635,7 +635,7 @@ async def export_to_excel(
     current_user: CurrentUser,
     organization: CurrentOrganization,
     db: DbSession,
-    start_date: date = Query(default_factory=lambda: date.today() - timedelta(days=30)),
+    start_date: date = Query(default_factory=lambda: date.today() - timedelta(days=29)),
     end_date: date = Query(default_factory=lambda: date.today()),
     account_ids: Optional[List[UUID]] = Query(default=None),
     include_sales: bool = Query(default=True),
@@ -775,15 +775,20 @@ async def export_to_powerpoint(
     current_user: CurrentUser,
     organization: CurrentOrganization,
     db: DbSession,
-    start_date: date = Query(default_factory=lambda: date.today() - timedelta(days=30)),
+    start_date: date = Query(default_factory=lambda: date.today() - timedelta(days=29)),
     end_date: date = Query(default_factory=lambda: date.today()),
     account_ids: Optional[List[UUID]] = Query(default=None),
-    group_by: Optional[str] = Query(default=None, regex="^(day|week|month)$"),
+    group_by: Optional[str] = Query(default=None, pattern="^(day|week|month)$"),
     template: str = Query(default="default"),
-    language: str = Query(default="it", regex="^(en|it)$"),
+    language: str = Query(default="it", pattern="^(en|it)$"),
+    report_types: Annotated[Optional[List[Literal["sales", "inventory", "advertising"]]], Query()] = None,
 ):
-    """Generate an Italian, European-formatted PowerPoint deck."""
+    """Export only requested sections. Omitted section selection keeps the legacy full deck."""
     from app.services.export_service import format_money_eu, format_int_eu, format_ratio_eu
+
+    if start_date > end_date or report_types == []:
+        raise HTTPException(status_code=422, detail="Choose a valid period and at least one report type.")
+    sections = set(report_types or ("sales", "inventory", "advertising"))
 
     # Pick a trend grain that yields more than one column for the selected range.
     # A hardcoded 'month' collapses to a single bar on short/single-month windows.
@@ -795,16 +800,6 @@ async def export_to_powerpoint(
     scoped_accounts = await export_service._get_accounts(organization.id, account_ids)
     scoped_account_ids = [a.id for a in scoped_accounts]
 
-    summary = await export_service._sales_summary(scoped_account_ids, start_date, end_date)
-    trend_rows = await export_service._sales_trend_rows(
-        scoped_account_ids, start_date, end_date, group_by
-    )
-    product_rows = await export_service._sales_product_rows(
-        scoped_account_ids, start_date, end_date
-    )
-
-    native_summary = summary["by_currency"]
-
     # Vendor sales reports do not publish an order count.
     account_types = {getattr(a.account_type, "value", a.account_type) for a in scoped_accounts}
     vendor_only = bool(account_types) and account_types == {"vendor"}
@@ -813,12 +808,6 @@ async def export_to_powerpoint(
 
     def L(en: str, it: str) -> str:
         return it if is_it else en
-
-    def native_kpi(key: str) -> str:
-        return " / ".join(
-            format_money_eu(metrics[key], currency) for currency, metrics in sorted(native_summary.items())
-            if metrics.get(key) is not None
-        ) or "—"
 
     scope_label = (
         ", ".join(a.account_name for a in scoped_accounts)
@@ -831,6 +820,15 @@ async def export_to_powerpoint(
     period_str = f"{start_date.isoformat()} — {end_date.isoformat()}"
     scope_subtitle = f"{period_str}  ·  {scope_label}"
 
+    sources = []
+    if "sales" in sections:
+        sources.append(L("Vendor Central shipped sales", "Vendite spedite Vendor Central") if vendor_only
+                       else L("Amazon retail sales", "Vendite retail Amazon"))
+    if "inventory" in sections:
+        sources.append(L("Inventory", "Inventario"))
+    if "advertising" in sections:
+        sources.append("Amazon Ads")
+
     builder = _PowerPointBuilder(is_it=is_it)
     builder.cover(
         title=L("Amazon Performance Report", "Report Prestazioni Amazon"),
@@ -839,253 +837,265 @@ async def export_to_powerpoint(
         scope_caption=L("Account scope", "Ambito account"),
         period_caption=L("Period", "Periodo"),
         source_caption=L("Data source", "Fonte dati"),
-        source_value=L(
-            "Amazon Vendor Central API — confirmed shipped sales"
-            if vendor_only
-            else "Amazon SP-API — confirmed daily sales",
-            "API Amazon Vendor Central — vendite spedite confermate"
-            if vendor_only
-            else "Amazon SP-API — vendite giornaliere confermate",
-        ),
+        source_value=" · ".join(sources),
         footer=L("Generated by Inthezon", "Generato da Inthezon"),
     )
 
-    units_label = format_int_eu(summary["units"]) if summary["units"] is not None else "—"
-    coverage = f"{summary['reported_account_days']}/{summary['expected_account_days']}"
-    builder.executive_summary(
-        title=L("Executive Summary", "Sintesi Esecutiva"),
-        lines=[
-            L(f"Daily account reports cover {coverage} account-days.", f"Report giornalieri pubblicati per {coverage} giorni-account."),
-            L(
-                f"Confirmed revenue of {native_kpi('revenue')} over the selected period.",
-                f"Fatturato confermato di {native_kpi('revenue')} nel periodo selezionato.",
-            ),
-            (L(f"{units_label} units sold across {format_int_eu(summary['orders'])} orders.",
-               f"{units_label} unità vendute su {format_int_eu(summary['orders'])} ordini.")
-             if summary["orders"] is not None else
-             L(f"{units_label} units sold.", f"{units_label} unità vendute.")),
-            L(
-                f"{format_int_eu(summary['active_asins'])} "
-                f"{'active ASIN' if summary['active_asins'] == 1 else 'active ASINs'} "
-                f"sold in the period.",
-                f"{format_int_eu(summary['active_asins'])} "
-                f"{'ASIN attivo' if summary['active_asins'] == 1 else 'ASIN attivi'} "
-                f"nel periodo.",
-            ),
-        ],
-        scope_label=scope_label,
-        period=f"{start_date.isoformat()} — {end_date.isoformat()}",
-    )
+    if "sales" in sections:
+        summary = await export_service._sales_summary(scoped_account_ids, start_date, end_date)
+        trend_rows = await export_service._sales_trend_rows(
+            scoped_account_ids, start_date, end_date, group_by
+        )
+        product_rows = await export_service._sales_product_rows(
+            scoped_account_ids, start_date, end_date
+        )
 
-    builder.kpi_slide(
-        title=L("Key Performance Indicators", "Indicatori di Performance"),
-        subtitle=f"{L('Period', 'Periodo')}: {start_date.isoformat()} — {end_date.isoformat()}  ·  "
-        f"{L('Scope', 'Ambito')}: {scope_label}",
-        kpis=[
-            (L("Total Revenue", "Fatturato Totale"), native_kpi("revenue")),
-            (L("Units Sold", "Unità Vendute"), units_label),
-            (L("Avg. Selling Price", "Prezzo Medio Vendita"), native_kpi("average_selling_price")),
-            (L("Active ASINs", "ASIN Attivi"), format_int_eu(summary["active_asins"])),
-        ]
-        + (
-            []
-            if summary["orders"] is None
-            else [
-                (L("Total Orders", "Ordini Totali"), format_int_eu(summary["orders"])),
-                (
-                    L("Avg. Order Value", "Valore Medio Ordine"),
-                    native_kpi("average_order_value"),
-                )
-            ]
-        ),
-    )
+        native_summary = summary["by_currency"]
 
-    for currency in sorted({row["currency"] for row in trend_rows if row["currency"]}):
-        native_rows = [row for row in trend_rows if row["currency"] == currency]
-        dates = sorted({row["report_date"] for row in native_rows})
-        for source in sorted({row["data_source"] for row in native_rows} - {"unreported"}):
-            observations = {row["report_date"]: row for row in native_rows if row["data_source"] == source}
-            builder.trend_slide(
-                title=L("Revenue Trend", "Andamento Fatturato"),
-                trend_rows=[observations.get(day, {"report_date": day, "revenue": None}) for day in dates],
-                value_caption=f"{L('Revenue', 'Fatturato')} ({currency})",
-                subtitle=f"{scope_subtitle} · {currency} · {TRANSLATIONS[language][source]}",
-            )
+        def native_kpi(key: str) -> str:
+            return " / ".join(
+                format_money_eu(metrics[key], currency) for currency, metrics in sorted(native_summary.items())
+                if metrics.get(key) is not None
+            ) or "—"
 
-    # Top products — paginated across two slides (top ~20 ASINs).
-    for currency in sorted({row["currency"] for row in product_rows if row["currency"]}):
-        native_products = [row for row in product_rows if row["currency"] == currency]
-        total = native_summary.get(currency, {}).get("revenue", 0)
-        reported = [row for row in native_products if row["data_source"] != "seller_provisional"]
-        if reported:
-            native_products = reported
-        if not reported and total > 0 and sum(row["revenue"] for row in native_products) > total * 1.05:
-            builder.bullets_slide(
-                title=f"{L('Top Products', 'Prodotti Principali')} · {currency}",
-                subtitle=scope_subtitle,
-                lines=[],
-                empty_message=L(
-                    "Per-ASIN sales do not reconcile with the account total for this "
-                    "period; the breakdown is withheld pending verification.",
-                    "I dati per ASIN non risultano riconciliati con il totale account "
-                    "per questo periodo: il dettaglio è omesso, in verifica.",
+        units_label = format_int_eu(summary["units"]) if summary["units"] is not None else "—"
+        coverage = f"{summary['reported_account_days']}/{summary['expected_account_days']}"
+        builder.executive_summary(
+            title=L("Executive Summary", "Sintesi Esecutiva"),
+            lines=[
+                L(f"Daily account reports cover {coverage} account-days.", f"Report giornalieri pubblicati per {coverage} giorni-account."),
+                L(
+                    f"Confirmed revenue of {native_kpi('revenue')} over the selected period.",
+                    f"Fatturato confermato di {native_kpi('revenue')} nel periodo selezionato.",
                 ),
+                (L(f"{units_label} units sold across {format_int_eu(summary['orders'])} orders.",
+                   f"{units_label} unità vendute su {format_int_eu(summary['orders'])} ordini.")
+                 if summary["orders"] is not None else
+                 L(f"{units_label} units sold.", f"{units_label} unità vendute.")),
+                L(
+                    f"{format_int_eu(summary['active_asins'])} "
+                    f"{'active ASIN' if summary['active_asins'] == 1 else 'active ASINs'} "
+                    f"sold in the period.",
+                    f"{format_int_eu(summary['active_asins'])} "
+                    f"{'ASIN attivo' if summary['active_asins'] == 1 else 'ASIN attivi'} "
+                    f"nel periodo.",
+                ),
+            ],
+            scope_label=scope_label,
+            period=f"{start_date.isoformat()} — {end_date.isoformat()}",
+        )
+
+        builder.kpi_slide(
+            title=L("Key Performance Indicators", "Indicatori di Performance"),
+            subtitle=f"{L('Period', 'Periodo')}: {start_date.isoformat()} — {end_date.isoformat()}  ·  "
+            f"{L('Scope', 'Ambito')}: {scope_label}",
+            kpis=[
+                (L("Total Revenue", "Fatturato Totale"), native_kpi("revenue")),
+                (L("Units Sold", "Unità Vendute"), units_label),
+                (L("Avg. Selling Price", "Prezzo Medio Vendita"), native_kpi("average_selling_price")),
+                (L("Active ASINs", "ASIN Attivi"), format_int_eu(summary["active_asins"])),
+            ]
+            + (
+                []
+                if summary["orders"] is None
+                else [
+                    (L("Total Orders", "Ordini Totali"), format_int_eu(summary["orders"])),
+                    (
+                        L("Avg. Order Value", "Valore Medio Ordine"),
+                        native_kpi("average_order_value"),
+                    )
+                ]
+            ),
+        )
+
+        for currency in sorted({row["currency"] for row in trend_rows if row["currency"]}):
+            native_rows = [row for row in trend_rows if row["currency"] == currency]
+            dates = sorted({row["report_date"] for row in native_rows})
+            for source in sorted({row["data_source"] for row in native_rows} - {"unreported"}):
+                observations = {row["report_date"]: row for row in native_rows if row["data_source"] == source}
+                builder.trend_slide(
+                    title=L("Revenue Trend", "Andamento Fatturato"),
+                    trend_rows=[observations.get(day, {"report_date": day, "revenue": None}) for day in dates],
+                    value_caption=f"{L('Revenue', 'Fatturato')} ({currency})",
+                    subtitle=f"{scope_subtitle} · {currency} · {TRANSLATIONS[language][source]}",
+                )
+
+        # Top products — paginated across two slides (top ~20 ASINs).
+        for currency in sorted({row["currency"] for row in product_rows if row["currency"]}):
+            native_products = [row for row in product_rows if row["currency"] == currency]
+            total = native_summary.get(currency, {}).get("revenue", 0)
+            reported = [row for row in native_products if row["data_source"] != "seller_provisional"]
+            if reported:
+                native_products = reported
+            if not reported and total > 0 and sum(row["revenue"] for row in native_products) > total * 1.05:
+                builder.bullets_slide(
+                    title=f"{L('Top Products', 'Prodotti Principali')} · {currency}",
+                    subtitle=scope_subtitle,
+                    lines=[],
+                    empty_message=L(
+                        "Per-ASIN sales do not reconcile with the account total for this "
+                        "period; the breakdown is withheld pending verification.",
+                        "I dati per ASIN non risultano riconciliati con il totale account "
+                        "per questo periodo: il dettaglio è omesso, in verifica.",
+                    ),
+                )
+            else:
+                product_headers = [
+                    L("ASIN", "ASIN"),
+                    L("Product", "Prodotto"),
+                    L("Units", "Unità"),
+                    L("Revenue", "Fatturato"),
+                ]
+                page_size = 10
+                for page in range(0, min(len(native_products), 20), page_size):
+                    chunk = native_products[page:page + page_size]
+                    sources = ", ".join(sorted({TRANSLATIONS[language][row["data_source"]] for row in chunk}))
+                    note = f"{sources} ({page + 1}–{page + len(chunk)})."
+                    builder.top_products_slide(
+                        title=f"{L('Top Products', 'Prodotti Principali')} · {currency}",
+                        note=note,
+                        headers=product_headers,
+                        rows=[
+                            (
+                                r["asin"],
+                                (r["title"] or "")[:42],
+                                format_int_eu(r["units"]),
+                                format_money_eu(r["revenue"], currency),
+                            )
+                            for r in chunk
+                        ],
+                    )
+
+    if "inventory" in sections:
+        # Inventory — latest snapshot in scope, otherwise an empty-state line.
+        inventory_rows = await export_service._inventory_snapshot_rows(scoped_account_ids, None, language)
+        snapshot_dates = ", ".join(sorted({row["snapshot_date"].isoformat() for row in inventory_rows}))
+        inventory_sorted = sorted((row for row in inventory_rows if row["total_available"] is not None),
+                                  key=lambda row: row["total_available"])[:15]
+        # The snapshot is always the latest one, never the report period, and the
+        # table is the 15 lowest-availability ASINs — say both instead of implying
+        # the period's stock and a complete list.
+        inventory_subtitle = (
+            L(
+                f"Snapshot dates {snapshot_dates} · 15 lowest reported quantities · {scope_label}",
+                f"Date snapshot {snapshot_dates} · 15 quantità disponibili più basse dichiarate · {scope_label}",
             )
-        else:
-            product_headers = [
+            if snapshot_dates
+            else scope_subtitle
+        )
+        builder.section_slide(
+            title=L("Inventory", "Inventario"),
+            subtitle=inventory_subtitle,
+            headers=[
                 L("ASIN", "ASIN"),
                 L("Product", "Prodotto"),
-                L("Units", "Unità"),
-                L("Revenue", "Fatturato"),
-            ]
-            page_size = 10
-            for page in range(0, min(len(native_products), 20), page_size):
-                chunk = native_products[page:page + page_size]
-                sources = ", ".join(sorted({TRANSLATIONS[language][row["data_source"]] for row in chunk}))
-                note = f"{sources} ({page + 1}–{page + len(chunk)})."
-                builder.top_products_slide(
-                    title=f"{L('Top Products', 'Prodotti Principali')} · {currency}",
-                    note=note,
-                    headers=product_headers,
-                    rows=[
-                        (
-                            r["asin"],
-                            (r["title"] or "")[:42],
-                            format_int_eu(r["units"]),
-                            format_money_eu(r["revenue"], currency),
-                        )
-                        for r in chunk
-                    ],
+                L("Available", "Disponibili"),
+                L("Inbound", "In arrivo"),
+                L("Status", "Stato"),
+            ],
+            rows=[
+                (
+                    r["asin"],
+                    (r["title"] or r["asin"])[:36],
+                    format_int_eu(r["total_available"]),
+                    format_int_eu(r["inbound_total"]) if r["inbound_total"] is not None else "—",
+                    r["stock_status"],
                 )
-
-    # Inventory — latest snapshot in scope, otherwise an empty-state line.
-    inventory_rows = await export_service._inventory_snapshot_rows(scoped_account_ids, None, language)
-    snapshot_dates = ", ".join(sorted({row["snapshot_date"].isoformat() for row in inventory_rows}))
-    inventory_sorted = sorted((row for row in inventory_rows if row["total_available"] is not None),
-                              key=lambda row: row["total_available"])[:15]
-    # The snapshot is always the latest one, never the report period, and the
-    # table is the 15 lowest-availability ASINs — say both instead of implying
-    # the period's stock and a complete list.
-    inventory_subtitle = (
-        L(
-            f"Snapshot dates {snapshot_dates} · 15 lowest reported quantities · {scope_label}",
-            f"Date snapshot {snapshot_dates} · 15 quantità disponibili più basse dichiarate · {scope_label}",
+                for r in inventory_sorted
+            ],
+            empty_message=L(
+                "No reported available stock for the selected scope.",
+                "Disponibilità non dichiarata per l'ambito selezionato.",
+            ),
+            right_align_from=2,
         )
-        if snapshot_dates
-        else scope_subtitle
-    )
-    builder.section_slide(
-        title=L("Inventory", "Inventario"),
-        subtitle=inventory_subtitle,
-        headers=[
-            L("ASIN", "ASIN"),
-            L("Product", "Prodotto"),
-            L("Available", "Disponibili"),
-            L("Inbound", "In arrivo"),
-            L("Status", "Stato"),
-        ],
-        rows=[
-            (
-                r["asin"],
-                (r["title"] or r["asin"])[:36],
-                format_int_eu(r["total_available"]),
-                format_int_eu(r["inbound_total"]) if r["inbound_total"] is not None else "—",
-                r["stock_status"],
-            )
-            for r in inventory_sorted
-        ],
-        empty_message=L(
-            "No reported available stock for the selected scope.",
-            "Disponibilità non dichiarata per l'ambito selezionato.",
-        ),
-        right_align_from=2,
-    )
 
-    # Advertising — Amazon Ads is OAuth-pending; never fabricate, show empty-state.
-    ads_rollup = await export_service._advertising_rollup_rows(
-        scoped_account_ids, start_date, end_date
-    )
-    # A table of all-zero rows reads as delivered-but-terrible; it is neither.
-    ads_rollup = [
-        r
-        for r in ads_rollup
-        if float(r.get("spend") or 0) > 0 or float(r.get("attributed_sales") or 0) > 0
-    ]
-    builder.section_slide(
-        title=L("Advertising", "Advertising"),
-        subtitle=scope_subtitle,
-        headers=[
-            L("Campaign", "Campagna"),
-            L("Spend", "Spesa"),
-            L("Sales", "Vendite"),
-            L("ACoS", "ACoS"),
-            L("ROAS", "ROAS"),
-        ],
-        rows=[
-            (
-                (r["campaign_name"] or r["campaign_id"])[:40],
-                format_money_eu(r["spend"], r["currency"]),
-                format_money_eu(r["attributed_sales"], r["currency"]),
-                format_ratio_eu(r["acos"], 1) + "%" if r["acos"] is not None else "—",
-                format_ratio_eu(r["roas"], 2) if r["roas"] is not None else "—",
-            )
-            for r in ads_rollup[:12]
-        ],
-        empty_message=L(
-            "No advertising delivery in the selected period.",
-            "Nessuna spesa pubblicitaria nel periodo selezionato.",
-        ),
-        right_align_from=1,
-    )
-
-    # Forecast — surface already-computed predictions when present.
-    from app.services.catalog_service import _marketplace_currency
-
-    account_currencies = {a.id: _marketplace_currency(a.marketplace_country) for a in scoped_accounts}
-    forecast_lines = []
-    for forecast in await _latest_forecasts(db, scoped_account_ids):
-        forecast_currency = account_currencies[forecast.account_id]
-        forecast_lines.extend(_forecast_summary_lines(
-            [forecast], L, lambda value: format_money_eu(value, forecast_currency), format_int_eu,
-        ))
-    builder.bullets_slide(
-        title=L("Forecast", "Previsioni"),
-        subtitle=scope_subtitle,
-        lines=forecast_lines,
-        empty_message=L(
-            "No forecast has been generated for the selected scope yet.",
-            "Nessuna previsione generata per l'ambito selezionato.",
-        ),
-    )
-
-    # Recommendations — Anthropic-backed; degrade gracefully if the service fails.
-    rec_lines: list = []
-    try:
-        rec_service = StrategicRecommendationsService(db)
-        scope_ids = set(scoped_account_ids)
-        # list_recommendations is org-wide; without this filter another account's
-        # recommendations print under this deck's scope header.
-        recs = [
+    if "advertising" in sections:
+        ads_rollup = await export_service._advertising_rollup_rows(
+            scoped_account_ids, start_date, end_date
+        )
+        # A table of all-zero rows reads as delivered-but-terrible; it is neither.
+        ads_rollup = [
             r
-            for r in await rec_service.list_recommendations(organization.id, limit=50)
-            if r.account_id is None or r.account_id in scope_ids
-        ][:6]
-        rec_lines = [
-            f"[{r.category}] {r.title}" + (f" — {r.expected_impact}" if r.expected_impact else "")
-            for r in recs
+            for r in ads_rollup
+            if float(r.get("spend") or 0) > 0 or float(r.get("attributed_sales") or 0) > 0
         ]
-    except Exception:
-        logger.exception("Recommendations slide degraded to empty-state")
-        rec_lines = []
-    builder.bullets_slide(
-        title=L("Strategic Recommendations", "Raccomandazioni Strategiche"),
-        subtitle=scope_subtitle,
-        lines=rec_lines,
-        empty_message=L(
-            "No strategic recommendations are available for this period.",
-            "Nessuna raccomandazione strategica disponibile per questo periodo.",
-        ),
-    )
+        builder.section_slide(
+            title=L("Advertising", "Advertising"),
+            subtitle=scope_subtitle,
+            headers=[
+                L("Campaign", "Campagna"),
+                L("Spend", "Spesa"),
+                L("Sales", "Vendite"),
+                L("ACoS", "ACoS"),
+                L("ROAS", "ROAS"),
+            ],
+            rows=[
+                (
+                    (r["campaign_name"] or r["campaign_id"])[:40],
+                    format_money_eu(r["spend"], r["currency"]),
+                    format_money_eu(r["attributed_sales"], r["currency"]),
+                    format_ratio_eu(r["acos"], 1) + "%" if r["acos"] is not None else "—",
+                    format_ratio_eu(r["roas"], 2) if r["roas"] is not None else "—",
+                )
+                for r in ads_rollup[:12]
+            ],
+            empty_message=L(
+                "No advertising delivery in the selected period.",
+                "Nessuna spesa pubblicitaria nel periodo selezionato.",
+            ),
+            right_align_from=1,
+        )
+
+    if report_types is None:
+        # Forecast — surface already-computed predictions when present.
+        from app.services.catalog_service import _marketplace_currency
+
+        account_currencies = {a.id: _marketplace_currency(a.marketplace_country) for a in scoped_accounts}
+        forecast_lines = []
+        for forecast in await _latest_forecasts(db, scoped_account_ids):
+            forecast_currency = account_currencies[forecast.account_id]
+            forecast_lines.extend(_forecast_summary_lines(
+                [forecast], L, lambda value: format_money_eu(value, forecast_currency), format_int_eu,
+            ))
+        builder.bullets_slide(
+            title=L("Forecast", "Previsioni"),
+            subtitle=scope_subtitle,
+            lines=forecast_lines,
+            empty_message=L(
+                "No forecast has been generated for the selected scope yet.",
+                "Nessuna previsione generata per l'ambito selezionato.",
+            ),
+        )
+
+        # Recommendations — Anthropic-backed; degrade gracefully if the service fails.
+        rec_lines: list = []
+        try:
+            rec_service = StrategicRecommendationsService(db)
+            scope_ids = set(scoped_account_ids)
+            # list_recommendations is org-wide; without this filter another account's
+            # recommendations print under this deck's scope header.
+            recs = [
+                r
+                for r in await rec_service.list_recommendations(organization.id, limit=50)
+                if r.account_id is None or r.account_id in scope_ids
+            ][:6]
+            rec_lines = [
+                f"[{r.category}] {r.title}" + (f" — {r.expected_impact}" if r.expected_impact else "")
+                for r in recs
+            ]
+        except Exception:
+            logger.exception("Recommendations slide degraded to empty-state")
+            rec_lines = []
+        builder.bullets_slide(
+            title=L("Strategic Recommendations", "Raccomandazioni Strategiche"),
+            subtitle=scope_subtitle,
+            lines=rec_lines,
+            empty_message=L(
+                "No strategic recommendations are available for this period.",
+                "Nessuna raccomandazione strategica disponibile per questo periodo.",
+            ),
+        )
 
     builder.agency_slide(
         title=L("About the agency", "Chi siamo"),
@@ -1133,8 +1143,8 @@ async def export_forecast_excel(
     organization: CurrentOrganization,
     db: DbSession,
     forecast_id: UUID = Query(...),
-    template: str = Query(default="corporate", regex="^(clean|corporate|executive)$"),
-    language: str = Query(default="en", regex="^(en|it)$"),
+    template: str = Query(default="corporate", pattern="^(clean|corporate|executive)$"),
+    language: str = Query(default="en", pattern="^(en|it)$"),
 ):
     """Generate a styled Excel workbook for a single forecast."""
     service = ForecastExportService(db)
@@ -1399,7 +1409,7 @@ async def export_recommendations_xlsx(
     account_id: Optional[UUID] = Query(default=None),
     asin: Optional[str] = Query(default=None),
     ids: Optional[List[UUID]] = Query(default=None),
-    language: str = Query(default="en", regex="^(en|it)$"),
+    language: str = Query(default="en", pattern="^(en|it)$"),
     limit: int = Query(default=200, ge=1, le=500),
 ):
     """Export the matching strategic recommendations as a client-facing XLSX."""

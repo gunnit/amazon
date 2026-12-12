@@ -223,7 +223,7 @@ async def _load_account_metrics(
     account_ids: List[UUID],
     start_date: Optional[date] = None,
     end_date: Optional[date] = None,
-) -> Dict[UUID, Dict[str, Union[float, int]]]:
+) -> Dict[UUID, Dict[str, Optional[Union[float, int]]]]:
     """Load per-account metrics used by dashboard drill-down cards.
 
     When a date range is supplied the sales window matches it; otherwise it
@@ -235,10 +235,10 @@ async def _load_account_metrics(
     period_end = end_date or date.today()
     period_start = start_date or (period_end - timedelta(days=29))
 
-    metrics: Dict[UUID, Dict[str, Union[float, int]]] = {
+    metrics: Dict[UUID, Dict[str, Optional[Union[float, int]]]] = {
         account_id: {
-            "total_sales_30d": 0.0,
-            "total_units_30d": 0,
+            "total_sales_30d": None,
+            "total_units_30d": None,
             "active_asins": 0,
         }
         for account_id in account_ids
@@ -262,8 +262,8 @@ async def _load_account_metrics(
     ).all()
 
     for row in sales_rows:
-        metrics[row.account_id]["total_sales_30d"] = float(row.total_sales_30d or 0)
-        metrics[row.account_id]["total_units_30d"] = int(row.total_units_30d or 0)
+        metrics[row.account_id]["total_sales_30d"] = float(row.total_sales_30d) if row.total_sales_30d is not None else None
+        metrics[row.account_id]["total_units_30d"] = int(row.total_units_30d) if row.total_units_30d is not None else None
 
     product_rows = (
         await db.execute(
@@ -728,8 +728,8 @@ async def get_accounts_summary(
         status_response = _account_to_status_response(acc)
         metrics = account_metrics.get(acc.id)
         if metrics:
-            status_response.total_sales_30d = float(metrics["total_sales_30d"])
-            status_response.total_units_30d = int(metrics["total_units_30d"])
+            status_response.total_sales_30d = metrics["total_sales_30d"]
+            status_response.total_units_30d = metrics["total_units_30d"]
             status_response.active_asins = int(metrics["active_asins"])
         account_statuses.append(status_response)
 

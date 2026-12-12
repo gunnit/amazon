@@ -246,7 +246,7 @@ class _FakeExportService:
         return []
 
 
-def _run_powerpoint_endpoint(exports, rec_service_factory, export_service=None):
+def _run_powerpoint_endpoint(exports, rec_service_factory, export_service=None, report_types=None):
     import asyncio
     import io
     from pptx import Presentation
@@ -277,6 +277,7 @@ def _run_powerpoint_endpoint(exports, rec_service_factory, export_service=None):
                 account_ids=None,
                 group_by=None,
                 template="default",
+                report_types=report_types,
                 language="it",
             )
         )
@@ -430,11 +431,11 @@ async def test_sales_exports_keep_currency_in_summary_trends_and_product_shares(
         connection.exec_driver_sql("CREATE TABLE seller_asin_periods (account_id TEXT, start_date DATE, end_date DATE, captured_at TEXT, metrics TEXT)")
         connection.exec_driver_sql("CREATE TABLE products (account_id TEXT, asin TEXT, sku TEXT, title TEXT, brand TEXT, category TEXT)")
         connection.exec_driver_sql("CREATE TABLE sales_data (account_id TEXT, date DATE, asin TEXT, sku TEXT, currency TEXT, "
-                                   "ordered_product_sales REAL, shipped_revenue REAL, units_ordered INT, shipped_units INT, total_order_items INT, asin_report_at TEXT)")
+                                   "ordered_product_sales REAL, shipped_revenue REAL, units_ordered INT, shipped_units INT, total_order_items INT, asin_report_at TEXT, asin_revision_at TEXT)")
         for account, currency, amount in zip(scopes, ("EUR", "GBP"), (17, 29)):
             connection.exec_driver_sql("INSERT INTO amazon_accounts VALUES (?, 'Example', 'SELLER')", (account.hex,))
             for asin in [DAILY_TOTAL_ASIN, "A"]:
-                connection.exec_driver_sql("INSERT INTO sales_data VALUES (?,?,?,?,?,?,?,?,?,?,NULL)",
+                connection.exec_driver_sql("INSERT INTO sales_data VALUES (?,?,?,?,?,?,?,?,?,?,NULL,NULL)",
                                            (account.hex, day, asin, "SKU", currency, amount, None, 2, None, 1))
         service = ExportService(SimpleNamespace(execute=AsyncMock(side_effect=connection.execute)))
         summary = await service._sales_summary(scopes, day, day)
@@ -468,3 +469,31 @@ def test_powerpoint_keeps_native_kpis_and_trend_charts_per_currency():
     assert "GBP" in content and "EUR" in content
     charts = [shape.chart for slide in prs.slides for shape in slide.shapes if shape.has_chart]
     assert len(charts) == 2
+
+@pytest.mark.parametrize("selection", [["advertising"], ["inventory"], ["sales"], ["sales", "inventory"]])
+def test_powerpoint_respects_selected_sections(selection):
+    exports = _load_exports_module()
+    prs, *_ = _run_powerpoint_endpoint(exports, _OkRecService, report_types=selection)
+    titles = {shape.text for slide in prs.slides for shape in slide.shapes if shape.has_text_frame}
+    for section, title in [("sales", "Sintesi Esecutiva"), ("inventory", "Inventario"), ("advertising", "Advertising")]:
+        assert (title in titles) == (section in selection)
+    assert not titles.intersection({"Previsioni", "Raccomandazioni Strategiche"})
+
+
+@pytest.mark.asyncio
+async def test_csv_bundle_preserves_every_summary_once():
+    import io
+    import zipfile
+    from unittest.mock import AsyncMock
+
+    service = ExportService(None)
+    service._get_accounts = AsyncMock(return_value=[])
+    for section in ("sales", "inventory", "advertising"):
+        setattr(service, f"_build_{section}_package", AsyncMock(return_value=[("00_summary.csv", section)]))
+    for selection in (["sales"], ["sales", "inventory", "advertising", "sales"]):
+        data, _ = await service.generate_bundle_package(uuid4(), selection, date(2026, 1, 1), date(2026, 1, 2))
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            assert len(archive.namelist()) == len(set(selection))
+            for section in set(selection):
+                prefix = section + "/" if len(set(selection)) > 1 else ""
+                assert archive.read(prefix + "00_summary.csv").decode() == section
