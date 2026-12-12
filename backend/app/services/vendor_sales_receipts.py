@@ -6,16 +6,84 @@ from sqlalchemy import case, or_, select, update
 
 from app.config import settings
 from app.core.exceptions import AmazonAPIError
-from app.models.amazon_account import AccountType, AmazonAccount
+from app.models.amazon_account import AccountType, AmazonAccount, SyncStatus
+from app.models.sales_data import SalesData
 from app.models.vendor_sales_report import (
     PENDING_SALES_STATUSES, RETURN_EVIDENCE_STATUSES, RETURN_EVIDENCE_STATUS, RETURN_REPLAY_STATUS,
     VendorSalesReportRequest as Receipt,
 )
-from app.services.data_extraction import _requires_sourcing_view
+from app.services.data_extraction import (
+    DAILY_TOTAL_ASIN, VENDOR_PENDING_MESSAGE, VENDOR_REPORT_LAG_DAYS, VENDOR_SYNC_DEFAULT_DAYS,
+    _day_windows, _requires_sourcing_view,
+)
 
 
 def _now():
     return datetime.now(timezone.utc)
+
+
+async def reconcile_pending_vendor_warning(db, account_id) -> bool:
+    """Clear only a proven, fully recovered daily sync. The caller owns the transaction."""
+    from app.core.amazon.sp_api_client import resolve_marketplace
+
+    account = await db.scalar(select(AmazonAccount).where(
+        AmazonAccount.id == account_id, AmazonAccount.is_active.is_(True),
+        AmazonAccount.account_type == AccountType.VENDOR, AmazonAccount.sp_api_refresh_token_encrypted != "",
+        AmazonAccount.sync_status == SyncStatus.SUCCESS, AmazonAccount.sync_error_kind == "warning",
+        AmazonAccount.sync_error_code == "VENDOR_REPORT_PENDING",
+        AmazonAccount.sync_error_message == VENDOR_PENDING_MESSAGE,
+        AmazonAccount.last_sync_started_at <= AmazonAccount.last_sync_succeeded_at,
+        AmazonAccount.last_sync_at == AmazonAccount.last_sync_succeeded_at,
+        or_(AmazonAccount.last_sync_failed_at.is_(None),
+            AmazonAccount.last_sync_failed_at < AmazonAccount.last_sync_started_at),
+    ).with_for_update(key_share=True, skip_locked=True).execution_options(populate_existing=True))
+    if account is None:
+        return False
+    try:
+        if resolve_marketplace(account.marketplace_country).marketplace_id != account.marketplace_id:
+            return False
+    except AmazonAPIError:
+        return False
+
+    # Reconstruct the original rolling windows. Yesterday's recovery must not
+    # silently substitute today's report or a previous backfill of the same dates.
+    anchor = account.last_sync_started_at.astimezone(timezone.utc).date()
+    start = anchor - timedelta(days=VENDOR_SYNC_DEFAULT_DAYS)
+    end = anchor - timedelta(days=VENDOR_REPORT_LAG_DAYS)
+    receipts = await db.scalars(select(Receipt).where(
+        Receipt.account_id == account.id, Receipt.marketplace_id == account.marketplace_id,
+        Receipt.report_period == "DAY", Receipt.retired_by_candidate_id.is_(None),
+        Receipt.requested_at.between(account.last_sync_started_at, account.last_sync_succeeded_at),
+        Receipt.start_date >= start, Receipt.end_date <= end,
+    ).execution_options(populate_existing=True))
+    by_scope = {}
+    for receipt in receipts:
+        key = (receipt.start_date, receipt.end_date, receipt.distributor_view)
+        if key in by_scope:  # no unambiguous link to this sync
+            return False
+        by_scope[key] = receipt
+    for first, last in _day_windows(start, end):
+        days = {str(first + timedelta(days=n)) for n in range((last - first).days + 1)}
+        shipped = by_scope.get((first, last, "SOURCING"))
+        ordered = by_scope.get((first, last, "MANUFACTURING"))
+        if shipped is None or (not shipped.sourcing_only and ordered is None):
+            return False
+        if shipped.sourcing_only and ordered and ordered.status == "failed" and ordered.last_error_code == "VENDOR_SOURCING_ONLY":
+            ordered = None
+        for receipt in (shipped, ordered):
+            if receipt and (receipt.status != "completed" or receipt.last_error_code
+                            or set(receipt.applied_dates or []) != days):
+                return False
+    observed = await db.scalars(select(SalesData.date).where(
+        SalesData.account_id == account.id, SalesData.asin == DAILY_TOTAL_ASIN,
+        SalesData.date.between(start, end), SalesData.shipped_revenue.is_not(None),
+        SalesData.shipped_units.is_not(None),
+    ))
+    if len(set(observed)) != (end - start).days + 1:
+        return False
+    account.sync_error_code = account.sync_error_kind = account.sync_error_message = None
+    await db.flush()
+    return True
 
 
 def vendor_report_error_code(error):

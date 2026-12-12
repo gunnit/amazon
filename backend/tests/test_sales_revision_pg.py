@@ -169,3 +169,64 @@ async def test_vendor_repairs_missing_shipments_not_zero_or_pending_and_retries_
     assert [call.kwargs for call in submit.await_args_list] == [
         {"start_date": dates[i], "end_date": dates[i], "wait_for_reports": False} for i in (0, 2, 6, 10)
     ]
+
+
+@pytest.mark.parametrize("sourcing_only", [False, True])
+async def test_recovered_vendor_warning_requires_this_sync_and_all_shipments(scope, sourcing_only):
+    from app.models.amazon_account import SyncStatus
+    from app.services.data_extraction import VENDOR_PENDING_MESSAGE, VENDOR_SYNC_DEFAULT_DAYS, _day_windows
+    from app.services.vendor_sales_receipts import reconcile_pending_vendor_warning
+
+    db, account, _ = scope
+    started = datetime.now(timezone.utc) - timedelta(days=2)
+    finished = started + timedelta(minutes=3)
+    account.account_type = AccountType.VENDOR
+    account.sync_status = SyncStatus.SUCCESS
+    account.last_sync_started_at = started
+    account.last_sync_at = account.last_sync_succeeded_at = finished
+    account.sync_error_kind = "warning"
+    account.sync_error_message = VENDOR_PENDING_MESSAGE
+    account.sync_error_code = "VENDOR_REPORT_PENDING"
+    start = started.date() - timedelta(days=VENDOR_SYNC_DEFAULT_DAYS)
+    end = started.date() - timedelta(days=VENDOR_REPORT_LAG_DAYS)
+    for first, last in _day_windows(start, end):
+        days = [first + timedelta(days=n) for n in range((last - first).days + 1)]
+        for day in days:
+            row = SalesData(account_id=account.id, date=day, asin=DAILY_TOTAL_ASIN, shipped_units=0, shipped_revenue=0)
+            db.add(row)
+        for view in ("MANUFACTURING", "SOURCING"):
+            refused = sourcing_only and view == "MANUFACTURING"
+            receipt = Receipt(account_id=account.id, marketplace_id=account.marketplace_id, distributor_view=view,
+                              report_id=uuid4().hex, start_date=first, end_date=last,
+                              status="failed" if refused else "completed", sourcing_only=sourcing_only and not refused,
+                              requested_at=started + timedelta(seconds=5), applied_dates=[] if refused else list(map(str, days)),
+                              last_error_code="VENDOR_SOURCING_ONLY" if refused else None)
+            db.add(receipt)
+    await db.commit()
+    for target, key, wrong in (
+        (account, "sync_error_message", VENDOR_PENDING_MESSAGE + " | Inventory warning"),
+        (account, "sync_error_code", "VENDOR_MARKETPLACE_MISMATCH"),
+        (account, "sync_status", SyncStatus.SYNCING),
+        (account, "last_sync_failed_at", finished),
+        (account, "marketplace_country", "DE"),
+        (receipt, "marketplace_id", "other"),
+        (receipt, "requested_at", started - timedelta(seconds=1)),
+        (receipt, "requested_at", finished + timedelta(seconds=1)),
+        (receipt, "status", "pending"),
+        (receipt, "status", "failed"),
+        (receipt, "applied_dates", receipt.applied_dates[:-1]),
+        (receipt, "last_error_code", "VENDOR_SALES_INCOMPLETE"),
+        (row, "shipped_units", None),
+        (row, "shipped_revenue", None),
+    ):
+        original = getattr(target, key)
+        setattr(target, key, wrong)
+        await db.flush()
+        assert not await reconcile_pending_vendor_warning(db, account.id), key
+        assert account.sync_error_kind == "warning"
+        setattr(target, key, original)
+    await db.commit()
+    assert await DataExtractionService(db).resume_vendor_sales_reports(account) == 0
+    assert account.sync_error_message is account.sync_error_code is account.sync_error_kind is None
+    assert account.last_sync_at == finished
+    assert not await reconcile_pending_vendor_warning(db, account.id)

@@ -32,6 +32,7 @@ logger = logging.getLogger(__name__)
 DAILY_TOTAL_ASIN = "__DAILY_TOTAL__"
 
 VENDOR_MARKETPLACE_MISMATCH = "VENDOR_MARKETPLACE_MISMATCH"
+VENDOR_PENDING_MESSAGE = "Amazon accepted Vendor Retail sales reports for automatic recovery after processing."
 
 # Vendor sales data settles with a few days of lag; the current (incomplete)
 # reporting period is never requested.
@@ -652,7 +653,7 @@ class DataExtractionService:
                         warning_messages.append("Amazon rejected the selected marketplace for this Vendor account.")
                         warning_codes.append(VENDOR_MARKETPLACE_MISMATCH)
                     elif self.vendor_sales_months_skipped and self.vendor_sales_months_skipped == self.vendor_sales_windows_pending:
-                        warning_messages.append("Amazon accepted Vendor Retail sales reports for automatic recovery after processing.")
+                        warning_messages.append(VENDOR_PENDING_MESSAGE)
                         warning_codes.append("VENDOR_REPORT_PENDING")
                     elif self.vendor_sales_months_skipped:
                         warning_messages.append("Amazon did not supply all requested Vendor Retail sales dates.")
@@ -724,6 +725,12 @@ class DataExtractionService:
             account.sync_error_code = warning_codes[0] if warning_codes else None
             account.sync_error_kind = "warning" if warning_messages else None
             await self.db.flush()
+            if warning_messages == [VENDOR_PENDING_MESSAGE]:
+                # Recovery can finish while the inventory / Ads steps are running.
+                from app.services.vendor_sales_receipts import reconcile_pending_vendor_warning
+
+                if await reconcile_pending_vendor_warning(self.db, account.id):
+                    warning_messages.clear()
 
             return {
                 "status": "success",
@@ -1002,9 +1009,11 @@ class DataExtractionService:
         return await VendorSalesReceipts(self).load(client, account, start, end, view, wait, sourcing_only)
 
     async def resume_vendor_sales_reports(self, account, organization=None, *, limit=20):
-        from app.services.vendor_sales_receipts import VendorSalesReceipts
+        from app.services.vendor_sales_receipts import VendorSalesReceipts, reconcile_pending_vendor_warning
 
-        return await VendorSalesReceipts(self).resume(account, organization, limit)
+        count = await VendorSalesReceipts(self).resume(account, organization, limit)
+        await reconcile_pending_vendor_warning(self.db, account.id)
+        return count
 
     async def sync_vendor_sales_data(
         self,
