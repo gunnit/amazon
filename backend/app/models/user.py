@@ -18,6 +18,15 @@ class UserRole(str, enum.Enum):
     VIEWER = "viewer"
 
 
+class RevokedToken(Base):
+    """Identifiers only. Never persist bearer credentials."""
+
+    __tablename__ = "revoked_tokens"
+
+    jti: Mapped[str] = mapped_column(String(128), primary_key=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+
+
 class User(Base):
     """User model."""
     __tablename__ = "users"

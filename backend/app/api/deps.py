@@ -1,17 +1,19 @@
 """API dependencies."""
 import logging
 import time
+from datetime import datetime, timezone
 from typing import Optional, Annotated
 from uuid import UUID
 from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select
+from sqlalchemy import select, delete, func
+from sqlalchemy.dialects.postgresql import insert
 
 from app.config import settings
 from app.db.session import get_db
 from app.core.security import decode_token
-from app.models.user import User, Organization, OrganizationMember, UserRole
+from app.models.user import RevokedToken, User, Organization, OrganizationMember, UserRole
 
 logger = logging.getLogger(__name__)
 
@@ -46,13 +48,13 @@ def _get_redis():
         client.ping()
         _redis_client = client
     except Exception:
-        logger.warning("Redis unavailable; rate limiting and token revocation disabled")
+        logger.warning("Redis unavailable; using local limits and database revocations")
         _redis_client = None
     return _redis_client
 
 
 def is_token_revoked(jti: str) -> bool:
-    """Check the JTI blacklist. Degrades open if Redis is unavailable."""
+    """Honor revocations issued by previous releases during the transition."""
     if not jti:
         return False
     client = _get_redis()
@@ -61,30 +63,22 @@ def is_token_revoked(jti: str) -> bool:
     try:
         return bool(client.exists(f"jwt:revoked:{jti}"))
     except Exception:
-        logger.warning("Token revocation check failed; allowing request", exc_info=True)
+        logger.warning("Legacy Redis check failed; using database revocations", exc_info=True)
         return False
 
 
-def revoke_token(jti: str, exp: Optional[int]) -> bool:
-    """Add a JTI to the blacklist until the token would have expired.
-
-    Returns True if the revocation was persisted. Fails closed: callers
-    (logout) should surface an error if this returns False.
-    """
-    if not jti:
+async def revoke_token(db: AsyncSession, jti: str, exp: int) -> bool:
+    """Atomically consume an identifier. A concurrent redemption cannot also win."""
+    if not jti or not exp:
         return False
-    client = _get_redis()
-    if client is None:
-        return False
-    ttl = 3600
-    if exp:
-        ttl = max(1, int(exp - time.time()))
-    try:
-        client.set(f"jwt:revoked:{jti}", "1", ex=ttl)
-        return True
-    except Exception:
-        logger.warning("Failed to revoke token", exc_info=True)
-        return False
+    await db.execute(delete(RevokedToken).where(RevokedToken.expires_at <= func.now()))
+    claimed = await db.scalar(
+        insert(RevokedToken)
+        .values(jti=jti, expires_at=datetime.fromtimestamp(exp, tz=timezone.utc))
+        .on_conflict_do_nothing(index_elements=["jti"])
+        .returning(RevokedToken.jti)
+    )
+    return claimed is not None
 
 
 # Number of proxies we control between the internet and this process. Render
@@ -198,20 +192,21 @@ async def get_current_user(
         )
 
     user_id = payload.get("sub")
-    if user_id is None:
+    if not user_id or not payload.get("jti") or not payload.get("exp"):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid token payload",
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    result = await db.execute(select(User).where(User.id == UUID(user_id)))
+    revoked = select(RevokedToken.jti).where(RevokedToken.jti == payload["jti"]).exists()
+    result = await db.execute(select(User).where(User.id == UUID(user_id), ~revoked))
     user = result.scalar_one_or_none()
 
     if user is None:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="User not found",
+            detail="User unavailable or token revoked",
             headers={"WWW-Authenticate": "Bearer"},
         )
 
