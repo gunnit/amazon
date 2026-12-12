@@ -41,6 +41,8 @@ import {
 } from '@/components/ui/select'
 import { Switch } from '@/components/ui/switch'
 import { ConfirmDialog } from '@/components/catalog/ConfirmDialog'
+import { QueryError } from '@/components/QueryError'
+import { emailIssueDescriptions } from '@/lib/emailStatus'
 
 type ScheduleConfig = {
   weekday?: number
@@ -189,13 +191,16 @@ export function ScheduledReportsPanel() {
     queryFn: () => reportsApi.listSchedules(),
   })
 
-  const { data: emailStatus } = useQuery({
+  const { data: emailStatus, isError: emailStatusError, refetch: retryEmailStatus } = useQuery({
     queryKey: ['reports-email-status'],
     queryFn: () => reportsApi.getEmailStatus(),
   })
-  // Promising a "next run" the scheduler will never fire is worse than saying
-  // nothing — the banner above already uses this same signal.
-  const schedulerActive = emailStatus?.worker_available !== false
+  const schedulerActive = emailStatusError ? undefined : emailStatus?.worker_available
+  const warnings: string[] = []
+  if (emailStatus && (!emailStatus.email_configured || emailStatus.sender_verified !== true || emailStatus.email_issue)) {
+    warnings.push(...emailIssueDescriptions(t, emailStatus, emailStatus.email_status_message, !emailStatus.email_configured))
+  }
+  if (schedulerActive === false) warnings.push(t('scheduledReports.workerNotAvailable'))
 
   const { data: accounts = [] } = useQuery<AmazonAccount[]>({
     queryKey: ['accounts'],
@@ -350,26 +355,16 @@ export function ScheduledReportsPanel() {
           </Button>
         </CardHeader>
         <CardContent>
-          {emailStatus && (!emailStatus.email_configured || emailStatus.sender_verified === false || !emailStatus.worker_available) ? (
+          {emailStatusError ? (
+            <QueryError message={t('scheduledReports.statusUnavailable')} retry={retryEmailStatus} />
+          ) : warnings.length > 0 ? (
             <div className="mb-4 space-y-2">
-              {!emailStatus.email_configured ? (
-                <div className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900 dark:border-amber-900 dark:bg-amber-950/30 dark:text-amber-200">
+              {warnings.map(message => (
+                <div key={message} role="status" className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900 dark:border-amber-900 dark:bg-amber-950/30 dark:text-amber-200">
                   <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
-                  <span>{t('scheduledReports.emailNotConfigured')}</span>
+                  <span>{message}</span>
                 </div>
-              ) : null}
-              {emailStatus.email_configured && emailStatus.sender_verified === false ? (
-                <div className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900 dark:border-amber-900 dark:bg-amber-950/30 dark:text-amber-200">
-                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
-                  <span>{emailStatus.email_status_message || t('scheduledReports.emailSenderUnverified')}</span>
-                </div>
-              ) : null}
-              {!emailStatus.worker_available ? (
-                <div className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900 dark:border-amber-900 dark:bg-amber-950/30 dark:text-amber-200">
-                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
-                  <span>{t('scheduledReports.workerNotAvailable')}</span>
-                </div>
-              ) : null}
+              ))}
             </div>
           ) : null}
           {isLoading ? (
@@ -407,9 +402,11 @@ export function ScheduledReportsPanel() {
                       <div className="grid gap-1 text-sm text-muted-foreground sm:grid-cols-2">
                         <span>
                           {t('scheduledReports.nextRun')}:{' '}
-                          {schedulerActive
-                            ? formatTimestamp(schedule.next_run_at, locale)
-                            : t('scheduledReports.notScheduled')}
+                          {!schedule.is_enabled || schedulerActive === false
+                            ? t('scheduledReports.notScheduled')
+                            : schedulerActive === true
+                              ? formatTimestamp(schedule.next_run_at, locale)
+                              : t('comparison.valueNotAvailable')}
                         </span>
                         <span>{t('scheduledReports.lastRun')}: {formatTimestamp(schedule.last_run_at, locale)}</span>
                         <span>{t('scheduledReports.accountsCount', { n: schedule.account_ids.length || accounts.length })}</span>

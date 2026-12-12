@@ -129,6 +129,10 @@ class EmailDeliveryStatus(BaseModel):
     """Read model describing whether outbound email can actually be delivered."""
     status: Literal["configured", "missing_credentials", "error"]
     provider: str = "sendgrid"
+    sender_verified: Optional[bool] = None
+    email_issue: Optional[Literal[
+        "missing_credentials", "sender_unverified", "access_denied", "credits_exhausted", "check_unavailable"
+    ]] = None
     from_email: Optional[str] = None
     detail: Optional[str] = None
 

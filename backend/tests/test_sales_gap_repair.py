@@ -255,17 +255,70 @@ async def test_sparse_vendor_gap_uses_only_proven_nearby_shipments(fake_service,
 
 
 @pytest.mark.asyncio
-async def test_anchored_vendor_requests_share_five_window_budget(fake_service):
+@pytest.mark.parametrize("case,expected", [
+    ("zero_neighbors", "past"),
+    ("prior_attempt", "future"),
+    ("both_tried", None),
+    ("pending_before", "future"),
+    ("pending_both", None),
+    ("other_gap", "future"),
+    ("near_start", "future"),
+    ("near_end", "past"),
+    ("too_narrow", None),
+    ("nonzero", "positive"),
+    ("other_error", None),
+])
+async def test_sparse_vendor_retry_includes_only_observed_neighbors(fake_service, monkeypatch, case, expected):
+    class FixedDate(date):
+        @classmethod
+        def today(cls):
+            return settled + timedelta(days=VENDOR_REPORT_LAG_DAYS)
+
+    monkeypatch.setattr(extraction_runner, "date", FixedDate)
+    first, last = date(2025, 9, 13), date(2025, 9, 16)
+    past, future = (date(2025, 9, 2), last), (first, date(2025, 9, 27))
+    earliest = date(2025, 9, 3) if case in {"near_start", "too_narrow"} else date(2025, 8, 29)
+    settled = date(2025, 9, 26) if case in {"near_end", "too_narrow"} else date(2025, 10, 1)
+    prior, later = date(2025, 9, 11), date(2025, 9, 18)
+    # Keep out-of-bounds markers in the fake result to exercise the planner's
+    # limits independently of the SQL date filter.
+    existing = {date(2025, 8, 29) + timedelta(days=n) for n in range(34)}
+    existing -= {first + timedelta(days=n) for n in range(4)}
+    shipments = {date(2025, 8, 29), date(2025, 10, 1)}
+    code = "REPORT_FATAL" if case == "other_error" else "VENDOR_SALES_INCOMPLETE"
+    receipts = [(first, last, "failed", code)]
+    if case in {"prior_attempt", "both_tried"}:
+        receipts.append((*past, "completed", "VENDOR_SALES_INCOMPLETE"))
+    if case == "both_tried":
+        receipts.append((*future, "completed", None))
+    if case in {"pending_before", "pending_both"}:
+        receipts.append((prior, prior, "pending", None))
+    if case == "pending_both":
+        receipts.append((later, later, "pending", None))
+    if case == "other_gap":
+        existing.remove(prior)
+        receipts.append((prior, prior, "failed", "REPORT_FATAL"))
+    if case == "nonzero":
+        shipments.add(later)
+    db = FakeRepairDb(_account(AccountType.VENDOR), earliest, existing, receipts, shipments)
+    await _repair_sales_gaps_one(uuid4(), _session_factory(db))
+    windows = {"past": past, "future": future, "positive": (first, later)}
+    assert fake_service.calls == ([("vendor", *windows[expected])] if expected else [])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("distance", [1, 14])
+async def test_anchored_vendor_requests_share_five_window_budget(fake_service, distance):
     end = date.today() - timedelta(days=VENDOR_REPORT_LAG_DAYS)
     earliest = end - timedelta(days=99)
     gaps = [end - timedelta(days=15 * n) for n in range(7)]
     existing = {end - timedelta(days=n) for n in range(100)} - set(gaps)
     receipts = [(day, day, "completed", "VENDOR_SALES_INCOMPLETE") for day in gaps]
-    anchors = {day - timedelta(days=1) for day in gaps}
+    anchors = {day - timedelta(days=1) for day in gaps} if distance == 1 else set()
     db = FakeRepairDb(_account(AccountType.VENDOR), earliest, existing, receipts, anchors)
     await _repair_sales_gaps_one(uuid4(), _session_factory(db))
     assert fake_service.calls == [
-        ("vendor", day - timedelta(days=1), day) for day in gaps[:SALES_GAP_MAX_WINDOWS_PER_ACCOUNT]
+        ("vendor", day - timedelta(days=distance), day) for day in gaps[:SALES_GAP_MAX_WINDOWS_PER_ACCOUNT]
     ]
 
 

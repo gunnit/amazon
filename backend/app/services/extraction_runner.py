@@ -866,8 +866,8 @@ def _missing_date_windows(
     return windows
 
 
-def _anchored_vendor_windows(first, last, shipments, existing, blocked, recent):
-    """Include a known shipment when Amazon returned an empty sparse interval."""
+def _anchored_vendor_windows(first, last, shipments, existing, blocked, recent, start, end):
+    """Include observed neighbors when Amazon returned an empty sparse interval."""
     from app.services.data_extraction import VENDOR_DAY_WINDOW_MAX_DAYS
 
     reach = timedelta(days=VENDOR_DAY_WINDOW_MAX_DAYS - 1)
@@ -876,8 +876,16 @@ def _anchored_vendor_windows(first, last, shipments, existing, blocked, recent):
     after = min((d for d in shipments if last < d <= last + reach), default=None)
     # At most one attempt from either side. Use the closest shipment first
     # so a single request can cover as many missing dates as possible.
-    anchors = [day for day in (after, before) if day is not None]
-    for day in sorted(anchors, key=lambda d: min(abs(first - d), abs(last - d))):
+    anchors = sorted(
+        (day for day in (after, before) if day is not None),
+        key=lambda d: min(abs(first - d), abs(last - d)),
+    )
+    if not anchors and last - first < reach:
+        # A wider DAY report can contain explicit totals even when every
+        # neighboring shipment was zero. Both candidates span the whole gap,
+        # so the first eligible window ends the search. Prefer earlier days.
+        anchors = [day for day in (last - reach, first + reach) if start <= day <= end]
+    for day in anchors:
         if first > last:
             break
         if day < first:
@@ -938,7 +946,7 @@ async def _vendor_gap_windows(db, account, existing, shipments, start, end):
             if (left, last) in incomplete:
                 # Only bridge observed days. Other gaps get their own quota
                 # and no request crosses a pending or already planned window.
-                windows.extend(_anchored_vendor_windows(left, last, shipments, existing, blocked, recent))
+                windows.extend(_anchored_vendor_windows(left, last, shipments, existing, blocked, recent, start, end))
             elif (left, last) not in deferred:
                 windows.append((left, last))
             last = left - timedelta(days=1)

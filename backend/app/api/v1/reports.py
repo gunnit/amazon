@@ -1,8 +1,9 @@
 """Reports and data endpoints."""
+import asyncio
 from typing import List, Optional
 from datetime import date, datetime, time as dt_time, timedelta, timezone
 from uuid import UUID
-from fastapi import APIRouter, HTTPException, Query, status
+from fastapi import APIRouter, HTTPException, Query, Request, status
 from fastapi.responses import Response, StreamingResponse
 from sqlalchemy import and_, select, func, Date, cast
 from sqlalchemy.orm import selectinload
@@ -11,7 +12,7 @@ from app.api.deps import CurrentUser, CurrentOrganization, DbSession
 from app.config import settings
 from app.models.amazon_account import AmazonAccount
 from app.models.order import Order, OrderItem
-from app.models.scheduled_report import ScheduledReport, ScheduledReportRun
+from app.models.scheduled_report import ScheduledReport
 from app.models.sales_data import SalesData
 from app.services.data_extraction import DAILY_TOTAL_ASIN
 from app.services.sales_metrics import display_revenue_expr, display_units_expr, has_display_sale, total_order_items_expr
@@ -42,11 +43,7 @@ router = APIRouter()
 
 
 def _broker_reachable() -> bool:
-    """Best-effort check that the Celery broker is reachable.
-
-    A negative result means scheduled runs won't fire automatically, so the UI
-    can nudge operators toward 'Run now'. Never raises.
-    """
+    """Best-effort fallback for deployments using Celery beat."""
     try:
         from kombu import Connection
 
@@ -57,85 +54,40 @@ def _broker_reachable() -> bool:
         return False
 
 
-def _check_sender_verified() -> Optional[bool]:
-    """Best-effort, non-sending check that the configured sender can deliver.
+def _report_worker_available(scheduler) -> bool:
+    """Prefer a live report scan on this app before probing the Celery broker."""
+    if scheduler is not None:
+        from apscheduler.schedulers.base import STATE_RUNNING
 
-    Returns True/False when SendGrid's verified-senders API gives a clear
-    answer, or None when it can't be determined. Never raises.
-    """
-    if not settings.SENDGRID_API_KEY:
-        return None
-    try:
-        from app.services.notification_service import NotificationService
-
-        service = NotificationService(sendgrid_api_key=settings.SENDGRID_API_KEY)
-        return service.check_sender_verified(settings.SENDGRID_FROM_EMAIL)
-    except Exception:
-        return None
-
-
-async def _last_delivery_error(db: DbSession, organization_id) -> Optional[str]:
-    """Surface the error from the most recent failed delivery, if any.
-
-    Used as an honest fallback so the UI can show that sends are currently
-    failing even when a live sender check is inconclusive. Never raises.
-    """
-    try:
-        query = (
-            select(ScheduledReportRun.error_message)
-            .where(
-                ScheduledReportRun.organization_id == organization_id,
-                ScheduledReportRun.delivery_status.in_(("failed", "not_configured")),
-                ScheduledReportRun.error_message.isnot(None),
-            )
-            .order_by(ScheduledReportRun.triggered_at.desc())
-            .limit(1)
-        )
-        result = await db.execute(query)
-        return result.scalar_one_or_none()
-    except Exception:
-        return None
+        # APScheduler's 'running' property is also true while paused.
+        if scheduler.state == STATE_RUNNING:
+            scan = scheduler.get_job("scheduled-report-scan")
+            if scan is not None and scan.next_run_time is not None:
+                return True
+    return _broker_reachable()
 
 
 @router.get("/email-status")
 async def get_reports_email_status(
+    request: Request,
     current_user: CurrentUser,
     organization: CurrentOrganization,
     db: DbSession,
 ):
-    """Expose email/worker readiness so the UI can warn without exposing secrets.
+    """Report sender readiness separately from the service that generates reports."""
+    from app.services.notification_service import NotificationService
 
-    ``email_configured`` means "a SendGrid key is present". ``sender_verified``
-    is the honest signal of whether a real send can actually succeed: it is the
-    result of a cheap, read-only SendGrid check (no live email sent), falling
-    back to None when unknown. ``email_status_message`` carries a human-readable
-    reason (e.g. an unverified sender or the last delivery error) for the UI.
-    """
-    configured = bool(settings.SENDGRID_API_KEY)
-    from_email = settings.SENDGRID_FROM_EMAIL
-
-    sender_verified: Optional[bool] = None
-    message: Optional[str] = None
-    if configured:
-        sender_verified = _check_sender_verified()
-        if sender_verified is False:
-            message = (
-                f"Mittente {from_email} non verificato su SendGrid: "
-                "gli invii falliranno finché la Sender Identity non è verificata."
-            )
-        elif sender_verified is None:
-            # Live check inconclusive — surface the last real failure if we have one.
-            message = await _last_delivery_error(db, organization.id)
-    else:
-        message = "Invio email non configurato: chiave SendGrid mancante sul server."
-
+    readiness, worker = await asyncio.gather(
+        NotificationService(settings.SENDGRID_API_KEY).delivery_readiness(settings.SENDGRID_FROM_EMAIL),
+        asyncio.to_thread(_report_worker_available, getattr(request.app.state, "scheduler", None)),
+    )
     return {
-        "email_configured": configured,
-        "from_email": from_email,
-        "worker_available": _broker_reachable(),
-        # Honest "can it actually send?" signal: True/False/None (unknown).
-        "sender_verified": sender_verified,
-        "email_status_message": message,
+        "email_configured": bool(settings.SENDGRID_API_KEY),
+        "from_email": readiness.from_email,
+        "worker_available": worker,
+        "sender_verified": readiness.sender_verified,
+        "email_issue": readiness.email_issue,
+        "email_status_message": readiness.detail if readiness.email_issue else None,
     }
 
 

@@ -317,9 +317,11 @@ async def lifespan(app: FastAPI):
             logger.exception("Failed to start in-process scheduler")
             scheduler = None
 
+    app.state.scheduler = scheduler
     try:
         yield
     finally:
+        app.state.scheduler = None
         logger.info("Shutting down Inthezon Platform API")
         if scheduler is not None:
             try:

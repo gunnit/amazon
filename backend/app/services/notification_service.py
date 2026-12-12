@@ -1,5 +1,7 @@
 """Notification service for email and alerts."""
+import asyncio
 import base64
+import json
 from html import escape
 from typing import List, Optional, Dict, Any
 import logging
@@ -7,6 +9,7 @@ import logging
 logger = logging.getLogger(__name__)
 
 # Actionable error states surfaced to operators and the UI (Italian copy).
+EMAIL_CREDITS_EXHAUSTED = "Crediti di invio esauriti. Controlla il piano Email API su SendGrid."
 EMAIL_ERROR_NOT_CONFIGURED = "Invio email non configurato: chiave SendGrid mancante sul server."
 
 
@@ -85,45 +88,92 @@ class NotificationService:
             logger.error("Failed to send email via SendGrid: %s", self.last_error)
             return False
 
-    def check_sender_verified(self, from_email: Optional[str] = None) -> Optional[bool]:
-        """Best-effort check that ``from_email`` is a verified SendGrid sender.
-
-        Uses SendGrid's read-only verified-senders API (a cheap GET) so it does
-        NOT send a live email. Returns ``True``/``False`` when the answer is
-        known, or ``None`` when it can't be determined (no key, network/library
-        failure, unexpected payload). Never raises.
-        """
-        if not self.sendgrid_api_key:
-            return None
-
-        if from_email is None:
-            from app.config import settings
-            from_email = settings.SENDGRID_FROM_EMAIL
-
+    @staticmethod
+    def _read_provider(resource):
+        """Read only status data. A send-only key may not allow account inspection."""
         try:
-            from sendgrid import SendGridAPIClient
+            response = resource.get(timeout=2)
+            if response.status_code == 200:
+                return json.loads(response.body), False
+            return None, response.status_code == 401
+        except Exception as exc:
+            # Do not log provider output, account information or credential details.
+            return None, getattr(exc, "status_code", None) == 401
 
-            sg = SendGridAPIClient(self.sendgrid_api_key)
-            response = sg.client.verified_senders.get()
-            if response.status_code not in (200, 201):
-                return None
-
-            body = response.body
-            if isinstance(body, (bytes, bytearray)):
-                body = body.decode("utf-8", errors="replace")
-            import json
-
-            payload = json.loads(body) if isinstance(body, str) else body
-            results = (payload or {}).get("results", [])
-            target = (from_email or "").strip().lower()
-            for entry in results:
-                from_addr = (entry.get("from_email") or "").strip().lower()
-                if from_addr == target:
-                    return bool(entry.get("verified"))
+    @staticmethod
+    def _verified_identity(sender, senders, domains):
+        """A sender may be verified individually or by its exact sending domain."""
+        address = sender.strip().lower()
+        if not address or "@" not in address:
             return False
-        except Exception as exc:  # noqa: BLE001 - status check must never raise
-            logger.warning("SendGrid sender verification check failed: %s", exc)
+        domain = address.rsplit("@", 1)[1]
+        rows = senders.get("results") if isinstance(senders, dict) else None
+        if isinstance(rows, list) and any(
+            isinstance(row, dict) and row.get("verified") is True
+            and str(row.get("from_email", "")).strip().lower() == address
+            for row in rows
+        ):
+            return True
+        if isinstance(domains, list) and any(
+            isinstance(row, dict) and row.get("valid") is True
+            and str(row.get("domain", "")).strip().lower().rstrip(".") == domain
+            for row in domains
+        ):
+            return True
+        # A first page is not proof of absence when more results may exist.
+        if not isinstance(rows, list) or not isinstance(domains, list):
             return None
+        metadata = senders.get("_metadata") or {}
+        if not isinstance(metadata, dict) or metadata.get("next") or len(domains) >= 20:
+            return None
+        return False
+
+    async def delivery_readiness(self, from_email: str):
+        """Non-delivering checks shared by settings and scheduled reports."""
+        from app.schemas.user import EmailDeliveryStatus
+
+        verified = None
+        issue = None
+        if not self.sendgrid_api_key:
+            issue = "missing_credentials"
+        else:
+            try:
+                from sendgrid import SendGridAPIClient
+
+                client = SendGridAPIClient(self.sendgrid_api_key).client
+                identity, domain, balance = await asyncio.gather(*(
+                    asyncio.to_thread(self._read_provider, endpoint)
+                    for endpoint in (client.verified_senders, client.whitelabel.domains, client.user.credits)
+                ))
+                verified = self._verified_identity(from_email or "", identity[0], domain[0])
+                credits = balance[0] if isinstance(balance[0], dict) else {}
+                # Paid accounts may use overage after exhausting included credits.
+                # A zero allocation, or a zero daily free balance, needs attention.
+                if (credits.get("remain") == 0 and
+                        (credits.get("total") == 0 or credits.get("reset_frequency") == "daily")):
+                    issue = "credits_exhausted"
+                elif all(probe[1] for probe in (identity, domain, balance)):
+                    issue = "access_denied"
+                elif verified is False:
+                    issue = "sender_unverified"
+                elif verified is None:
+                    issue = "check_unavailable"
+            except Exception:
+                issue = "check_unavailable"
+
+        messages = {
+            "missing_credentials": EMAIL_ERROR_NOT_CONFIGURED,
+            "sender_unverified": _sender_unverified_message(from_email),
+            "access_denied": "SendGrid ha rifiutato l’accesso. Controlla la chiave API e i permessi.",
+            "credits_exhausted": EMAIL_CREDITS_EXHAUSTED,
+            "check_unavailable": "Impossibile verificare il mittente su SendGrid. Riprova più tardi.",
+            None: "Mittente verificato su SendGrid. La consegna non è stata verificata.",
+        }
+        status = "configured" if issue is None else "error"
+        return EmailDeliveryStatus(
+            status="missing_credentials" if issue == "missing_credentials" else status,
+            from_email=from_email, detail=messages[issue], email_issue=issue, sender_verified=verified,
+        )
 
     @staticmethod
     def _classify_send_error(error: Exception, from_email: str) -> str:
@@ -134,8 +184,12 @@ class NotificationService:
             body = body.decode("utf-8", errors="replace")
         body_text = (body or "").lower()
 
-        if status_code == 403 or "sender identity" in body_text or "verified sender" in body_text:
+        if "maximum credits exceeded" in body_text:
+            return EMAIL_CREDITS_EXHAUSTED
+        if "sender identity" in body_text or "verified sender" in body_text:
             return _sender_unverified_message(from_email)
+        if status_code == 403:
+            return "Invio non autorizzato. Controlla i permessi della chiave API su SendGrid."
         if status_code == 401 or "authorization grant" in body_text:
             return "Chiave SendGrid non valida o revocata: aggiorna le credenziali sul server."
         if status_code:

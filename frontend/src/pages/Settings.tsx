@@ -29,6 +29,8 @@ import type { MemberInvite, OfferedRole, OrgRole } from '@/services/api'
 import { useTranslation } from '@/i18n'
 import { apiErrorDetail } from '@/lib/apiError'
 import { GoogleSheetsIntegration } from '@/components/settings/GoogleSheetsIntegration'
+import { QueryError } from '@/components/QueryError'
+import { emailIssueDescriptions } from '@/lib/emailStatus'
 import { cn } from '@/lib/utils'
 import { eyebrow, fieldInput, ghostButton, inkButton, tabTrigger } from '@/lib/editorial'
 import { SectionMark } from '@/components/shared/SectionMark'
@@ -82,11 +84,16 @@ export default function Settings() {
     queryFn: () => authApi.getNotificationPreferences(),
   })
 
-  // Real outbound-email delivery state (SendGrid config + sender).
-  const { data: emailStatus } = useQuery({
+  const { data: emailStatus, isError: emailStatusError, refetch: retryEmailStatus } = useQuery({
     queryKey: ['email-status'],
     queryFn: () => authApi.getEmailStatus(),
+    enabled: activeTab === 'notifications',
   })
+  const verified = emailStatus?.status === 'configured' && !emailStatus.email_issue &&
+    emailStatus.sender_verified === true
+  const emailNotes = verified ? [t('settings.emailVerificationNote')] : emailStatus
+    ? emailIssueDescriptions(t, emailStatus, emailStatus.status === 'configured' ? null : emailStatus.detail, emailStatus.status === 'missing_credentials')
+    : []
 
   useEffect(() => {
     if (organization) {
@@ -664,28 +671,32 @@ export default function Settings() {
 
         <TabsContent value="notifications" className="mt-8">
           <SettingsSection title={t('settings.notifTitle')} hint={t('settings.notifDesc')}>
-            {emailStatus && (
+            {emailStatusError ? (
+              <QueryError message={t('emailStatus.checkUnavailable')} retry={retryEmailStatus} />
+            ) : emailStatus && (
               <div
+                role="status"
                 className={cn(
                   'border-l-2 py-1 pl-4',
-                  emailStatus.status === 'configured' ? 'border-emerald-500' : 'border-amber-500',
+                  verified ? 'border-emerald-500' : 'border-amber-500',
                 )}
               >
                 <p
                   className={cn(
                     'text-sm font-medium',
-                    emailStatus.status === 'configured'
+                    verified
                       ? 'text-emerald-700 dark:text-emerald-400'
                       : 'text-amber-700 dark:text-amber-400',
                   )}
                 >
-                  {emailStatus.status === 'configured'
-                    ? t('settings.emailDeliveryConfigured')
-                    : t('settings.emailDeliveryMissing')}
+                  {verified ? t('settings.emailSenderVerified')
+                    : emailStatus.status === 'missing_credentials'
+                      ? t('settings.emailDeliveryMissing')
+                      : t('settings.emailVerificationError')}
                 </p>
-                {emailStatus.detail && (
-                  <p className="mt-0.5 text-xs leading-5 text-muted-foreground">{emailStatus.detail}</p>
-                )}
+                {emailNotes.map(note => (
+                  <p key={note} className="mt-0.5 text-xs leading-5 text-muted-foreground">{note}</p>
+                ))}
               </div>
             )}
             <div>

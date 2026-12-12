@@ -259,6 +259,77 @@ test('an account summary outage does not leave a scoped dashboard spinning or br
   await expect(page.getByRole('heading', { name: 'Vendor Test' })).toBeVisible()
 })
 
+test('notification settings distinguish email problems, missing credentials and a verified sender', async ({ page }) => {
+  await localData(page)
+  let status = 'error'
+  let confirmed = false
+  let issue: string | null = 'credits_exhausted'
+  await page.route('**/auth/me/email-status', route => route.fulfill({
+    json: {
+      status, email_issue: issue, detail: 'Provider detail',
+      sender_verified: issue === 'credits_exhausted' ? false : status === 'configured' ? (confirmed || undefined) : null,
+    },
+  }))
+  await page.goto('/settings?tab=notifications')
+  await expect(page.getByText(/ci sono crediti disponibili per l’invio delle email/)).toBeVisible()
+  await expect(page.getByText(/non ha verificato l’indirizzo del mittente/)).toBeVisible()
+  await expect(page.getByText('Invio email non configurato')).toHaveCount(0)
+  await expect(page.getByText('Provider detail')).toHaveCount(0)
+  issue = null
+  await page.reload()
+  await expect(page.getByText('Provider detail')).toBeVisible()
+  status = 'missing_credentials'
+  issue = 'missing_credentials'
+  await page.reload()
+  await expect(page.getByText(/Mancano le credenziali email/)).toBeVisible()
+  status = 'configured'
+  issue = null
+  await page.reload()
+  await expect(page.getByText(/Impossibile verificare il mittente email/)).toBeVisible()
+  await expect(page.getByText('Mittente email verificato')).toHaveCount(0)
+  confirmed = true
+  await page.reload()
+  await expect(page.getByText('Mittente email verificato')).toBeVisible()
+  await expect(page.getByText(/non garantisce la consegna/)).toBeVisible()
+})
+
+test('scheduled reports show unknown sender status independently of scheduler availability', async ({ page }) => {
+  await localData(page)
+  await page.addInitScript(() => {
+    localStorage.setItem('language-storage', JSON.stringify({ state: { language: 'en' }, version: 0 }))
+  })
+  const status = {
+    email_configured: true, worker_available: true, sender_verified: null as boolean | null,
+    email_status_message: 'Provider detail', email_issue: 'check_unavailable' as string | null,
+  }
+  await page.route('**/reports/email-status', route => route.fulfill({ json: status }))
+  await page.route('**/reports/schedules', route => route.fulfill({ json: [{
+    id, name: 'Weekly', format: 'excel', frequency: 'weekly', report_types: ['sales'],
+    recipients: [], account_ids: [], is_enabled: true, next_run_at: '2026-12-17T09:00:00Z',
+  }] }))
+  await page.goto('/performance?tab=export')
+  await expect(page.getByText(/Could not check the email sender\. Try again later/)).toBeVisible()
+  await expect(page.getByText(/Next run: .*2026/)).toBeVisible()
+  status.email_issue = 'access_denied'
+  status.worker_available = false
+  await page.reload()
+  await expect(page.getByText(/email provider denied access/)).toBeVisible()
+  await expect(page.getByText(/Scheduled runs are inactive/)).toBeVisible()
+  await expect(page.getByText('Next run: Not scheduled')).toBeVisible()
+  status.email_issue = null
+  await page.reload()
+  await expect(page.getByText('Provider detail')).toBeVisible()
+  status.sender_verified = false
+  status.email_issue = 'credits_exhausted'
+  await page.reload()
+  await expect(page.getByText(/no available sending credits/)).toBeVisible()
+  await expect(page.getByText(/has not verified the sender address/)).toBeVisible()
+  status.email_issue = 'sender_unverified'
+  await page.reload()
+  await expect(page.getByText(/has not verified the sender address/)).toBeVisible()
+  await expect(page.getByText(/no available sending credits/)).toHaveCount(0)
+})
+
 test('mobile PowerPoint export submits only the selected sections and the inclusive dates', async ({ page }) => {
   await localData(page)
   await page.setViewportSize({ width: 390, height: 650 })
