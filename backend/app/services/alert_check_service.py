@@ -510,7 +510,26 @@ async def _evaluate_bsr_drop(db, rule):
     return count
 
 
+async def _evaluate_product_trends(db, rule) -> int:
+    from app.models.amazon_account import AccountType, AmazonAccount
+    from app.services.data_extraction import VENDOR_REPORT_LAG_DAYS
+    from app.services.extraction_runner import SALES_GAP_PUBLISH_LAG_DAYS
+    from app.services.product_trends_service import ProductTrendsService
+
+    accounts = await db.execute(select(AmazonAccount.id, AmazonAccount.account_type).where(
+        AmazonAccount.organization_id == rule.organization_id,
+        AmazonAccount.is_active.is_(True),
+    ))
+    service = ProductTrendsService(db)
+    created = 0
+    for account_id, account_type in accounts.all():
+        lag = VENDOR_REPORT_LAG_DAYS if account_type == AccountType.VENDOR else SALES_GAP_PUBLISH_LAG_DAYS
+        created += await service.evaluate_account_alerts(rule, account_id, date.today() - timedelta(days=lag))
+    return created
+
+
 EVALUATORS = {
+    "product_trend": _evaluate_product_trends,
     "low_stock": _evaluate_low_stock,
     "sync_failure": _evaluate_sync_failure,
     "price_change": _evaluate_price_change,
@@ -598,8 +617,22 @@ async def _deliver_pending_alerts(db) -> int:
 async def check_alerts_once(SessionLocal) -> dict:
     """Evaluate every enabled alert rule, then deliver pending alerts."""
     from app.models.alert import AlertRule
+    from app.models.amazon_account import AmazonAccount
+    from app.services.product_trends_service import ProductTrendsService, TREND_ALERT_TYPE
 
     async with SessionLocal() as db:
+        # A dashboard visit no longer provisions or mutates a rule. Leave
+        # existing disabled rules alone, including intentionally paused ones.
+        unconfigured = await db.scalars(select(AmazonAccount.organization_id).where(
+            AmazonAccount.is_active.is_(True),
+            ~select(AlertRule.id).where(
+                AlertRule.organization_id == AmazonAccount.organization_id,
+                AlertRule.alert_type == TREND_ALERT_TYPE,
+            ).exists(),
+        ).distinct())
+        for org_id in unconfigured:
+            await ProductTrendsService(db)._ensure_trend_alert_rule(org_id)
+
         result = await db.execute(
             select(AlertRule).where(AlertRule.is_enabled == True)  # noqa: E712
         )
@@ -607,14 +640,17 @@ async def check_alerts_once(SessionLocal) -> dict:
 
         triggered = 0
         for rule in rules:
+            rule_id = rule.id
             evaluator = EVALUATORS.get(rule.alert_type)
             if evaluator is None:
-                # Readiness/trend rules are triggered by their own pipelines.
+                # Readiness rules are triggered by their own pipeline.
                 continue
             try:
-                triggered += await evaluator(db, rule)
+                async with db.begin_nested():
+                    count = await evaluator(db, rule)
+                triggered += count
             except Exception as exc:  # noqa: BLE001
-                logger.warning("Failed to check alert rule %s: %s", rule.id, exc)
+                logger.warning("Failed to check alert rule %s: %s", rule_id, exc)
 
         await db.commit()
 
@@ -629,12 +665,12 @@ async def check_alerts_once(SessionLocal) -> dict:
 
 
 async def send_daily_digests_once(SessionLocal) -> dict:
-    """Send yesterday's KPI digest to every opted-in active user."""
+    """Send daily metrics with explicit account coverage to each opted-in user."""
     from app.models.alert import Alert, AlertRule
-    from app.models.amazon_account import AmazonAccount
     from app.models.user import Organization, OrganizationMember, User
     from app.services.analytics_service import AnalyticsService
     from app.services.notification_service import NotificationService
+    from app.services.scheduled_report_utils import get_timezone, utcnow
 
     async with SessionLocal() as db:
         result = await db.execute(
@@ -649,34 +685,21 @@ async def send_daily_digests_once(SessionLocal) -> dict:
         analytics_service = AnalyticsService(db)
 
         sent_count = 0
+        metrics_by_org = {}
         for user, org in users:
             prefs = (org.settings or {}).get(f"notification_prefs_{user.id}") or {}
             if not prefs.get("daily_digest", True):
                 continue
             try:
-                account_ids = list(
-                    (
-                        await db.execute(
-                            select(AmazonAccount.id).where(
-                                AmazonAccount.organization_id == org.id,
-                                AmazonAccount.is_active == True,  # noqa: E712
-                            )
-                        )
-                    ).scalars().all()
-                )
-                if not account_ids:
+                if org.id not in metrics_by_org:
+                    try:
+                        today = utcnow().astimezone(get_timezone(org.timezone)).date()
+                    except ValueError:
+                        today = utcnow().date()
+                    metrics_by_org[org.id] = await analytics_service.daily_digest_metrics(org.id, today)
+                digest_kpis = metrics_by_org[org.id]
+                if not digest_kpis:
                     continue
-
-                yesterday = date.today() - timedelta(days=1)
-                kpis = await analytics_service.compute_dashboard_kpis(
-                    account_ids=account_ids,
-                    start_date=yesterday,
-                    end_date=yesterday,
-                )
-                digest_kpis = dict(kpis.get("current") or {})
-                changes = kpis.get("changes") or {}
-                digest_kpis["revenue_change"] = changes.get("revenue", 0) or 0
-                digest_kpis["units_change"] = changes.get("units", 0) or 0
 
                 alerts_rows = await db.execute(
                     select(Alert)

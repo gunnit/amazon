@@ -22,6 +22,59 @@ class AnalyticsService:
     def __init__(self, db: AsyncSession):
         self.db = db
 
+    async def daily_digest_metrics(self, organization_id: UUID, today: date) -> list[dict]:
+        """One comparison per active account, preserving nulls, currencies and actual report dates."""
+        from app.models.amazon_account import AccountType
+        from app.services.data_extraction import VENDOR_REPORT_LAG_DAYS
+
+        seller_date = today - timedelta(days=1)
+        vendor_date = today - timedelta(days=VENDOR_REPORT_LAG_DAYS)
+        dates = {seller_date, vendor_date}
+        dates.update({day - timedelta(days=1) for day in dates})
+        rows = (await self.db.execute(
+            select(
+                AmazonAccount.id, AmazonAccount.account_name, AmazonAccount.account_type,
+                SalesData.date, SalesData.currency,
+                display_revenue_expr().label("revenue"), display_units_expr().label("units"),
+            )
+            .select_from(AmazonAccount)
+            .outerjoin(SalesData, (
+                (SalesData.account_id == AmazonAccount.id)
+                & (SalesData.asin == DAILY_TOTAL_ASIN)
+                & SalesData.date.in_(dates)
+            ))
+            .where(AmazonAccount.organization_id == organization_id, AmazonAccount.is_active.is_(True))
+            .order_by(AmazonAccount.account_name, AmazonAccount.id)
+        )).all()
+
+        accounts = {row.id: row for row in rows}
+        observations = {(row.id, row.date): row for row in rows if row.date is not None}
+        metrics = []
+        for account_id, account in accounts.items():
+            vendor = account.account_type == AccountType.VENDOR
+            day = vendor_date if vendor else seller_date
+            current = observations.get((account_id, day))
+            previous = observations.get((account_id, day - timedelta(days=1)))
+            currency = current.currency if current else None
+            item = {
+                "account_name": account.account_name, "date": day, "currency": currency,
+                "vendor": vendor,
+            }
+            for key in ("revenue", "units"):
+                value = getattr(current, key, None)
+                baseline = getattr(previous, key, None)
+                if key == "revenue" and not currency:
+                    value = None
+                if key == "revenue" and previous and previous.currency != currency:
+                    baseline = None
+                item[key] = value
+                item[f"{key}_change"] = (
+                    float((value - baseline) * 100 / baseline)
+                    if value is not None and baseline is not None and baseline > 0 else None
+                )
+            metrics.append(item)
+        return metrics
+
     async def compute_dashboard_kpis(
         self,
         account_ids: List[UUID],

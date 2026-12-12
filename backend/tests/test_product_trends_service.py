@@ -1,4 +1,4 @@
-from datetime import date
+from datetime import date, timedelta
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -71,8 +71,14 @@ class FakeAsyncSession:
         self.flushes += 1
 
 
-def _sales_row(asin: str, day: date, revenue: float, units: int):
-    return SimpleNamespace(asin=asin, date=day, revenue=revenue, units=units)
+def _sales_row(asin: str, day: date, revenue: float, units: int, account_id):
+    return SimpleNamespace(asin=asin, date=day, revenue=revenue, units=units,
+                           account_ids=[account_id], currencies=["EUR"])
+
+
+def _daily_reports(account_id):
+    return [SimpleNamespace(account_id=account_id, date=date(2026, 3, 18) + timedelta(days=index), currency="EUR")
+            for index in range(14)]
 
 
 def _metadata_row(account_id, asin: str, title: str, category: str, current_bsr=None, review_count=None):
@@ -92,10 +98,6 @@ def _bsr_row(asin: str, day: date, bsr: int):
 
 def _inventory_row(asin: str, snapshot_date: date, current_inventory: int):
     return SimpleNamespace(asin=asin, snapshot_date=snapshot_date, current_inventory=current_inventory)
-
-
-def _recent_sales_row(asin: str, day: date, revenue: float, units: int):
-    return SimpleNamespace(asin=asin, date=day, revenue=revenue, units=units)
 
 
 def test_score_renormalizes_without_optional_signals():
@@ -124,17 +126,11 @@ async def test_get_product_trends_classifies_rising_declining_and_stable_product
     session = FakeAsyncSession(
         [
             [
-                *_make_window_rows("B0UP", date(2026, 3, 18), previous_revenue=100, current_revenue=140, previous_units=7, current_units=10),
-                *_make_window_rows("B0DOWN", date(2026, 3, 18), previous_revenue=200, current_revenue=120, previous_units=14, current_units=8),
-                *_make_window_rows("B0STABLE", date(2026, 3, 18), previous_revenue=100, current_revenue=103, previous_units=7, current_units=7),
+                *_make_window_rows("B0UP", date(2026, 3, 18), account_id, previous_revenue=100, current_revenue=140, previous_units=7, current_units=10),
+                *_make_window_rows("B0DOWN", date(2026, 3, 18), account_id, previous_revenue=200, current_revenue=120, previous_units=14, current_units=8),
+                *_make_window_rows("B0STABLE", date(2026, 3, 18), account_id, previous_revenue=100, current_revenue=103, previous_units=7, current_units=7),
             ],
-            [],
-            [date(2026, 3, 31)],
-            [
-                _recent_sales_row("B0UP", date(2026, 3, 24), 18.0, 2),
-                _recent_sales_row("B0UP", date(2026, 3, 31), 20.0, 3),
-                _recent_sales_row("B0DOWN", date(2026, 3, 31), 17.0, 2),
-            ],
+            _daily_reports(account_id),
             [
                 _metadata_row(account_id, "B0UP", "Winner", "Kitchen", current_bsr=800),
                 _metadata_row(account_id, "B0DOWN", "Decliner", "Home", current_bsr=1800),
@@ -176,8 +172,7 @@ async def test_get_product_trends_classifies_rising_declining_and_stable_product
     assert "Sales +40% vs previous 7 days" in products["B0UP"]["supporting_signals"]
     assert "BSR improved by 400 positions" in products["B0UP"]["supporting_signals"]
     assert [point["date"] for point in products["B0UP"]["recent_sales"]] == [
-        date(2026, 3, 24),
-        date(2026, 3, 31),
+        date(2026, 3, day) for day in range(18, 32)
     ]
     assert products["B0UP"]["recent_sales"][-1]["revenue"] == 20.0
 
@@ -188,13 +183,9 @@ async def test_get_product_trends_handles_missing_bsr_and_review_data():
     session = FakeAsyncSession(
         [
             [
-                *_make_window_rows("B0NOBSR", date(2026, 3, 18), previous_revenue=100, current_revenue=94, previous_units=7, current_units=7),
+                *_make_window_rows("B0NOBSR", date(2026, 3, 18), account_id, previous_revenue=100, current_revenue=94, previous_units=7, current_units=7),
             ],
-            [],
-            [date(2026, 3, 31)],
-            [
-                _recent_sales_row("B0NOBSR", date(2026, 3, 31), 13.0, 1),
-            ],
+            _daily_reports(account_id),
             [
                 _metadata_row(account_id, "B0NOBSR", "No BSR", "Kitchen", current_bsr=None, review_count=None),
             ],
@@ -235,19 +226,15 @@ async def test_get_product_trends_empty_response_uses_requested_language():
 
 
 @pytest.mark.asyncio
-async def test_declining_fast_creates_warning_alert():
+async def test_declining_fast_creates_warning_alert_only_in_scheduled_evaluation():
     account_id = uuid4()
     organization_id = uuid4()
     session = FakeAsyncSession(
         [
-            [
-                *_make_window_rows("B0ALERT", date(2026, 3, 18), previous_revenue=200, current_revenue=120, previous_units=14, current_units=8),
-            ],
-            [],
-            [date(2026, 3, 31)],
-            [
-                _recent_sales_row("B0ALERT", date(2026, 3, 31), 17.0, 2),
-            ],
+            [],  # no existing rule
+            _make_window_rows("B0ALERT", date(2026, 3, 18), account_id,
+                              previous_revenue=200, current_revenue=120, previous_units=14, current_units=8),
+            _daily_reports(account_id),
             [
                 _metadata_row(account_id, "B0ALERT", "Alerted Product", "Home", current_bsr=1800),
             ],
@@ -261,14 +248,8 @@ async def test_declining_fast_creates_warning_alert():
     )
 
     service = ProductTrendsService(session)  # type: ignore[arg-type]
-    await service.get_product_trends(
-        account_ids=[account_id],
-        organization_id=organization_id,
-        start_date=date(2026, 3, 18),
-        end_date=date(2026, 3, 31),
-        language="it",
-        limit=5,
-    )
+    rule = await service._ensure_trend_alert_rule(organization_id)
+    assert await service.evaluate_account_alerts(rule, account_id, date(2026, 3, 31)) == 1
 
     created_rule = next(obj for obj in session.added if isinstance(obj, AlertRule))
     created_alert = next(obj for obj in session.added if isinstance(obj, Alert))
@@ -282,7 +263,7 @@ async def test_declining_fast_creates_warning_alert():
     # window actually compared (not a hardcoded 7 days).
     assert "è in forte calo" in created_alert.message
     assert "7 giorni precedenti" in created_alert.message
-    assert session.commits == 1
+    assert session.commits == 0  # scheduler owns the transaction
 
 
 def test_rule_based_insights_include_top_products():
@@ -335,6 +316,7 @@ def test_product_trend_ai_service_repairs_missing_keys():
 def _make_window_rows(
     asin: str,
     start_day: date,
+    account_id,
     *,
     previous_revenue: float,
     current_revenue: float,
@@ -366,6 +348,7 @@ def _make_window_rows(
                 date.fromordinal(start_day.toordinal() + index),
                 previous_revenue_daily[index],
                 previous_units_daily[index],
+                account_id,
             )
         )
     for index in range(7):
@@ -375,6 +358,7 @@ def _make_window_rows(
                 date.fromordinal(start_day.toordinal() + 7 + index),
                 current_revenue_daily[index],
                 current_units_daily[index],
+                account_id,
             )
         )
 

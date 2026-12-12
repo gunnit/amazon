@@ -436,6 +436,8 @@ class ProductTrendTimeseriesPoint(BaseModel):
 class ProductTrendItem(BaseModel):
     """Single product trend record."""
     asin: str
+    observed_window_days: int = 0
+    currency: Optional[str] = None
     account_id: Optional[UUID] = None
     title: Optional[str] = None
     category: Optional[str] = None
@@ -480,6 +482,8 @@ class ProductTrendClassCounts(BaseModel):
 class ProductTrendSummary(BaseModel):
     """Aggregate summary for product trends."""
     eligible_products: int
+    incomplete_products: int = 0
+    mixed_currency_products: int = 0
     rising_count: int
     declining_count: int
     stable_count: int

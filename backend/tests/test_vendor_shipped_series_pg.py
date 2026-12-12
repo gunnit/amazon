@@ -114,7 +114,8 @@ async def test_product_trends_have_no_sparkline_or_point_without_shipments(serie
     service = ProductTrendsService(db)
     points = await service._sales_timeseries(account_ids=[euro], start_date=first, end_date=end)
     assert set(points["SAMPLE"]) == {first, first + timedelta(days=1)}
-    assert await service._recent_sales_series(account_ids=[pound], asins=["SAMPLE"]) == {}
+    trends = await service.get_product_trends(account_ids=[pound], start_date=first, end_date=end, asin="SAMPLE")
+    assert trends["products"] == []
 
 
 async def test_annual_brand_analysis_uses_only_observed_vendor_shipments(series):
