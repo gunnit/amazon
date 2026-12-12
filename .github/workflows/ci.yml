@@ -76,6 +76,9 @@ jobs:
       - name: Install dependencies
         working-directory: frontend
         run: npm ci
+      - name: Lint TypeScript and React Hooks
+        working-directory: frontend
+        run: npm run lint
       - name: Type-check and build
         working-directory: frontend
         # `build` is `tsc && vite build`, so this is the type check too.
