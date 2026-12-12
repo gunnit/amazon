@@ -542,9 +542,14 @@ class DataExtractionService:
         """Sync all data for an account."""
         from app.models.amazon_account import AccountType
 
+        # Serialize account writers, but allow the independent Ads journal to
+        # take FOR KEY SHARE for its account FK. FOR UPDATE blocks that insert
+        # while this transaction is awaiting the journal's commit.
         result = await self.db.execute(
             select(AmazonAccount).where(AmazonAccount.id == account_id)
-            .with_for_update().execution_options(populate_existing=True)
+            .with_for_update(key_share=True).execution_options(populate_existing=True),
+            # SQLAlchemy 2.0.25 shares a cache key for FOR UPDATE and FOR NO KEY UPDATE.
+            execution_options={"compiled_cache": None},
         )
         account = result.scalar_one_or_none()
 
@@ -2346,6 +2351,7 @@ class DataExtractionService:
         # An account sync may roll back or the worker may exit before any report
         # completes. Commit Amazon's ID independently of the metric transaction.
         async with AsyncSession(bind=self.db.bind, expire_on_commit=False) as journal, journal.begin():
+            await journal.execute(text("SET LOCAL lock_timeout = '10s'"))
             window = (Receipt.account_id == account.id, Receipt.profile_id == profile_id,
                       Receipt.report_type == report_type, Receipt.start_date == start_date, Receipt.end_date == end_date)
             scope = f"ads-request:{account.id}:{profile_id}:{report_type}:{start_date}:{end_date}"
@@ -2354,6 +2360,12 @@ class DataExtractionService:
                                             .order_by(Receipt.requested_at.desc(), Receipt.id.desc()).limit(1))
             if existing is not None:
                 return existing
+            # Acquire the FK lock before requesting a new provider ID. A
+            # conflicting account change can then time out without losing it.
+            (await journal.execute(
+                text("SELECT id FROM amazon_accounts WHERE id = :id FOR KEY SHARE"),
+                {"id": account.id},
+            )).scalar_one()
             requested_at = datetime.now(timezone.utc)
             report_id = client.request_report(profile_id=profile_id, report_type=report_type,
                                               date_range=(start_date, end_date))
