@@ -77,11 +77,12 @@ class FakeRepairDb:
     """Answers `_repair_sales_gaps_one`'s queries in order: account lookup,
     earliest sentinel date, then existing sentinel dates."""
 
-    def __init__(self, account, earliest, existing):
+    def __init__(self, account, earliest, existing, receipts=()):
         self._results = [
             FakeResult(account),
             FakeResult(earliest),
             FakeResult([(d,) for d in sorted(existing)]),
+            FakeResult(receipts),
         ]
         self.commits = 0
 
@@ -105,6 +106,7 @@ def _session_factory(db):
 
 class FakeExtractionService:
     calls = []
+    vendor_sales_marketplace_mismatch = False
 
     def __init__(self, _db):
         pass
@@ -116,13 +118,16 @@ class FakeExtractionService:
         FakeExtractionService.calls.append(("seller", start, end))
         return 1
 
-    async def backfill_vendor_sales_data(self, _account, _organization, *, start_date, end_date):
+    async def sync_vendor_sales_data(self, _account, _organization, *, start_date, end_date, wait_for_reports):
+        assert wait_for_reports is False
         FakeExtractionService.calls.append(("vendor", start_date, end_date))
         return 1
 
 
 def _account(account_type=AccountType.SELLER):
-    return SimpleNamespace(id=uuid4(), account_name="Test", account_type=account_type)
+    return SimpleNamespace(id=uuid4(), account_name="Test", account_type=account_type, is_active=True,
+                           marketplace_id="APJ6JRA9NG5V4", marketplace_country="IT",
+                           sp_api_refresh_token_encrypted="synthetic", sync_error_code=None)
 
 
 @pytest.fixture
@@ -196,7 +201,43 @@ async def test_repair_covers_vendor_accounts_behind_their_publish_lag(fake_servi
     db = FakeRepairDb(_account(AccountType.VENDOR), earliest, existing)
     repaired = await _repair_sales_gaps_one(uuid4(), _session_factory(db))
 
-    # Vendor windows go through the vendor backfill, and days inside the
+    # Vendor windows use the durable report queue, and days inside the
     # vendor publish lag are never treated as gaps.
     assert fake_service.calls == [("vendor", hole, hole)]
     assert repaired == 1
+
+
+@pytest.mark.asyncio
+async def test_vendor_gap_budget_counts_real_report_windows(fake_service):
+    end = date.today() - timedelta(days=VENDOR_REPORT_LAG_DAYS)
+    earliest = end - timedelta(days=140)
+    db = FakeRepairDb(_account(AccountType.VENDOR), earliest, {earliest})
+    await _repair_sales_gaps_one(uuid4(), _session_factory(db))
+    assert fake_service.calls == [
+        ("vendor", end - timedelta(days=15 * idx + 14), end - timedelta(days=15 * idx))
+        for idx in range(SALES_GAP_MAX_WINDOWS_PER_ACCOUNT)
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", [
+    {"sync_error_code": "VENDOR_MARKETPLACE_MISMATCH"},
+    {"marketplace_country": "ES"},
+    {"is_active": False},
+    {"sp_api_refresh_token_encrypted": None},
+])
+async def test_vendor_gap_repair_rejects_mismatched_or_inactive_grants(fake_service, change):
+    account = _account(AccountType.VENDOR)
+    for key, value in change.items():
+        setattr(account, key, value)
+    db = FakeRepairDb(account, date.today() - timedelta(days=10), set())
+    assert await _repair_sales_gaps_one(account.id, _session_factory(db)) == 0
+    assert not fake_service.calls
+
+
+@pytest.mark.asyncio
+async def test_marketplace_rejection_stops_subsequent_vendor_windows(fake_service, monkeypatch):
+    monkeypatch.setattr(fake_service, "vendor_sales_marketplace_mismatch", True)
+    db = FakeRepairDb(_account(AccountType.VENDOR), date.today() - timedelta(days=60), set())
+    assert await _repair_sales_gaps_one(uuid4(), _session_factory(db)) == 0
+    assert len(fake_service.calls) == 1

@@ -1,0 +1,171 @@
+"""Regression checks for Seller corrections and partial Vendor daily reports."""
+import os
+from datetime import date, datetime, timedelta, timezone
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+from uuid import uuid4
+
+import pytest
+import pytest_asyncio
+from sqlalchemy import delete, select, update
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+from app.core.exceptions import AmazonAPIError
+from app.models.amazon_account import AccountType, AmazonAccount
+from app.models.sales_data import SalesData, SellerAsinPeriod
+from app.models.user import Organization
+from app.models.vendor_sales_report import VendorSalesReportRequest as Receipt
+from app.services.data_extraction import DAILY_TOTAL_ASIN, DataExtractionService, VENDOR_REPORT_LAG_DAYS
+from app.services.extraction_runner import _refresh_recent_seller_sales, _repair_sales_gaps_one
+from app.services.seller_product_reports import current_seller_day, exact_seller_periods, export_product_source
+
+
+pytestmark = [
+    pytest.mark.asyncio,
+    pytest.mark.skipif(not os.getenv("TEST_DATABASE_URL"), reason="requires PostgreSQL"),
+]
+
+
+@pytest_asyncio.fixture
+async def scope():
+    engine = create_async_engine(os.environ["TEST_DATABASE_URL"])
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    tag = uuid4().hex
+    org = Organization(name=tag, slug=tag)
+    try:
+        async with factory() as db:
+            db.add(org)
+            await db.flush()
+            account = AmazonAccount(
+                organization_id=org.id, account_type=AccountType.SELLER, account_name=tag,
+                marketplace_id="APJ6JRA9NG5V4", marketplace_country="IT", sp_api_refresh_token_encrypted="synthetic",
+            )
+            db.add(account)
+            await db.commit()
+            yield db, account, factory
+    finally:
+        async with factory() as cleanup:
+            await cleanup.execute(delete(Organization).where(Organization.slug == tag))
+            await cleanup.commit()
+        await engine.dispose()
+
+
+def _report(day, units, orders=1, child=True):
+    values = {"unitsOrdered": units, "totalOrderItems": orders,
+              "orderedProductSales": {"amount": 10 * units, "currencyCode": "EUR"}}
+    return {
+        "by_date": [{"date": day.isoformat(), "salesByDate": values}],
+        "by_asin": [{"childAsin": "B0EXAMPLE1", "salesByAsin": values}] if child else [],
+    }
+
+
+@pytest.mark.parametrize("revised_units,revised_orders", [(5, 1), (3, 2)])
+async def test_seller_revision_keeps_evidence_without_counting_stale_detail(scope, revised_units, revised_orders):
+    db, account, _ = scope
+    service = DataExtractionService(db)
+    day = date.today() - timedelta(days=5)
+    earlier = day - timedelta(days=1)
+    report = _report(day, 3)
+    service._create_sp_api_client = lambda *_: SimpleNamespace(get_sales_report=lambda *_: report)
+    await service.sync_sales_data(account, None, day, day)
+    await service.sync_sales_data(account, None, earlier, day)
+    same = (SalesData.account_id == account.id, SalesData.date == day)
+    marker = (*same, SalesData.asin == DAILY_TOTAL_ASIN)
+    original = await db.scalar(select(SalesData.asin_report_at).where(*marker))
+    assert original
+    periods = exact_seller_periods([account.id], earlier, day)
+    assert await db.scalar(select(periods.c.account_id)) == account.id
+
+    malformed = _report(day, 7)
+    del malformed["by_date"][0]["salesByDate"]["totalOrderItems"]
+    report = malformed
+    with pytest.raises(AmazonAPIError, match="Incomplete Seller"):
+        await service.sync_sales_data(account, None, earlier, day)
+    assert await db.scalar(select(SalesData.units_ordered).where(*marker)) == 3
+    assert await db.scalar(select(current_seller_day(SalesData)).where(*marker))
+
+    report = _report(day, revised_units, revised_orders, child=False)
+    await service.sync_sales_data(account, None, earlier, day)
+    with pytest.raises(AmazonAPIError, match="Incomplete child-ASIN"):
+        await service.sync_sales_data(account, None, day, day)
+    await service.rebuild_asin_sales_from_orders(account, earlier, day)
+    assert await db.scalar(select(SalesData.asin_report_at).where(*marker)) == original
+    assert not await db.scalar(select(current_seller_day(SalesData)).where(*marker))
+    invalid = _report(day, revised_units, revised_orders)
+    invalid["by_asin"][0]["salesByAsin"] = dict(invalid["by_asin"][0]["salesByAsin"], totalOrderItems=9)
+    report = invalid
+    with pytest.raises(AmazonAPIError, match="Incomplete child-ASIN"):
+        await service.sync_sales_data(account, None, day, day)
+    assert await db.scalar(select(SalesData.units_ordered).where(*same, SalesData.asin == "B0EXAMPLE1")) == 3
+    assert await db.scalar(select(periods.c.account_id)) is None
+    assert await db.scalar(select(SellerAsinPeriod.account_id).where(SellerAsinPeriod.account_id == account.id))
+    export = await export_product_source(db, [account.id], earlier, day)
+    assert await db.scalar(select(export.c.data_source)) == "seller_provisional"
+    report = _report(day, revised_units, revised_orders)
+    await service.sync_sales_data(account, None, day, day)
+    assert await db.scalar(select(current_seller_day(SalesData)).where(*marker))
+    assert await db.scalar(select(periods.c.account_id)) is None
+    assert await db.scalar(select(SalesData.units_ordered).where(*same, SalesData.asin == "B0EXAMPLE1")) == revised_units
+    await service.sync_sales_data(account, None, earlier, day)
+    assert await db.scalar(select(periods.c.account_id)) == account.id
+
+
+async def test_slower_seller_reply_does_not_replace_newer_correction(scope):
+    db, account, _ = scope
+    day = date.today() - timedelta(days=8)
+    db.add_all([
+        SalesData(account_id=account.id, date=day, asin=DAILY_TOTAL_ASIN, units_ordered=6,
+                  asin_revision_at=datetime.now(timezone.utc) + timedelta(minutes=5)),
+        SalesData(account_id=account.id, date=day, asin="B0PREVIOUS", units_ordered=4),
+    ])
+    await db.flush()
+    service = DataExtractionService(db)
+    service._create_sp_api_client = lambda *_: SimpleNamespace(get_sales_report=lambda *_: _report(day, 3))
+    assert await service.sync_sales_data(account, None, day, day) == 0
+    rows = (await db.execute(select(SalesData.asin, SalesData.units_ordered).where(
+        SalesData.account_id == account.id, SalesData.date == day
+    ))).all()
+    assert dict(rows) == {DAILY_TOTAL_ASIN: 6, "B0PREVIOUS": 4}
+
+
+async def test_legacy_backdated_marker_is_not_proof_and_is_retried_first(scope, monkeypatch):
+    db, account, factory = scope
+    day = date.today() - timedelta(days=5)
+    db.add_all([
+        SalesData(account_id=account.id, date=day, asin=DAILY_TOTAL_ASIN),
+        SalesData(account_id=account.id, date=day + timedelta(days=1), asin=DAILY_TOTAL_ASIN),
+    ])
+    marker = (SalesData.account_id == account.id, SalesData.date == day)
+    await db.execute(update(SalesData).where(*marker).values(asin_report_at=SalesData.date))
+    await db.commit()
+    assert not await db.scalar(select(current_seller_day(SalesData)).where(*marker))
+    refresh = AsyncMock(return_value=1)
+    monkeypatch.setattr(DataExtractionService, "sync_sales_data", refresh)
+    assert await _refresh_recent_seller_sales(account.id, factory) == 2
+    assert refresh.await_args.args[-2:] == (day, day)
+
+
+async def test_vendor_repairs_missing_shipments_not_zero_or_pending_and_retries_after_cooldown(scope, monkeypatch):
+    db, account, factory = scope
+    account.account_type = AccountType.VENDOR
+    end = date.today() - timedelta(days=VENDOR_REPORT_LAG_DAYS)
+    dates = [end - timedelta(days=i) for i in range(13)]
+    for i, day in enumerate(dates):
+        if i == 6:
+            continue
+        db.add(SalesData(account_id=account.id, date=day, asin=DAILY_TOTAL_ASIN,
+                         ordered_product_sales=50, units_ordered=5,
+                         shipped_revenue=None if i in (0, 4, 8, 10) else 0,
+                         shipped_units=None if i in (2, 4, 8, 10) else 0))
+    for i, status, market, age in [(4, "pending", account.marketplace_id, 0), (8, "failed", account.marketplace_id, 1),
+                                  (10, "failed", account.marketplace_id, 8), (2, "pending", "other", 0)]:
+        db.add(Receipt(account_id=account.id, marketplace_id=market, distributor_view="SOURCING",
+                       report_id=str(i), start_date=dates[i], end_date=dates[i], status=status,
+                       requested_at=datetime.now(timezone.utc) - timedelta(days=age)))
+    await db.commit()
+    submit = AsyncMock(return_value=1)
+    monkeypatch.setattr(DataExtractionService, "sync_vendor_sales_data", submit)
+    assert await _repair_sales_gaps_one(account.id, factory) == 4
+    assert [call.kwargs for call in submit.await_args_list] == [
+        {"start_date": dates[i], "end_date": dates[i], "wait_for_reports": False} for i in (0, 2, 6, 10)
+    ]

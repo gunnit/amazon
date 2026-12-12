@@ -52,6 +52,9 @@ class SalesData(Base):
 
     # Set on the daily aggregate when a complete daily child-ASIN report was imported.
     asin_report_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Last change to a previously published Seller total. Older ASIN detail
+    # remains available but cannot prove this day until it is reconciled.
+    asin_revision_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=datetime.utcnow)
 
     # Relationships

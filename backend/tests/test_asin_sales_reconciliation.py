@@ -82,19 +82,22 @@ def _report():
         "by_date": [
             {
                 "date": "2026-07-01",
-                "salesByDate": {"unitsOrdered": 3, "orderedProductSales": {"amount": "30.00"}},
+                "salesByDate": {"unitsOrdered": 3, "totalOrderItems": 2,
+                                "orderedProductSales": {"amount": "30.00", "currencyCode": "EUR"}},
                 "trafficByDate": {},
             },
             {
                 "date": "2026-07-02",
-                "salesByDate": {"unitsOrdered": 5, "orderedProductSales": {"amount": "50.00"}},
+                "salesByDate": {"unitsOrdered": 5, "totalOrderItems": 3,
+                                "orderedProductSales": {"amount": "50.00", "currencyCode": "EUR"}},
                 "trafficByDate": {},
             },
         ],
         "by_asin": [
             {
                 "childAsin": "B00WINDOW1",
-                "salesByAsin": {"unitsOrdered": 8, "orderedProductSales": {"amount": "80.00"}},
+                "salesByAsin": {"unitsOrdered": 8, "totalOrderItems": 5,
+                                "orderedProductSales": {"amount": "80.00", "currencyCode": "EUR"}},
                 "trafficByAsin": {},
             }
         ],
@@ -105,8 +108,9 @@ async def _run_sales_sync(monkeypatch, start, end):
     service = DataExtractionService(FakeDb())
     written = []
 
-    async def fake_upsert(values):
+    async def fake_upsert(values, **kwargs):
         written.append(values.copy())
+        return True
 
     report = _report()
     if start == end:

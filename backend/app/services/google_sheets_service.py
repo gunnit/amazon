@@ -1080,13 +1080,15 @@ class GoogleSheetsService:
         start_date: date,
         end_date: date,
     ) -> dict[str, Any]:
+        from app.services.seller_product_reports import current_seller_day
         day_total = aliased(SalesData)
         vendor = AmazonAccount.account_type == AccountType.VENDOR
         source = case(
             (vendor & SalesData.shipped_revenue.is_not(None), "Vendor shipped"),
             (vendor & SalesData.ordered_product_sales.is_not(None), "Vendor customer orders"),
             (vendor, "Unavailable"),
-            (day_total.asin_report_at.is_not(None), "Seller daily ASIN report"),
+            (current_seller_day(day_total), "Seller daily ASIN report"),
+            (day_total.asin_report_at.is_not(None), "Seller ASIN (revision pending)"),
             else_="Seller orders (provisional)",
         ).label("source")
         # Vendor Retail Analytics has no order-item count. Historical rows may

@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import asyncio
 from calendar import monthrange
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 import logging
 import threading
 from typing import Iterable, List, Optional, Set, Tuple
@@ -69,6 +69,7 @@ BACKFILL_RESUME_MIN_AGE_HOURS = 1
 SALES_GAP_LOOKBACK_DAYS = 730
 SALES_GAP_PUBLISH_LAG_DAYS = 2
 SALES_GAP_MAX_WINDOWS_PER_ACCOUNT = 5
+VENDOR_GAP_RETRY_DAYS = 7
 
 # The daily report refresh revisits this many dates for delayed conversions.
 ADS_SYNC_WINDOW_DAYS = ADS_REPORT_MAX_WINDOW_DAYS
@@ -571,13 +572,15 @@ async def _refresh_recent_seller_sales(account_id: UUID, session_factory) -> int
             # per refresh and gradually reconcile the recent order estimates.
             from app.models.sales_data import SalesData
             from app.services.data_extraction import DAILY_TOTAL_ASIN
+            from app.services.seller_product_reports import current_seller_day
             settled = date.today() - timedelta(days=SALES_GAP_PUBLISH_LAG_DAYS)
+            revised = SalesData.asin_report_at.is_not(None) & ~current_seller_day(SalesData)
             day = await db.scalar(select(SalesData.date).where(
                 SalesData.account_id == account.id, SalesData.asin == DAILY_TOTAL_ASIN,
                 SalesData.date.between(settled - timedelta(days=90), settled),
-                (SalesData.asin_report_at.is_(None)) |
+                ~current_seller_day(SalesData) |
                 (func.date(SalesData.asin_report_at) < SalesData.date + SALES_GAP_PUBLISH_LAG_DAYS),
-            ).order_by(SalesData.date.desc()).limit(1))
+            ).order_by(revised.desc(), SalesData.date.desc()).limit(1))
             if day is not None:
                 try:
                     count += await service.sync_sales_data(account, organization, day, day)
@@ -863,10 +866,46 @@ def _missing_date_windows(
     return windows
 
 
+async def _vendor_gap_windows(db, account, existing, start, end):
+    """Leave pending reports to receipt recovery and pace repeat requests for the same gap."""
+    from app.models.vendor_sales_report import PENDING_SALES_STATUSES, VendorSalesReportRequest as Receipt
+    from app.services.data_extraction import VENDOR_DAY_WINDOW_MAX_DAYS
+
+    retry_after = datetime.now(timezone.utc) - timedelta(days=VENDOR_GAP_RETRY_DAYS)
+    receipts = await db.execute(select(
+        Receipt.start_date, Receipt.end_date, Receipt.status, Receipt.last_error_code,
+    ).where(
+        Receipt.account_id == account.id, Receipt.marketplace_id == account.marketplace_id,
+        Receipt.report_period == "DAY", Receipt.retired_by_candidate_id.is_(None),
+        Receipt.start_date <= end, Receipt.end_date >= start,
+        or_(Receipt.status.in_(PENDING_SALES_STATUSES), Receipt.requested_at >= retry_after),
+    ))
+    covered = set(existing)
+    deferred = set()
+    for first, last, status, code in receipts.all():
+        if status in PENDING_SALES_STATUSES:
+            day = max(first, start)
+            while day <= min(end, last):
+                covered.add(day)
+                day += timedelta(days=1)
+        elif code != "VENDOR_SOURCING_ONLY" and (status == "failed" or code == "VENDOR_SALES_INCOMPLETE"):
+            # A larger partial report may still be repaired by a narrower request.
+            deferred.add((first, last))
+
+    windows = []
+    for first, last in _missing_date_windows(covered, start, end):
+        while last >= first:
+            left = max(first, last - timedelta(days=VENDOR_DAY_WINDOW_MAX_DAYS - 1))
+            if (left, last) not in deferred:
+                windows.append((left, last))
+            last = left - timedelta(days=1)
+    return windows
+
+
 async def _repair_sales_gaps_one(account_id: UUID, session_factory) -> int:
     """Find and re-pull missing daily-total sales dates for one account."""
     from app.models.sales_data import SalesData
-    from app.services.data_extraction import DAILY_TOTAL_ASIN, VENDOR_REPORT_LAG_DAYS
+    from app.services.data_extraction import DAILY_TOTAL_ASIN, VENDOR_MARKETPLACE_MISMATCH, VENDOR_REPORT_LAG_DAYS
     from app.core.exceptions import AmazonAPIError
 
     async with session_factory() as db:
@@ -876,6 +915,14 @@ async def _repair_sales_gaps_one(account_id: UUID, session_factory) -> int:
             return 0
 
         is_vendor = account.account_type == AccountType.VENDOR
+        if is_vendor:
+            from app.core.amazon.sp_api_client import resolve_marketplace
+
+            if (not account.is_active or not account.sp_api_refresh_token_encrypted
+                    or account.sync_error_code == VENDOR_MARKETPLACE_MISMATCH
+                    or resolve_marketplace(account.marketplace_country).marketplace_id != account.marketplace_id):
+                logger.warning("Skipping Vendor gap repair without a matching active grant for %s", account_id)
+                return 0
         lag_days = VENDOR_REPORT_LAG_DAYS if is_vendor else SALES_GAP_PUBLISH_LAG_DAYS
         end = date.today() - timedelta(days=lag_days)
         start = date.today() - timedelta(days=SALES_GAP_LOOKBACK_DAYS)
@@ -894,17 +941,20 @@ async def _repair_sales_gaps_one(account_id: UUID, session_factory) -> int:
         # nothing there, and unfillable windows would burn the nightly quota.
         start = max(start, earliest)
 
-        rows = await db.execute(
-            select(SalesData.date).where(
-                SalesData.account_id == account.id,
-                SalesData.asin == DAILY_TOTAL_ASIN,
-                SalesData.date >= start,
-                SalesData.date <= end,
-            )
+        observed = select(SalesData.date).where(
+            SalesData.account_id == account.id,
+            SalesData.asin == DAILY_TOTAL_ASIN,
+            SalesData.date.between(start, end),
         )
+        if is_vendor:
+            # A MANUFACTURING total says nothing about SOURCING shipments.
+            # Amazon's explicit zero is a complete observation.
+            observed = observed.where(SalesData.shipped_revenue.is_not(None), SalesData.shipped_units.is_not(None))
+        rows = await db.execute(observed)
         existing = {row[0] for row in rows.all()}
 
-        windows = _missing_date_windows(existing, start, end)
+        windows = (await _vendor_gap_windows(db, account, existing, start, end)
+                   if is_vendor else _missing_date_windows(existing, start, end))
         if not windows:
             return 0
         if len(windows) > SALES_GAP_MAX_WINDOWS_PER_ACCOUNT:
@@ -920,11 +970,16 @@ async def _repair_sales_gaps_one(account_id: UUID, session_factory) -> int:
         for window_start, window_end in windows:
             try:
                 if is_vendor:
-                    # Handles the DAY report's 15-day-per-request cap itself.
-                    count = await service.backfill_vendor_sales_data(
+                    # Check once. Accepted documents are picked up by the 15-minute
+                    # recovery job, without holding the scheduler through long polls.
+                    count = await service.sync_vendor_sales_data(
                         account, organization,
                         start_date=window_start, end_date=window_end,
+                        wait_for_reports=False,
                     )
+                    if service.vendor_sales_marketplace_mismatch:
+                        logger.warning("Vendor gap repair stopped after marketplace rejection for %s", account_id)
+                        break
                 else:
                     count = await service.sync_sales_data(
                         account, organization, window_start, window_end
@@ -937,11 +992,13 @@ async def _repair_sales_gaps_one(account_id: UUID, session_factory) -> int:
                     "Sales gap repair window %s..%s failed for %s: %s",
                     window_start, window_end, account.account_name, exc,
                 )
+                if is_vendor and exc.error_code == VENDOR_MARKETPLACE_MISMATCH:
+                    break
                 continue
             await db.commit()
             repaired += count
             logger.info(
-                "Sales gap repaired for %s: %s..%s (%d records)",
+                "Sales gap checked for %s: %s..%s (%d records)",
                 account.account_name, window_start, window_end, count,
             )
         return repaired

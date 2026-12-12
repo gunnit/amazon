@@ -1,5 +1,5 @@
 """Use the same Amazon child-ASIN snapshot in Analytics and period exports."""
-from sqlalchemy import Integer, Numeric, String, case, column, func, literal, select, true
+from sqlalchemy import Integer, Numeric, String, and_, case, column, func, literal, or_, select, true
 from sqlalchemy.dialects.postgresql import JSONB
 
 from app.models.amazon_account import AccountType, AmazonAccount
@@ -9,19 +9,38 @@ from app.services.data_extraction import DAILY_TOTAL_ASIN
 from app.services.sales_metrics import display_revenue_expr, display_units_expr, has_display_sale
 
 
+def current_seller_day(row):
+    """A retained child report only proves a day if it covers the latest total."""
+    # Earlier releases reset the marker to midnight on the sales date after a revision.
+    return and_(
+        row.asin_report_at.is_not(None),
+        row.asin_report_at > row.date,
+        or_(row.asin_revision_at.is_(None), row.asin_report_at >= row.asin_revision_at),
+    )
+
+
 def exact_seller_periods(seller_ids, start, end):
     """Prefer a period receipt unless *every* dated ASIN report is newer."""
     days = max(0, (end - start).days + 1)
     coverage = select(SalesData.account_id, func.count().label("days"),
                       func.min(SalesData.asin_report_at).label("oldest")).where(
         SalesData.account_id.in_(seller_ids), SalesData.date.between(start, end),
-        SalesData.asin == DAILY_TOTAL_ASIN, SalesData.asin_report_at.is_not(None),
+        SalesData.asin == DAILY_TOTAL_ASIN, current_seller_day(SalesData),
     ).group_by(SalesData.account_id).subquery()
+    superseded = select(1).where(
+        SalesData.account_id == SellerAsinPeriod.account_id,
+        SalesData.asin == DAILY_TOTAL_ASIN, SalesData.date.between(start, end),
+        or_(
+            SalesData.asin_revision_at > SellerAsinPeriod.captured_at,
+            and_(SalesData.asin_revision_at.is_(None), SalesData.asin_report_at <= SalesData.date),
+        ),
+    ).exists()
     return select(SellerAsinPeriod).outerjoin(
         coverage, coverage.c.account_id == SellerAsinPeriod.account_id,
     ).where(
         SellerAsinPeriod.account_id.in_(seller_ids),
         SellerAsinPeriod.start_date == start, SellerAsinPeriod.end_date == end,
+        ~superseded,
         (func.coalesce(coverage.c.days, 0) < days) | (coverage.c.oldest <= SellerAsinPeriod.captured_at),
     ).cte("exact_seller_periods")
 
@@ -47,7 +66,7 @@ async def export_product_source(db, account_ids, start, end):
     marker = SalesData.__table__.alias("published_asin_day")
     reported = select(1).select_from(marker).where(
         marker.c.account_id == SalesData.account_id, marker.c.date == SalesData.date,
-        marker.c.asin == DAILY_TOTAL_ASIN, marker.c.asin_report_at.is_not(None),
+        marker.c.asin == DAILY_TOTAL_ASIN, current_seller_day(marker.c),
     ).exists()
     source = case(
         (AmazonAccount.account_type == AccountType.VENDOR, "vendor_shipped"),
