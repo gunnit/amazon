@@ -1,8 +1,9 @@
 """Reports and data endpoints."""
+import asyncio
 from typing import List, Optional
 from datetime import date, datetime, time as dt_time, timedelta, timezone
 from uuid import UUID
-from fastapi import APIRouter, HTTPException, Query, status
+from fastapi import APIRouter, HTTPException, Query, Request, status
 from fastapi.responses import Response, StreamingResponse
 from sqlalchemy import and_, select, func, Date, cast
 from sqlalchemy.orm import selectinload
@@ -42,11 +43,7 @@ router = APIRouter()
 
 
 def _broker_reachable() -> bool:
-    """Best-effort check that the Celery broker is reachable.
-
-    A negative result means scheduled runs won't fire automatically, so the UI
-    can nudge operators toward 'Run now'. Never raises.
-    """
+    """Best-effort fallback for deployments using Celery beat."""
     try:
         from kombu import Connection
 
@@ -55,6 +52,19 @@ def _broker_reachable() -> bool:
         return True
     except Exception:
         return False
+
+
+def _report_worker_available(scheduler) -> bool:
+    """Prefer a live report scan on this app before probing the Celery broker."""
+    if scheduler is not None:
+        from apscheduler.schedulers.base import STATE_RUNNING
+
+        # APScheduler's 'running' property is also true while paused.
+        if scheduler.state == STATE_RUNNING:
+            scan = scheduler.get_job("scheduled-report-scan")
+            if scan is not None and scan.next_run_time is not None:
+                return True
+    return _broker_reachable()
 
 
 def _check_sender_verified() -> Optional[bool]:
@@ -99,6 +109,7 @@ async def _last_delivery_error(db: DbSession, organization_id) -> Optional[str]:
 
 @router.get("/email-status")
 async def get_reports_email_status(
+    request: Request,
     current_user: CurrentUser,
     organization: CurrentOrganization,
     db: DbSession,
@@ -132,7 +143,9 @@ async def get_reports_email_status(
     return {
         "email_configured": configured,
         "from_email": from_email,
-        "worker_available": _broker_reachable(),
+        "worker_available": await asyncio.to_thread(
+            _report_worker_available, getattr(request.app.state, "scheduler", None)
+        ),
         # Honest "can it actually send?" signal: True/False/None (unknown).
         "sender_verified": sender_verified,
         "email_status_message": message,
