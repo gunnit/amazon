@@ -215,7 +215,7 @@ export default function MarketResearch() {
 
   const { data: products, isLoading: productsLoading } = useQuery<Product[]>({
     queryKey: ['catalog-products', selectedAccount],
-    queryFn: () => catalogApi.getProducts({ active_only: true, account_ids: [selectedAccount] }),
+    queryFn: ({ signal }) => catalogApi.getProducts({ active_only: true, account_ids: [selectedAccount] }, signal),
     enabled: !!selectedAccount,
   })
 
@@ -414,7 +414,7 @@ export default function MarketResearch() {
     if (selectedReport?.status === 'completed' || selectedReport?.status === 'failed') {
       queryClient.invalidateQueries({ queryKey: ['market-research'] })
     }
-  }, [selectedReport?.status])
+  }, [selectedReport?.status, queryClient])
 
   useEffect(() => {
     if (!selectedReportId) return

@@ -11,7 +11,7 @@ interface FilterBarProps {
 export function FilterBar({ children, onReset, showReset = true }: FilterBarProps) {
   const { t } = useTranslation()
   return (
-    <div className="flex flex-wrap items-center gap-3">
+    <div className="flex min-w-0 max-w-full flex-wrap items-center gap-3">
       {children}
       {showReset && onReset && (
         <Button variant="ghost" size="sm" onClick={onReset} className="h-9 text-xs text-muted-foreground">

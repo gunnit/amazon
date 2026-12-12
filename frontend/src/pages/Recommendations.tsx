@@ -131,15 +131,14 @@ export default function Recommendations() {
 
   const generateProductsQuery = useQuery<Product[]>({
     queryKey: ['recommendation-products', selectedGenerateAccountId],
-    queryFn: () =>
+    queryFn: ({ signal }) =>
       catalogApi.getProducts({
         active_only: true,
-        limit: 1000,
         account_ids:
           selectedGenerateAccountId === ALL_GENERATE_ACCOUNTS_VALUE
             ? undefined
             : [selectedGenerateAccountId],
-      }),
+      }, signal),
   })
 
   const generateProducts = useMemo(() => {

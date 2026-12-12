@@ -1,3 +1,4 @@
+import { QueryError } from '@/components/QueryError'
 import { marketCurrency } from '@/lib/utils'
 import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
@@ -102,15 +103,14 @@ export default function Catalog() {
 
   const productsQuery = useQuery({
     queryKey: ['catalog', 'products', search, activeOnly, activeAccountId, dateRange.start, dateRange.end],
-    queryFn: () =>
+    queryFn: ({ signal }) =>
       catalogApi.getProducts({
         search: search || undefined,
         active_only: activeOnly,
         date_from: dateRange.start,
         date_to: dateRange.end,
-        limit: 500,
         account_ids: activeAccountId ? [activeAccountId] : undefined,
-      }),
+      }, signal),
   })
 
   const products = useMemo(() => productsQuery.data ?? [], [productsQuery.data])
@@ -314,6 +314,7 @@ export default function Catalog() {
                 </Button>
               </div>
 
+              {productsQuery.isError && <QueryError message={t('analytics.productsError')} retry={productsQuery.refetch} />}
               <div className="rounded-md border">
                 <Table>
                   <TableHeader>
@@ -347,7 +348,7 @@ export default function Catalog() {
                         </TableCell>
                       </TableRow>
                     )}
-                    {products.length === 0 && !productsQuery.isLoading && (
+                    {products.length === 0 && !productsQuery.isLoading && !productsQuery.isError && (
                       <TableRow>
                         <TableCell colSpan={7} className="text-center py-8 text-muted-foreground">
                           {t('catalog.products.empty')}

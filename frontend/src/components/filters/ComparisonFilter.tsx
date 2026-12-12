@@ -74,7 +74,7 @@ function ComparisonDateRangeButton({
   return (
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger asChild>
-        <Button variant="outline" size="sm" className="h-9 min-w-[185px] justify-start text-xs">
+        <Button variant="outline" size="sm" className="min-h-9 h-auto max-w-full min-w-[185px] whitespace-normal justify-start text-xs">
           <CalendarRange className="mr-2 h-3.5 w-3.5 text-muted-foreground" />
           {range
             ? `${label}: ${formatLocalizedDate(range.start, language)} - ${formatLocalizedDate(range.end, language)}`

@@ -19,10 +19,7 @@ const strokeByClass: Record<ProductTrendClass, string> = {
 // threshold we show a muted placeholder instead of the misleading dot.
 const MIN_SPARKLINE_POINTS = 2
 
-// Trend points are ISO dates ('YYYY-MM-DD' daily, 'YYYY-MM-01' monthly). Vendor
-// data only fills the first of the month, so format both safely and skip the
-// rest as an empty label rather than rendering "Invalid Date". The locale is
-// derived from the active UI language so the tooltip matches the Italian axis.
+// Product trend points represent individual days, including the first of a month.
 function formatTrendDate(value: unknown, language: 'en' | 'it'): string {
   if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}/.test(value)) {
     return ''
@@ -34,10 +31,9 @@ function formatTrendDate(value: unknown, language: 'en' | 'it'): string {
   }
 
   const locale = language === 'it' ? 'it-IT' : 'en-US'
-  const isMonthly = value.slice(8, 10) === '01'
   return parsed.toLocaleDateString(locale, {
     month: 'short',
-    ...(isMonthly ? { year: 'numeric' } : { day: 'numeric' }),
+    day: 'numeric',
   })
 }
 
@@ -45,12 +41,14 @@ export default function ProductTrendSparkline({
   data,
   trendClass,
   metric = 'revenue',
+  currency,
   height = 44,
   showTooltip = false,
 }: {
   data: ProductTrendTimeseriesPoint[]
   trendClass: ProductTrendClass
   metric?: 'revenue' | 'units'
+  currency?: string
   height?: number
   showTooltip?: boolean
 }) {
@@ -79,7 +77,7 @@ export default function ProductTrendSparkline({
         {showTooltip ? (
           <Tooltip
             formatter={(value: number) => [
-              metric === 'revenue' ? formatCurrency(Number(value)) : formatNumber(Number(value)),
+              metric === 'revenue' && currency ? formatCurrency(Number(value), currency) : formatNumber(Number(value)),
               metricLabel,
             ]}
             labelFormatter={(value) => formatTrendDate(value, language)}

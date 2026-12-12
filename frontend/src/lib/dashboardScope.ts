@@ -15,7 +15,7 @@ export type DashboardScope =
       accountId: string
       accountName: string
       marketplace: string
-      status: SyncStatus
+      status: SyncStatus | 'warning'
       syncErrorMessage: string | null
     }
 
@@ -50,7 +50,8 @@ export function resolveDashboardScope(
     accountId: account.id,
     accountName: account.account_name,
     marketplace: account.marketplace_country,
-    status: account.sync_status,
+    status: account.sync_status === 'success' && (account.sync_error_kind === 'warning' || account.sync_error_message)
+      ? 'warning' : account.sync_status,
     syncErrorMessage: account.sync_error_message,
   }
 }

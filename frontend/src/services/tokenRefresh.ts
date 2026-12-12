@@ -25,6 +25,8 @@ export interface TokenStore {
 
 export interface RefresherDeps {
   store: TokenStore
+  /** Serialize rotation for tabs that share the same token store. */
+  withLock?: (rotate: () => Promise<string>) => Promise<string>
   /** POST /auth/refresh; rejects with the HTTP error (axios-shaped: `response.status`). */
   requestRefresh(refreshToken: string): Promise<TokenPair>
   /** Leave for the login page; called after the tokens are cleared. */
@@ -52,13 +54,21 @@ export function createTokenRefresher(deps: RefresherDeps) {
   /** The new access token; concurrent callers share one refresh call. */
   function refreshAccessToken(): Promise<string> {
     if (refreshing === null) {
-      refreshing = (async () => {
-        const refreshToken = deps.store.getRefresh()
+      const accessToken = deps.store.getAccess()
+      const refreshToken = deps.store.getRefresh()
+      const rotate = async () => {
+        // A different tab may already have consumed this one-use refresh token.
+        const latest = deps.store.getAccess()
+        if (latest && latest !== accessToken) return latest
+        if (deps.store.getRefresh() !== refreshToken) throw new Error('Session changed')
         if (!refreshToken) throw new NoRefreshToken()
         const tokens = await deps.requestRefresh(refreshToken)
+        // A logout or a new login may have finished while the request was in flight.
+        if (deps.store.getRefresh() !== refreshToken) throw new Error('Session changed')
         deps.store.save(tokens)
         return tokens.access_token
-      })().finally(() => {
+      }
+      refreshing = (deps.withLock ? deps.withLock(rotate) : rotate()).finally(() => {
         refreshing = null
       })
     }
@@ -79,11 +89,13 @@ export function createTokenRefresher(deps: RefresherDeps) {
     if (current && sentAuthorization !== `Bearer ${current}`) {
       return retry(current) // refreshed meanwhile by another request
     }
+    const refresh = deps.store.getRefresh()
     let token: string
     try {
       token = await refreshAccessToken()
     } catch (refreshError) {
-      if (endsSession(refreshError)) {
+      // Even without Web Locks, a stale refusal must never clear a newer pair.
+      if (endsSession(refreshError) && deps.store.getAccess() === current && deps.store.getRefresh() === refresh) {
         deps.store.clear()
         deps.redirectToLogin()
       }

@@ -146,6 +146,19 @@ for (const status of [401, 403]) {
   check('no refresh token: logged out', [state.redirects, state.access], [1, null])
 }
 
+// 8. Another tab refreshed or logged in before this tab saw its refusal.
+{
+  const { state, fail401 } = setup({
+    answer: () => {
+      state.access = 'A2'
+      state.refresh = 'R2'
+      throw httpError(401)
+    },
+  })
+  await Promise.allSettled([fail401('A1')])
+  check('a stale refusal preserves the latest credentials', [state.redirects, state.access, state.refresh], [0, 'A2', 'R2'])
+}
+
 if (failures) {
   console.error(`${failures} token refresh check(s) failed`)
   process.exit(1)

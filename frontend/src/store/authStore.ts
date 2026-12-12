@@ -12,7 +12,7 @@ interface AuthState {
   error: string | null
 
   login: (email: string, password: string) => Promise<void>
-  logout: () => void
+  logout: () => Promise<void>
   loadUser: () => Promise<void>
   setUser: (user: User) => void
   setOrganization: (organization: OrganizationWithRole) => void
@@ -67,7 +67,13 @@ export const useAuthStore = create<AuthState>()(
         }
       },
 
-      logout: () => {
+      logout: async () => {
+        set({ isLoading: true })
+        try {
+          await authApi.logout()
+        } catch {
+          // A network outage must not keep this browser signed in.
+        }
         localStorage.removeItem('access_token')
         localStorage.removeItem('refresh_token')
         set({
@@ -93,20 +99,23 @@ export const useAuthStore = create<AuthState>()(
 
         set({ isLoading: true })
         try {
-          const user = await authApi.getCurrentUser()
-          const organization = await authApi.getOrganization()
+          const [user, organization] = await Promise.all([
+            authApi.getCurrentUser(), authApi.getOrganization(),
+          ])
           set({
             user,
             organization,
+            error: null,
             isAuthenticated: true,
             isLoading: false
           })
         } catch {
-          localStorage.removeItem('access_token')
-          localStorage.removeItem('refresh_token')
+          // The refresh handler removes refused credentials. Preserve both
+          // tokens on a temporary failure and hide cached data until verified.
           set({
             user: null,
             organization: null,
+            error: localStorage.getItem('access_token') ? 'sessionUnavailable' : null,
             isAuthenticated: false,
             isLoading: false
           })

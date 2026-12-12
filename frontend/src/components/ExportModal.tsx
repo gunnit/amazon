@@ -29,9 +29,9 @@ import { downloadBlob, formatLocalizedDate } from '@/lib/utils'
 import { useTranslation } from '@/i18n'
 import type { AmazonAccount } from '@/types'
 import type { DateRange } from 'react-day-picker'
+import { getFilterDateRange, type DatePreset } from '@/store/filterStore'
 
 type ReportType = 'sales' | 'inventory' | 'advertising'
-type DatePreset = '7' | '14' | '30' | '60' | '90' | '12m' | 'ytd' | 'lastyear' | 'custom'
 type TemplateType = 'clean' | 'corporate' | 'executive'
 type ExportFormat = 'excel' | 'powerpoint' | 'csv'
 type ExportDateRange = { start: string; end: string }
@@ -142,37 +142,6 @@ function TemplatePreview({
   )
 }
 
-function computeDateRange(preset: DatePreset, customRange: ExportDateRange | null): ExportDateRange | null {
-  const fmt = (d: Date) =>
-    `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
-
-  if (preset === 'custom') return customRange
-
-  const today = new Date()
-  if (preset === '12m') {
-    const targetYear = today.getFullYear() - 1
-    const targetMonth = today.getMonth()
-    const lastDayOfMonth = new Date(targetYear, targetMonth + 1, 0).getDate()
-    const start = new Date(targetYear, targetMonth, Math.min(today.getDate(), lastDayOfMonth))
-    return { start: fmt(start), end: fmt(today) }
-  }
-  if (preset === 'ytd') {
-    return { start: fmt(new Date(today.getFullYear(), 0, 1)), end: fmt(today) }
-  }
-  if (preset === 'lastyear') {
-    return {
-      start: fmt(new Date(today.getFullYear() - 1, 0, 1)),
-      end: fmt(new Date(today.getFullYear() - 1, 11, 31)),
-    }
-  }
-
-  const days = parseInt(preset) || 30
-  const end = new Date()
-  const start = new Date()
-  start.setDate(start.getDate() - days)
-  return { start: fmt(start), end: fmt(end) }
-}
-
 interface ExportModalProps {
   open: boolean
   onOpenChange: (open: boolean) => void
@@ -251,7 +220,11 @@ export function ExportModal({ open, onOpenChange }: ExportModalProps) {
     handleCalendarOpenChange(false)
   }
 
-  const dateRange = pendingStart ? null : computeDateRange(datePreset, customRange)
+  const dateRange = pendingStart || (datePreset === 'custom' && !customRange)
+    ? null
+    : getFilterDateRange({
+        datePreset, customStartDate: customRange?.start ?? null, customEndDate: customRange?.end ?? null,
+      })
   const canExport = dateRange !== null && reportTypes.size > 0 && !isExporting
 
   const handleExport = async () => {
@@ -263,6 +236,7 @@ export function ExportModal({ open, onOpenChange }: ExportModalProps) {
 
       if (exportFormat === 'powerpoint') {
         const blob = await exportsApi.exportPowerPoint({
+          report_types: types,
           start_date: dateRange.start,
           end_date: dateRange.end,
           account_ids: accountIds,
@@ -324,7 +298,7 @@ export function ExportModal({ open, onOpenChange }: ExportModalProps) {
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-[600px]">
+      <DialogContent className="max-h-[92dvh] w-[calc(100%-1rem)] grid-cols-1 overflow-y-auto rounded-lg p-4 sm:max-w-[600px] sm:p-6">
         <DialogHeader>
           <DialogTitle>{t('export.title')}</DialogTitle>
           <DialogDescription>{t('export.subtitle')}</DialogDescription>
@@ -334,7 +308,7 @@ export function ExportModal({ open, onOpenChange }: ExportModalProps) {
           {/* Report Types */}
           <div className="space-y-2">
             <label className="text-sm font-medium">{t('export.reportTypes')}</label>
-            <div className="flex gap-4">
+            <div className="flex flex-wrap gap-3">
               {(['sales', 'inventory', 'advertising'] as ReportType[]).map((type) => (
                 <label key={type} className="flex items-center gap-2 cursor-pointer">
                   <Checkbox
@@ -353,7 +327,7 @@ export function ExportModal({ open, onOpenChange }: ExportModalProps) {
           {/* Format Selection */}
           <div className="space-y-2">
             <label className="text-sm font-medium">{t('export.format')}</label>
-            <div className="grid grid-cols-3 gap-3">
+            <div className="grid grid-cols-1 gap-2 min-[450px]:grid-cols-3">
               {FORMAT_OPTIONS.map((fmt) => {
                 const Icon = fmt.icon
                 return (
@@ -382,7 +356,7 @@ export function ExportModal({ open, onOpenChange }: ExportModalProps) {
           {exportFormat === 'excel' && (
           <div className="space-y-2">
             <label className="text-sm font-medium">{t('export.template')}</label>
-            <div className="grid grid-cols-3 gap-3">
+            <div className="grid grid-cols-1 gap-2 min-[450px]:grid-cols-3">
               {TEMPLATE_CONFIGS.map((tmpl) => (
                 <button
                   key={tmpl.id}
@@ -408,7 +382,7 @@ export function ExportModal({ open, onOpenChange }: ExportModalProps) {
           )}
 
           {/* Language + Date Range */}
-          <div className="grid grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <div className="space-y-2">
               <label className="text-sm font-medium">{t('export.language')}</label>
               <Select value={language} onValueChange={(v) => setLanguage(v as 'en' | 'it')}>
@@ -446,7 +420,7 @@ export function ExportModal({ open, onOpenChange }: ExportModalProps) {
           {datePreset === 'custom' && (
             <Popover open={calendarOpen} onOpenChange={handleCalendarOpenChange}>
               <PopoverTrigger asChild>
-                <Button variant="outline" size="sm" className="w-full h-9 text-xs">
+                <Button variant="outline" size="sm" className="w-full h-auto min-h-9 whitespace-normal text-xs">
                   {dateDisplayLabel ?? t('filter.pickDates')}
                 </Button>
               </PopoverTrigger>
@@ -472,9 +446,9 @@ export function ExportModal({ open, onOpenChange }: ExportModalProps) {
             <Popover open={accountsOpen} onOpenChange={setAccountsOpen}>
               <PopoverTrigger asChild>
                 <Button variant="outline" className="w-full h-9 justify-between text-sm font-normal">
-                  <span className="flex items-center gap-2">
+                  <span className="flex min-w-0 items-center gap-2">
                     <Building2 className="h-3.5 w-3.5 text-muted-foreground" />
-                    {accountLabel}
+                    <span className="truncate">{accountLabel}</span>
                   </span>
                   <ChevronDown className="h-3.5 w-3.5 text-muted-foreground" />
                 </Button>
@@ -518,7 +492,7 @@ export function ExportModal({ open, onOpenChange }: ExportModalProps) {
           </div>
         </div>
 
-        <DialogFooter>
+        <DialogFooter className="gap-2 sm:flex-wrap sm:space-x-0">
           <GoogleSheetsExportButton
             dataTypes={Array.from(reportTypes)}
             startDate={dateRange?.start ?? ''}

@@ -1,0 +1,280 @@
+import { expect, test, type Page } from '@playwright/test'
+
+const id = '10000000-0000-4000-8000-000000000001'
+const account = {
+  id, account_name: 'Vendor Test', marketplace_country: 'IT', account_type: 'vendor',
+  is_active: true, sync_status: 'success', sync_error_kind: 'warning',
+  total_sales_30d: null, total_units_30d: null, active_asins: 0,
+}
+const zeroSales = {
+  ...account, id: '10000000-0000-4000-8000-000000000002', account_name: 'Vendor Zero',
+  sync_error_kind: null, total_sales_30d: 0, total_units_30d: 0,
+}
+const metric = { value: 10, is_available: true, trend: 'stable' }
+const loginEmail = 'qa@example.test'
+
+async function localData(page: Page) {
+  await page.clock.setFixedTime(new Date('2026-12-12T12:00:00Z'))
+  await page.addInitScript(() => {
+    localStorage.setItem('access_token', 'fixture')
+    localStorage.setItem('refresh_token', 'fixture-refresh')
+  })
+  await page.route('**/api/v1/**', async route => {
+    const url = new URL(route.request().url())
+    const days = url.searchParams.get('start_date') === '2026-12-06' ? 3 : 182
+    const product = {
+      asin: 'TEST000001', title: days === 3 ? 'Weekly item' : 'Annual item',
+      trend_class: 'rising', recent_sales: [], observed_window_days: days - 1,
+    }
+    const data: Record<string, unknown> = {
+      '/api/v1/auth/me': { id, email: loginEmail },
+      '/api/v1/auth/organization': { id, my_role: 'admin', name: 'QA' },
+      '/api/v1/accounts': [account, zeroSales],
+      '/api/v1/accounts/summary': { total_accounts: 2, active_accounts: 2, accounts: [account, zeroSales] },
+      '/api/v1/analytics/dashboard': {
+        currency: 'EUR', total_revenue: metric, total_orders: metric, total_units: metric,
+        total_ad_spend: metric, roas: metric, acos: metric, average_order_value: metric,
+        conversion_rate: metric, return_rate: metric,
+      },
+      '/api/v1/analytics/product-trends': {
+        summary: { eligible_products: 0, incomplete_products: 1, mixed_currency_products: 2 },
+        comparison_window_days: days, rising_products: [product], declining_products: [], products: [],
+      },
+      '/api/v1/analytics/comparison': {
+        metrics: [], period_1: { start: '2026-12-06', end: '2026-12-12' },
+        period_2: { start: '2026-11-29', end: '2026-12-05' },
+      },
+    }
+    await route.fulfill({ json: data[url.pathname] ?? [] })
+  })
+}
+
+async function fits(page: Page) {
+  await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
+}
+
+test('date presets update the trend, keep real zeroes and distinguish missing account values', async ({ page }) => {
+  await localData(page)
+  await page.goto('/')
+  await expect(page.getByText('Annual item')).toBeVisible()
+  const unverified = page.getByRole('link', { name: /Vendor Test/ })
+  await expect(unverified).toContainText('Sincronizzato con avvisi')
+  await expect(unverified.getByText('n/d', { exact: true })).toHaveCount(2)
+  await expect(page.getByRole('link', { name: /Vendor Zero/ })).toContainText('0,00')
+  for (const [days, start] of [[7, '2026-12-06'], [14, '2026-11-29'], [30, '2026-11-13'], [60, '2026-10-14'], [90, '2026-09-14']] as const) {
+    const request = page.waitForRequest(req => req.url().includes('/analytics/product-trends?'))
+    await page.getByRole('combobox').filter({ hasText: /Ultimi/ }).first().click()
+    await page.getByRole('option', { name: 'Ultimi ' + days + ' giorni' }).click()
+    const url = new URL((await request).url())
+    expect(url.searchParams.get('start_date')).toEqual(start)
+    expect(url.searchParams.get('end_date')).toEqual('2026-12-12')
+    if (days === 7) {
+      await expect(page.getByText('Weekly item')).toBeVisible()
+      await expect(page.getByText(/Giorni confrontabili per periodo.*2/)).toBeVisible()
+      await expect(page.getByText(/Prodotti con report incompleti/)).toBeVisible()
+    }
+  }
+  await page.setViewportSize({ width: 390, height: 844 })
+  await fits(page)
+})
+
+test('a custom range applies only once both dates are chosen', async ({ page }) => {
+  await localData(page)
+  await page.goto('/')
+  await expect(page.getByText('Annual item')).toBeVisible()
+  const starts: string[] = []
+  page.on('request', req => {
+    if (req.url().includes('/analytics/product-trends?')) starts.push(new URL(req.url()).searchParams.get('start_date')!)
+  })
+  await page.getByRole('combobox').filter({ hasText: /Ultimi/ }).first().click()
+  await page.getByRole('option', { name: 'Intervallo personalizzato' }).click()
+  const grids = page.getByRole('grid')
+  await grids.first().getByRole('gridcell', { name: '12', exact: true }).click()
+  await grids.last().getByRole('gridcell', { name: '11', exact: true }).click()
+  await expect.poll(() => starts).toEqual(['2026-11-12'])
+})
+
+test('dashboard product filters include categories beyond the first 500 ASINs', async ({ page }) => {
+  await localData(page)
+  const offsets: number[] = []
+  await page.route('**/catalog/products*', route => {
+    const offset = Number(new URL(route.request().url()).searchParams.get('offset'))
+    offsets.push(offset)
+    return route.fulfill({ json: Array.from({ length: offset ? 1 : 500 }, (_, i) => ({
+      asin: 'ASIN' + (i + offset), category: offset ? 'Final category' : 'First category',
+    })) })
+  })
+  await page.goto('/')
+  await expect.poll(() => offsets).toEqual([0, 500])
+  await page.getByRole('combobox').filter({ hasText: /categorie/i }).click()
+  await expect(page.getByRole('option', { name: 'Final category' })).toBeVisible()
+})
+
+test('per-ASIN pagination starts over when the reporting range changes', async ({ page }) => {
+  await localData(page)
+  const offsets: number[] = []
+  await page.route('**/analytics/per-product-performance*', route => {
+    const offset = Number(new URL(route.request().url()).searchParams.get('offset'))
+    offsets.push(offset)
+    return route.fulfill({ json: { total: 51, currency: 'EUR', items: [
+      { asin: offset ? 'SECONDASIN' : 'FIRSTASIN', total_units: 1, total_revenue: 10 },
+    ] } })
+  })
+  await page.goto('/performance?tab=per-product')
+  await expect(page.getByText('FIRSTASIN').first()).toBeVisible()
+  await page.getByRole('button', { name: 'Successiva' }).click()
+  await expect(page.getByText('SECONDASIN').first()).toBeVisible()
+  await page.getByRole('combobox').filter({ hasText: /Ultimi/ }).first().click()
+  await page.getByRole('option', { name: 'Ultimi 7 giorni' }).click()
+  await expect(page.getByText('FIRSTASIN').first()).toBeVisible()
+  expect(offsets).toEqual([0, 50, 0])
+})
+
+test('login errors remain visible, preserve the email and distinguish a service issue', async ({ page }) => {
+  let status = 401
+  await page.route('**/api/v1/auth/login', route => route.fulfill({ status, json: {} }))
+  await page.goto('/login')
+  await page.locator('#email').fill(loginEmail)
+  await page.locator('#password').fill('mock')
+  for (const [code, message] of [[401, /non validi/], [403, /disattivato/], [429, /Troppi tentativi/], [503, /non disponibile/]] as const) {
+    status = code
+    await page.locator('button[type=submit]').click()
+    await expect(page.getByRole('alert')).toContainText(message)
+    await expect(page.locator('#email')).toHaveValue(loginEmail)
+  }
+})
+
+test('temporary auth failures can be retried without losing credentials', async ({ page }) => {
+  await localData(page)
+  await page.route('**/auth/organization', route => route.fulfill({ status: 503, json: {} }), { times: 1 })
+  await page.goto('/accounts')
+  await expect(page.getByRole('alert')).toContainText(/verificare la sessione/)
+  await expect(page.locator('main')).not.toContainText('Vendor Test')
+  expect(await page.evaluate(() => !!localStorage.getItem('refresh_token'))).toBe(true)
+  await page.getByRole('button', { name: 'Riprova' }).click()
+  await expect(page.getByRole('row').filter({ hasText: 'Vendor Test' })).toBeVisible()
+})
+
+test('a temporarily rate-limited token refresh does not end the session', async ({ page }) => {
+  await localData(page)
+  await page.route('**/auth/me', route => route.fulfill({ status: 401, json: {} }), { times: 1 })
+  await page.route('**/auth/refresh', route => route.fulfill({ status: 429, json: {} }))
+  await page.goto('/accounts')
+  await expect(page.getByRole('alert')).toContainText(/verificare la sessione/)
+  expect(await page.evaluate(() => localStorage.getItem('refresh_token'))).toBe('fixture-refresh')
+  await page.getByRole('button', { name: 'Riprova' }).click()
+  await expect(page.getByRole('row').filter({ hasText: 'Vendor Test' })).toBeVisible()
+})
+
+test('two tabs with expired access share one refresh and both recover', async ({ page, context }) => {
+  const second = await context.newPage()
+  let release!: () => void
+  const ready = new Promise<void>(resolve => { release = resolve })
+  let arrivals = 0
+  const refreshes: string[] = []
+  for (const tab of [page, second]) {
+    await localData(tab)
+    await tab.route('**/auth/me', async route => {
+      if (++arrivals === 2) release()
+      await ready
+      await route.fulfill({ status: 401, json: {} })
+    }, { times: 1 })
+    await tab.route('**/auth/refresh', route => {
+      refreshes.push(route.request().postDataJSON().refresh_token)
+      return route.fulfill({ json: { access_token: 'fresh', refresh_token: 'rotated' } })
+    })
+  }
+  await Promise.all([page, second].map(async tab => {
+    await tab.goto('/accounts')
+    await expect(tab.getByRole('row').filter({ hasText: 'Vendor Test' })).toBeVisible()
+  }))
+  expect(refreshes).toEqual(['fixture-refresh'])
+  expect(await second.evaluate(() => localStorage.getItem('refresh_token'))).toBe('rotated')
+})
+
+test('logout after access expiry revokes the rotated pair and clears this browser', async ({ page }) => {
+  await localData(page)
+  const calls: unknown[] = []
+  await page.route('**/auth/logout', route => {
+    const request = route.request()
+    calls.push([request.headers().authorization, request.postDataJSON().refresh_token])
+    return route.fulfill({ status: calls.length === 1 ? 401 : 200, json: {} })
+  })
+  await page.route('**/auth/refresh', route => route.fulfill({
+    json: { access_token: 'fresh', refresh_token: 'rotated' },
+  }))
+  await page.goto('/accounts')
+  await page.getByRole('button', { name: 'Esci', exact: true }).click()
+  await expect(page).toHaveURL(/\/login$/)
+  expect(calls).toEqual([['Bearer fixture', 'fixture-refresh'], ['Bearer fresh', 'rotated']])
+  expect(await page.evaluate(() => localStorage.getItem('refresh_token'))).toBeNull()
+})
+
+test('small screens can reach the last navigation link and sign out exactly once', async ({ page }) => {
+  await localData(page)
+  const calls: unknown[] = []
+  await page.route('**/auth/logout', route => {
+    calls.push(route.request().postDataJSON())
+    return route.fulfill({ json: {} })
+  })
+  await page.setViewportSize({ width: 320, height: 568 })
+  await page.goto('/performance?tab=inventory')
+  await expect(page.locator('html')).toHaveAttribute('lang', 'it')
+  await expect(page.getByRole('tab', { name: 'Esportazione' })).toBeVisible()
+  await fits(page)
+  await expect(page.getByRole('navigation')).toHaveCount(0)
+  const open = page.getByRole('button', { name: 'Apri menu' })
+  await open.click()
+  await page.getByRole('link', { name: 'Documentazione' }).click()
+  await expect(page).toHaveURL(/\/docs\//)
+  await open.click()
+  await page.getByRole('button', { name: 'Esci', exact: true }).click()
+  await expect(page).toHaveURL(/\/login$/)
+  expect(calls).toEqual([{ refresh_token: 'fixture-refresh' }])
+  expect(await page.evaluate(() => !!localStorage.getItem('access_token'))).toBe(false)
+})
+
+test('inventory outage is distinguishable from stock availability and recovers on retry', async ({ page }) => {
+  await localData(page)
+  let down = true
+  await page.route('**/reports/inventory*', route => route.fulfill({ status: down ? 503 : 200, json: [] }))
+  await page.goto('/performance?tab=inventory')
+  await expect(page.getByText(/Impossibile caricare i dati di inventario/)).toBeVisible()
+  await expect(page.getByText(/Nessun dato di inventario/)).toHaveCount(0)
+  down = false
+  await page.getByRole('button', { name: 'Riprova' }).click()
+  await expect(page.getByText(/Nessun dato di inventario/)).toBeVisible()
+})
+
+test('an account summary outage does not leave a scoped dashboard spinning or broaden the query', async ({ page }) => {
+  await localData(page)
+  let down = true
+  await page.route('**/accounts/summary*', route => route.fulfill({
+    status: down ? 503 : 200, json: { accounts: [account], total_accounts: 1 },
+  }))
+  await page.goto('/?account=' + id)
+  await expect(page.getByText(/Impossibile caricare il riepilogo/)).toBeVisible()
+  down = false
+  await page.getByRole('button', { name: 'Riprova' }).click()
+  await expect(page.getByRole('heading', { name: 'Vendor Test' })).toBeVisible()
+})
+
+test('mobile PowerPoint export submits only the selected sections and the inclusive dates', async ({ page }) => {
+  await localData(page)
+  await page.setViewportSize({ width: 390, height: 650 })
+  await page.goto('/performance?tab=export')
+  await page.getByRole('tabpanel').getByRole('button', { name: 'Esporta', exact: true }).click()
+  const dialog = page.getByRole('dialog', { name: 'Esporta Report' })
+  await expect(dialog).toBeInViewport({ ratio: 0.99 })
+  expect(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true)
+  await dialog.getByRole('button', { name: /PowerPoint/ }).click()
+  await dialog.getByRole('checkbox').nth(1).click()
+  await dialog.getByRole('combobox').filter({ hasText: 'Ultimi 12 mesi' }).click()
+  await page.getByRole('option', { name: 'Ultimi 7 giorni' }).click()
+  const capture = page.waitForRequest(r => r.url().includes('/exports/powerpoint'))
+  await dialog.getByRole('button', { name: 'Esporta', exact: true }).click()
+  const url = new URL((await capture).url())
+  expect(url.searchParams.getAll('report_types')).toEqual(['sales'])
+  expect(url.searchParams.get('start_date')).toBe('2026-12-06')
+  expect(url.searchParams.get('end_date')).toBe('2026-12-12')
+})

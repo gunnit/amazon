@@ -177,38 +177,29 @@ export function getFilterDateRange(state: Pick<FilterState, 'datePreset' | 'cust
     return { start: state.customStartDate, end: state.customEndDate }
   }
 
-  const fmt = (d: Date) =>
-    `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
-
   const today = new Date()
+  const end = formatDate(today)
 
   if (state.datePreset === '12m') {
-    const day = today.getDate()
-    const month = today.getMonth() - 12
-    const year = today.getFullYear()
-    const lastDayOfTargetMonth = new Date(year, month + 1, 0).getDate()
-    const start = new Date(year, month, Math.min(day, lastDayOfTargetMonth))
-    return { start: fmt(start), end: fmt(today) }
+    const start = shiftDate(today, 'yoy')
+    start.setDate(start.getDate() + 1)
+    return { start: formatDate(start), end }
   }
 
   if (state.datePreset === 'ytd') {
-    return { start: fmt(new Date(today.getFullYear(), 0, 1)), end: fmt(today) }
+    return { start: formatDate(new Date(today.getFullYear(), 0, 1)), end }
   }
 
   if (state.datePreset === 'lastyear') {
     const year = today.getFullYear() - 1
-    return { start: fmt(new Date(year, 0, 1)), end: fmt(new Date(year, 11, 31)) }
+    return { start: formatDate(new Date(year, 0, 1)), end: formatDate(new Date(year, 11, 31)) }
   }
 
-  const days = parseInt(state.datePreset) || 30
-  const end = today
-  const start = new Date()
-  start.setDate(start.getDate() - days)
-
-  return {
-    start: fmt(start),
-    end: fmt(end),
-  }
+  // The API includes both endpoints. Count today as the first day.
+  const days = Number(state.datePreset) || 30
+  const start = new Date(today)
+  start.setDate(start.getDate() - (days - 1))
+  return { start: formatDate(start), end }
 }
 
 function parseDate(dateValue: string): Date {

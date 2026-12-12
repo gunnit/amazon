@@ -4,6 +4,7 @@ import { useForm } from 'react-hook-form'
 import { zodResolver } from '@hookform/resolvers/zod'
 import { z } from 'zod'
 import { Loader2 } from 'lucide-react'
+import { isAxiosError } from 'axios'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -16,6 +17,7 @@ import { useTranslation } from '@/i18n'
 export default function Login() {
   const [isLoading, setIsLoading] = useState(false)
   const [showWarmupHint, setShowWarmupHint] = useState(false)
+  const [failure, setFailure] = useState<string | null>(null)
   const navigate = useNavigate()
   const { toast } = useToast()
   const { login } = useAuthStore()
@@ -48,6 +50,7 @@ export default function Login() {
   })
 
   const onSubmit = async (data: LoginForm) => {
+    setFailure(null)
     setIsLoading(true)
     try {
       await login(data.email, data.password)
@@ -58,11 +61,11 @@ export default function Login() {
       })
       navigate('/')
     } catch (error: unknown) {
-      toast({
-        variant: 'destructive',
-        title: t('login.failedTitle'),
-        description: t('login.failedDesc'),
-      })
+      const status = isAxiosError(error) ? error.response?.status : undefined
+      setFailure(status === 401 ? 'login.failedDesc'
+        : status === 403 ? 'login.inactive'
+        : status === 429 ? 'login.rateLimited'
+        : 'login.unavailable')
     } finally {
       setIsLoading(false)
     }
@@ -78,6 +81,7 @@ export default function Login() {
         </div>
 
         <form onSubmit={handleSubmit(onSubmit)} className="space-y-4">
+          {failure && <p role="alert" className="text-sm text-destructive">{t(failure)}</p>}
           <div className="space-y-2">
             <Label htmlFor="email">{t('common.email')}</Label>
             <Input

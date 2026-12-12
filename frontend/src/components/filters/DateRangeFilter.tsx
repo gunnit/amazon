@@ -46,7 +46,8 @@ export function DateRangeFilter() {
 
   const handlePresetChange = (value: string) => {
     if (value === 'custom') {
-      setDatePreset('custom')
+      // Commit the new filter only after two dates have been selected. An
+      // interim fallback range can trigger a reload that unmounts this calendar.
       // Defer opening the popover so the Select's own dropdown finishes closing.
       // Without this, Radix can treat the Select's close-click as a click-outside
       // for the freshly-mounted Popover and immediately close it again.
@@ -93,7 +94,7 @@ export function DateRangeFilter() {
     calendarFrom ?? (customStartDate ? new Date(customStartDate + 'T00:00:00') : subMonths(new Date(), 1))
 
   return (
-    <div className="flex items-center gap-2">
+    <div className="flex max-w-full flex-wrap items-center gap-2">
       <Select value={datePreset} onValueChange={handlePresetChange}>
         <SelectTrigger className="w-[210px] h-9 text-sm">
           <CalendarIcon className="mr-2 h-3.5 w-3.5 text-muted-foreground" />
@@ -112,12 +113,10 @@ export function DateRangeFilter() {
         </SelectContent>
       </Select>
 
-      {/* Always render the Popover when in custom mode so its mount lifecycle
-          doesn't race with the Select close event. */}
-      {datePreset === 'custom' && (
+      {(datePreset === 'custom' || calendarOpen) && (
         <Popover open={calendarOpen} onOpenChange={handleCalendarOpenChange}>
           <PopoverTrigger asChild>
-            <Button variant="outline" size="sm" className="h-9 text-xs whitespace-nowrap">
+            <Button variant="outline" size="sm" className="min-h-9 h-auto max-w-full whitespace-normal text-xs">
               {displayLabel ?? t('filter.pickDates')}
             </Button>
           </PopoverTrigger>

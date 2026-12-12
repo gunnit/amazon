@@ -51,9 +51,9 @@ export function AccountFilter({ onSelectionChange }: { onSelectionChange?: () =>
   return (
     <Popover>
       <PopoverTrigger asChild>
-        <Button variant="outline" size="sm" className="h-9 text-sm">
+        <Button variant="outline" size="sm" className="h-9 max-w-full text-sm">
           <Building2 className="mr-2 h-3.5 w-3.5 text-muted-foreground" />
-          {label}
+          <span className="truncate">{label}</span>
           <ChevronDown className="ml-2 h-3.5 w-3.5 text-muted-foreground" />
         </Button>
       </PopoverTrigger>

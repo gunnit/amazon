@@ -39,7 +39,9 @@ import { Alert, AlertTitle, AlertDescription } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { analyticsApi, accountsApi, catalogApi } from '@/services/api'
-import { formatCurrency, formatDecimal, formatLocalizedDate, formatNumber, formatPercent, formatRatio, formatTrendPercent, cn } from '@/lib/utils'
+import { QueryError } from '@/components/QueryError'
+import { ObservedDays, TrendCoverage } from '@/components/analytics/TrendCoverage'
+import { marketCurrency, formatCurrency, formatDecimal, formatLocalizedDate, formatNumber, formatPercent, formatRatio, formatTrendPercent, cn } from '@/lib/utils'
 import { AREA_FILL, CHART_PRIMARY, CHART_SERIES } from '@/lib/chart-theme'
 import { buildDashboardSearchParams, resolveDashboardScope } from '@/lib/dashboardScope'
 import { granularityForAccountTypes } from '@/lib/granularity'
@@ -202,12 +204,16 @@ function ChartEmptyState({
 function ScopeStatusBadge({
   status,
 }: {
-  status: 'pending' | 'syncing' | 'success' | 'error'
+  status: 'pending' | 'syncing' | 'success' | 'error' | 'warning'
 }) {
   const { t } = useTranslation()
 
   if (status === 'success') {
     return null
+  }
+
+  if (status === 'warning') {
+    return <Badge variant="warning">{t('accounts.status.syncedWithWarnings')}</Badge>
   }
 
   if (status === 'error') {
@@ -229,13 +235,13 @@ function LockedAccountScope({
 }: {
   accountName: string
   marketplace: string
-  status: 'pending' | 'syncing' | 'success' | 'error'
+  status: 'pending' | 'syncing' | 'success' | 'error' | 'warning'
   onExit: () => void
 }) {
   const { t } = useTranslation()
 
   return (
-    <div className="flex h-9 max-w-full items-center gap-2 overflow-hidden rounded-md border border-border/70 bg-background px-3">
+    <div className="flex flex-wrap min-h-9 max-w-full items-center gap-2 py-1 rounded-md border border-border/70 bg-background px-3">
       <span className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
         {t('dashboard.viewingAccount')}
       </span>
@@ -298,8 +304,9 @@ function TrendingProductsList({
                   <p className="truncate text-sm font-semibold">{product.title || product.asin}</p>
                   <p className="mt-1 text-xs text-muted-foreground">{product.asin}</p>
                 </div>
-                <div className="text-right">
+                <div className="shrink-0 text-right">
                   <ProductTrendBadge trendClass={product.trend_class} className="ml-auto" />
+                  <ObservedDays product={product} />
                   {/* The sparkline shows an "insufficient history" placeholder below
                       2 points; a delta next to it (typically -100%) is noise. */}
                   {product.recent_sales.length >= 2 && (
@@ -362,12 +369,12 @@ export default function Dashboard() {
     resetComparison()
   }
 
-  const { data: accountSummary, isLoading: accountsLoading } = useQuery<AccountSummary>({
+  const { data: accountSummary, isLoading: accountsLoading, isError: summaryFailed, refetch: retrySummary } = useQuery<AccountSummary>({
     queryKey: ['accounts-summary', dateRange],
     queryFn: () => accountsApi.getSummary({ start_date: dateRange.start, end_date: dateRange.end }),
   })
 
-  const { data: accounts } = useQuery<AmazonAccount[]>({
+  const { data: accounts, isError: accountsFailed, refetch: retryAccounts } = useQuery<AmazonAccount[]>({
     queryKey: ['accounts'],
     queryFn: () => accountsApi.list(),
   })
@@ -376,7 +383,7 @@ export default function Dashboard() {
     requestedAccountId,
     accountsLoading ? undefined : accountSummary?.accounts
   )
-  const queriesEnabled = scope.mode !== 'resolving'
+  const queriesEnabled = scope.mode !== 'resolving' && !summaryFailed && !accountsFailed
   const effectiveAccountIds = scope.mode === 'account' ? [scope.accountId] : accountIds
   const productFilter = {
     brand: dashboardBrand || undefined,
@@ -395,11 +402,10 @@ export default function Dashboard() {
   })
   const { data: scopedProducts = [], isSuccess: productsLoaded } = useQuery({
     queryKey: ['catalog-products-categories', effectiveAccountIds],
-    queryFn: () =>
+    queryFn: ({ signal }) =>
       catalogApi.getProducts({
         account_ids: effectiveAccountIds.length > 0 ? effectiveAccountIds : undefined,
-        limit: 1000,
-      }),
+      }, signal),
     enabled: queriesEnabled,
   })
   const categoryOptions = Array.from(
@@ -417,8 +423,7 @@ export default function Dashboard() {
     if (!categoryOptions.includes(dashboardCategory)) setDashboardCategory('')
   }, [productsLoaded, categoryOptions, dashboardCategory, setDashboardCategory])
 
-  // Vendor accounts only get monthly, already-settled data, so a recent window can
-  // legitimately read 0. Surface a note whenever the current scope includes a vendor.
+  // Surface the Retail reporting lag whenever the current scope includes a Vendor.
   const vendorSelected = (() => {
     if (!accounts) return false
     const vendors = accounts.filter((a) => a.account_type === 'vendor')
@@ -511,8 +516,8 @@ export default function Dashboard() {
     enabled: queriesEnabled && hasVendor,
   })
 
-  const { data: trendingProducts, isLoading: trendingProductsLoading } = useQuery<ProductTrendsResponse>({
-    queryKey: ['dashboard-product-trends', dateRange.end, effectiveAccountIds, language, dashboardBrand, dashboardCategory],
+  const { data: trendingProducts, isLoading: trendingProductsLoading, isError: trendError, refetch: retryTrends } = useQuery<ProductTrendsResponse>({
+    queryKey: ['dashboard-product-trends', dateRange, effectiveAccountIds, language, dashboardBrand, dashboardCategory],
     queryFn: () => analyticsApi.getProductTrends({
       start_date: dateRange.start,
       end_date: dateRange.end,
@@ -588,6 +593,15 @@ export default function Dashboard() {
     scope.mode === 'account'
       ? t('comparison.dashboardDescriptionScoped', { accountName: scope.accountName })
       : t('comparison.dashboardDescription')
+
+  if (summaryFailed || accountsFailed) {
+    return (
+      <QueryError message={t('accounts.summaryError')} retry={() => {
+        if (summaryFailed) void retrySummary()
+        if (accountsFailed) void retryAccounts()
+      }} />
+    )
+  }
 
   if (isLoading) {
     return (
@@ -906,7 +920,7 @@ export default function Dashboard() {
           </div>
         </div>
       )}
-      <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-4">
+      <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-4">
         <KPICard
           title={t('dashboard.totalRevenue')}
           value={kpis?.total_revenue.is_available ? kpis.total_revenue.value : null}
@@ -959,7 +973,7 @@ export default function Dashboard() {
           </Alert>
         )
       ) : (
-        <div className="grid gap-4 md:grid-cols-3">
+        <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
           <KPICard
             title={t('dashboard.adSpend')}
             value={kpis?.total_ad_spend.value || 0}
@@ -1000,7 +1014,7 @@ export default function Dashboard() {
       />
 
       {/* Charts */}
-      <div className="grid gap-4 md:grid-cols-2">
+      <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
         <Card>
           <CardHeader className="pb-3">
             <div className="flex items-start justify-between gap-2">
@@ -1174,25 +1188,32 @@ export default function Dashboard() {
             <div>
               <CardTitle>{t('dashboard.trendingProducts')}</CardTitle>
               <CardDescription>{t('dashboard.trendingProductsDesc')}</CardDescription>
+              <TrendCoverage data={trendingProducts} />
             </div>
             <Badge variant="outline">
-              {formatNumber(trendingProducts?.summary.eligible_products || 0)}
+              {trendError ? '—' : formatNumber(trendingProducts?.summary?.eligible_products ?? 0)}
             </Badge>
           </div>
         </CardHeader>
-        <CardContent className="grid gap-4 lg:grid-cols-2">
-          <TrendingProductsList
-            title={t('dashboard.topRisingProducts')}
-            products={trendingProducts?.rising_products || []}
-            emptyKey="dashboard.noRisingProducts"
-            accountId={scope.mode === 'account' ? scope.accountId : undefined}
-          />
-          <TrendingProductsList
-            title={t('dashboard.topDecliningProducts')}
-            products={trendingProducts?.declining_products || []}
-            emptyKey="dashboard.noDecliningProducts"
-            accountId={scope.mode === 'account' ? scope.accountId : undefined}
-          />
+        <CardContent className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+          {trendError ? (
+            <QueryError message={t('analytics.trendError')} retry={retryTrends} />
+          ) : (
+            <>
+              <TrendingProductsList
+                title={t('dashboard.topRisingProducts')}
+                products={trendingProducts?.rising_products || []}
+                emptyKey="dashboard.noRisingProducts"
+                accountId={scope.mode === 'account' ? scope.accountId : undefined}
+              />
+              <TrendingProductsList
+                title={t('dashboard.topDecliningProducts')}
+                products={trendingProducts?.declining_products || []}
+                emptyKey="dashboard.noDecliningProducts"
+                accountId={scope.mode === 'account' ? scope.accountId : undefined}
+              />
+            </>
+          )}
         </CardContent>
       </Card>
 
@@ -1206,16 +1227,15 @@ export default function Dashboard() {
             </div>
             <p className="mt-1 text-sm text-muted-foreground">{t('dashboard.selectAccountHint')}</p>
           </div>
-          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
             {accountSummary.accounts.map((account) => {
-              const statusColor =
-                account.sync_status === 'success'
-                  ? 'bg-emerald-500'
-                  : account.sync_status === 'error'
-                  ? 'bg-red-500'
-                  : account.sync_status === 'syncing'
-                  ? 'bg-amber-500'
-                  : 'bg-muted-foreground'
+              const warning = account.sync_status === 'success' && (account.sync_error_kind === 'warning' || !!account.sync_error_message)
+              const accountCurrency = marketCurrency(account.marketplace_country)
+              const statusColor = warning || account.sync_status === 'syncing'
+                ? 'bg-amber-500'
+                : account.sync_status === 'success' ? 'bg-emerald-500'
+                : account.sync_status === 'error' ? 'bg-red-500'
+                : 'bg-muted-foreground'
 
               return (
                 <Link
@@ -1238,13 +1258,14 @@ export default function Dashboard() {
                         </Badge>
                       </div>
                       <div className="grid grid-cols-3 gap-2 text-sm">
+                        {warning && <Badge className="col-span-3 w-fit" variant="warning">{t('accounts.status.syncedWithWarnings')}</Badge>}
                         <div>
                           <p className="text-xs text-muted-foreground">{t('common.revenue')}</p>
-                          <p className="font-medium">{formatCurrency(account.total_sales_30d)}</p>
+                          <p className="font-medium">{account.total_sales_30d != null && accountCurrency ? formatCurrency(account.total_sales_30d, accountCurrency) : t('comparison.valueNotAvailable')}</p>
                         </div>
                         <div>
                           <p className="text-xs text-muted-foreground">{t('common.units')}</p>
-                          <p className="font-medium">{formatNumber(account.total_units_30d)}</p>
+                          <p className="font-medium">{account.total_units_30d != null ? formatNumber(account.total_units_30d) : t('comparison.valueNotAvailable')}</p>
                         </div>
                         <div>
                           <p className="text-xs text-muted-foreground">ASINs</p>
