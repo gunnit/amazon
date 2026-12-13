@@ -345,3 +345,29 @@ async def test_recovered_vendor_warning_requires_this_sync_and_all_shipments(sco
     assert account.sync_error_message is account.sync_error_code is account.sync_error_kind is None
     assert account.last_sync_at == finished
     assert not await reconcile_pending_vendor_warning(db, account.id)
+
+    # The weekly stock publication and our day-level sales receipts are independent.
+    inventory_warning = (f"Inventory sync warning for {account.account_name}: Report 123 ended with status FATAL. "
+                         "Reason: The report data for the requested date range is not yet available.")
+    account.sync_error_kind = "warning"
+    account.sync_error_code = "VENDOR_REPORT_PENDING"
+    account.sync_error_message = VENDOR_PENDING_MESSAGE + " | " + inventory_warning
+    await db.flush()
+    assert await reconcile_pending_vendor_warning(db, account.id)
+    assert account.sync_error_code == "VENDOR_INVENTORY_PENDING"
+    assert account.sync_error_kind == "warning"
+    assert "sales" not in account.sync_error_message.lower()
+    assert "inventory" in account.sync_error_message.lower()
+
+    # A final refusal cannot stay queued after all six IDs have failed.
+    account.sync_error_message = VENDOR_PENDING_MESSAGE + " | Inventory sync warning for another reason"
+    account.sync_error_code = "VENDOR_REPORT_PENDING"
+    await db.execute(update(Receipt).where(Receipt.account_id == account.id).values(
+        status="failed", last_error_code="VENDOR_MARKETPLACE_MISMATCH", applied_dates=[],
+    ))
+    await db.flush()
+    assert await reconcile_pending_vendor_warning(db, account.id)
+    assert account.sync_error_code == "VENDOR_MARKETPLACE_MISMATCH"
+    assert "another reason" in account.sync_error_message
+    assert VENDOR_PENDING_MESSAGE not in account.sync_error_message
+    assert account.last_sync_at == finished

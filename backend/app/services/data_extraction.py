@@ -33,6 +33,8 @@ DAILY_TOTAL_ASIN = "__DAILY_TOTAL__"
 
 VENDOR_MARKETPLACE_MISMATCH = "VENDOR_MARKETPLACE_MISMATCH"
 VENDOR_PENDING_MESSAGE = "Amazon accepted Vendor Retail sales reports for automatic recovery after processing."
+VENDOR_INVENTORY_PENDING_MESSAGE = "Amazon has not yet published the requested weekly inventory report."
+VENDOR_INVENTORY_DELAY = "report data for the requested date range is not yet available"
 
 # Vendor sales data settles with a few days of lag; the current (incomplete)
 # reporting period is never requested.
@@ -733,12 +735,12 @@ class DataExtractionService:
             account.sync_error_code = warning_codes[0] if warning_codes else None
             account.sync_error_kind = "warning" if warning_messages else None
             await self.db.flush()
-            if warning_messages == [VENDOR_PENDING_MESSAGE]:
+            if account.sync_error_code == "VENDOR_REPORT_PENDING":
                 # Recovery can finish while the inventory / Ads steps are running.
                 from app.services.vendor_sales_receipts import reconcile_pending_vendor_warning
 
                 if await reconcile_pending_vendor_warning(self.db, account.id):
-                    warning_messages.clear()
+                    warning_messages = account.sync_error_message.split(" | ") if account.sync_error_message else []
 
             return {
                 "status": "success",
@@ -2018,6 +2020,10 @@ class DataExtractionService:
                 view = "SOURCING"
                 payload = client.get_vendor_inventory_report(week_start, week_end, distributor_view=view)
         except AmazonAPIError as exc:
+            if exc.error_code == "REPORT_FATAL" and VENDOR_INVENTORY_DELAY in str(exc).casefold():
+                # Sunday's just-ended weekly report may still be unpublished.
+                # Preserve the last snapshot for the next regular sync.
+                raise AmazonAPIError(VENDOR_INVENTORY_PENDING_MESSAGE, error_code="VENDOR_INVENTORY_PENDING") from exc
             if exc.error_code != "REPORT_TIMEOUT" or client.marketplace.marketplace_id != account.marketplace_id:
                 raise
             # The normal polling budget was exhausted. Bound the new request
