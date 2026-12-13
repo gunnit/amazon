@@ -53,6 +53,205 @@ async function fits(page: Page) {
   await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
 }
 
+test.describe('report scope', () => {
+  test.beforeEach(async ({ page }) => { await localData(page) })
+
+  test('exports inherit the displayed account and custom dates without rewriting page filters', async ({ page }) => {
+    await page.addInitScript(() => sessionStorage.setItem('inthezon-filters', JSON.stringify({
+      version: 0, state: { datePreset: 'custom', customStartDate: '2026-10-01', customEndDate: '2026-10-24' },
+    })))
+    await page.goto('/performance?tab=export&account_id=' + id)
+    const open = page.getByRole('tabpanel').getByRole('button', { name: 'Esporta', exact: true })
+    const dialog = page.getByRole('dialog', { name: 'Esporta Report' })
+    await open.click()
+    const download = page.waitForRequest(req => req.url().includes('/exports/excel-bundle?'))
+    await dialog.getByRole('button', { name: 'Esporta', exact: true }).click()
+    const params = new URL((await download).url()).searchParams
+    expect(params.getAll('account_ids')).toEqual([id])
+    expect(params.get('start_date')).toBe('2026-10-01')
+    expect(params.get('end_date')).toBe('2026-10-24')
+
+    await open.click()
+    await dialog.getByRole('button', { name: 'Vendor Test', exact: true }).click()
+    await page.getByRole('button', { name: 'Cancella', exact: true }).click()
+    await page.keyboard.press('Escape')
+    await dialog.getByRole('button', { name: 'Annulla', exact: true }).click()
+    await expect(page.getByRole('button', { name: 'Vendor Test', exact: true })).toBeVisible()
+    await page.getByRole('combobox').filter({ hasText: /Intervallo/ }).first().click()
+    await page.getByRole('option', { name: 'Ultimi 7 giorni' }).click()
+    await open.click()
+    await expect(dialog.getByRole('button', { name: 'Vendor Test', exact: true })).toBeVisible()
+    await expect(dialog.getByText('Ultimi 7 giorni')).toBeVisible()
+  })
+
+  test('inventory uses only the linked account and makes latest snapshot dates explicit', async ({ page }) => {
+    const scopes: string[][] = []
+    await page.route('**/reports/inventory*', route => {
+      scopes.push(new URL(route.request().url()).searchParams.getAll('account_ids'))
+      return route.fulfill({ json: [{
+        id: 1, account_id: id, title: 'Snapshot item', snapshot_date: '2026-11-18', asin: 'TEST000001',
+        afn_fulfillable_quantity: 7, afn_inbound_working_quantity: null,
+      }] })
+    })
+    await page.goto('/performance?tab=inventory&account_id=' + id)
+    await expect(page.getByRole('row', { name: /Snapshot item/ })).toContainText(/18 nov.*2026/)
+    expect(scopes).toEqual([[id]])
+    await expect(page.getByText(/Ultima rilevazione disponibile/)).toBeVisible()
+    await expect(page.getByRole('combobox').filter({ hasText: /Ultimi/ })).toHaveCount(0)
+  })
+
+  test('large inventories disclose the row limit and find products beyond page one', async ({ page }) => {
+    await page.route('**/api/v1/accounts', route => route.fulfill({ json: [
+      { ...account, sync_error_code: 'VENDOR_INVENTORY_PENDING' },
+    ] }))
+    await page.route('**/reports/inventory*', route => {
+      const limit = Number(new URL(route.request().url()).searchParams.get('limit') ?? 1000)
+      return route.fulfill({ json: Array.from({ length: limit }, (_, index) => ({
+        id: index + 1, account_id: id, snapshot_date: '2026-12-01', asin: 'ASIN-' + (index + 1),
+      })) })
+    })
+    await page.goto('/performance?tab=inventory')
+    await expect(page.getByText(/ultimo report settimanale delle scorte/)).toBeVisible()
+    await expect(page.getByText(/limite di 10.000 righe/)).toBeVisible()
+    await expect(page.locator('tbody tr')).toHaveCount(100)
+    await page.getByRole('button', { name: 'Successiva' }).click()
+    await expect(page.getByText('ASIN-101', { exact: true })).toBeVisible()
+    await page.getByRole('searchbox').fill('asin-10000')
+    await expect(page.locator('tbody tr')).toHaveCount(1)
+    await expect(page.getByText('ASIN-10000')).toBeVisible()
+  })
+
+  test('a tab switch keeps its account and survives reset and reload', async ({ page }) => {
+    await page.goto('/performance?tab=inventory&account_id=' + id)
+    const tab = page.getByRole('tab', { name: 'Esportazione' })
+    await tab.click()
+    await expect(page).toHaveURL(/tab=export/)
+    await expect(page).toHaveURL(new RegExp('account_id=' + id))
+    await page.reload()
+    await expect(tab).toHaveAttribute('aria-selected', 'true')
+    await page.getByRole('button', { name: 'Reimposta' }).click()
+    await expect(page).not.toHaveURL(/account_id=/)
+    await page.reload()
+    await expect(tab).toHaveAttribute('aria-selected', 'true')
+  })
+
+  test('legacy report links preserve the requested account and tab', async ({ page }) => {
+    for (const path of ['/reports', '/analytics']) {
+      await page.goto(path + '?tab=inventario&account_id=' + id)
+      await expect(page.getByRole('tab', { name: 'Inventario' })).toHaveAttribute('aria-selected', 'true')
+      await expect(page.getByRole('button', { name: 'Vendor Test', exact: true })).toBeVisible()
+      await expect(page).toHaveURL(new RegExp('/performance\\?tab=inventario&account_id=' + id))
+    }
+  })
+
+  test('product revenue labels the first day of a month using the API grouping', async ({ page }) => {
+    let grouping = 'day'
+    await page.route('**/analytics/per-product-performance*', route => route.fulfill({ json: {
+      items: [{ asin: 'TEST000001', total_units: 1, total_revenue: 17 }], currency: 'EUR',
+    } }))
+    await page.route('**/analytics/returns*', route => route.fulfill({ json: { summary: {} } }))
+    await page.route('**/analytics/ads-vs-organic*', route => route.fulfill({ json: {
+      group_by: grouping, currency: 'EUR', retail_coverage: 'full', ads_coverage: 'none',
+      summary: {}, time_series: [
+        { date: '2026-11-01', total_sales: 10 }, { date: '2026-12-01', total_sales: 7 },
+      ],
+    } }))
+    await page.goto('/analytics/product/TEST000001')
+    const axis = page.locator('.recharts-xAxis').first()
+    await expect(axis).toContainText('1 nov')
+    grouping = 'month'
+    await page.reload()
+    await expect(axis).toContainText('nov 2026')
+    await expect(axis).not.toContainText('1 nov')
+  })
+
+  test('comparison and chart failures are retryable without losing a valid dashboard', async ({ page }) => {
+    let down = true
+    await page.route(/\/analytics\/(trends|comparison)\?/, route =>
+      down ? route.fulfill({ status: 503, json: {} }) : route.fallback())
+    await page.goto('/')
+    await expect(page.getByText('Annual item')).toBeVisible()
+    await expect(page.getByText(/Impossibile caricare il confronto/)).toBeVisible()
+    await expect(page.getByText(/Impossibile caricare i grafici/)).toBeVisible()
+    down = false
+    await page.getByRole('button', { name: 'Riprova' }).first().click()
+    await expect(page.getByText(/Impossibile caricare il confronto/)).toHaveCount(0)
+    await page.getByRole('button', { name: 'Riprova' }).click()
+    await expect(page.getByText(/Impossibile caricare i grafici/)).toHaveCount(0)
+    await expect(page.getByText('Annual item')).toBeVisible()
+  })
+
+  test('a failed single-ASIN sales or returns request never reads as no sales', async ({ page }) => {
+    let down = true
+    await page.route('**/analytics/per-product-performance*', route => route.fulfill({
+      status: down ? 503 : 200, json: { items: [
+        { asin: 'TEST000001', title: 'Sample product', total_units: 1, total_revenue: 17, ad_spend: 0 },
+      ], currency: 'EUR' },
+    }))
+    await page.route('**/analytics/returns*', route => route.fulfill({ status: 503, json: {} }))
+    await page.goto('/analytics/product/TEST000001')
+    await expect(page.getByText(/Impossibile caricare il report vendite/)).toBeVisible()
+    await expect(page.getByText(/Nessuna vendita registrata/)).toHaveCount(0)
+    await expect(page.getByText(/Impossibile caricare il report resi/)).toBeVisible()
+    down = false
+    await page.getByRole('alert').filter({ hasText: 'report vendite' }).getByRole('button').click()
+    await expect(page.getByRole('heading', { name: 'Sample product' })).toBeVisible()
+    await expect(page.getByText('Spesa Ads', { exact: true }).locator('..')).toContainText('0,00')
+    await expect(page.getByText(/Impossibile caricare il report resi/)).toBeVisible()
+  })
+
+  test('editing a manual comparison starts a new range on the first click', async ({ page }) => {
+    await page.goto('/')
+    await page.getByRole('tab', { name: 'Manuale' }).click()
+    const periodA = page.getByRole('button', { name: /Periodo A/ })
+    const day = (n: string) => page.getByRole('grid').first().getByRole('gridcell', { name: n, exact: true })
+    await periodA.click()
+    await day('13').click()
+    await day('15').click()
+    await periodA.click()
+    await day('18').click()
+    await expect(page.getByText('Ora scegli una data di fine')).toBeVisible()
+    await day('19').click()
+    await expect(periodA).toContainText(/18 novembre.*19 novembre/)
+  })
+
+  test('unavailable account choices cannot silently broaden an export', async ({ page }) => {
+    let down = true
+    await page.route('**/api/v1/accounts', route => down ? route.fulfill({ status: 503, json: {} }) : route.fallback())
+    await page.goto('/performance?tab=export&account_id=' + id)
+    await page.getByRole('tabpanel').getByRole('button', { name: 'Esporta', exact: true }).click()
+    const dialog = page.getByRole('dialog', { name: 'Esporta Report' })
+    await expect(dialog.getByText('Impossibile caricare gli account')).toBeVisible()
+    await expect(dialog.getByRole('button', { name: 'Esporta', exact: true })).toBeDisabled()
+    down = false
+    await dialog.getByRole('button', { name: 'Riprova' }).click()
+    await expect(dialog.getByRole('button', { name: 'Vendor Test', exact: true })).toBeVisible()
+    await expect(dialog.getByRole('button', { name: 'Esporta', exact: true })).toBeEnabled()
+  })
+
+  test('separate Seller and Vendor chart requests do not combine pounds and euros', async ({ page }) => {
+    await page.route('**/api/v1/accounts', route => route.fulfill({ json: [
+      account, { ...zeroSales, account_type: 'seller', marketplace_country: 'GB' },
+    ] }))
+    const mixed = { is_available: false, value: null, unavailable_reason: 'mixed_currency' }
+    await page.route('**/analytics/dashboard*', route => route.fulfill({ json: {
+      currency: null, total_revenue: mixed, total_orders: metric, total_units: metric,
+      total_ad_spend: mixed, roas: mixed, acos: mixed,
+    } }))
+    await page.route('**/analytics/trends*', route => route.fulfill({ json:
+      ['revenue', 'units'].map(metric_name => ({ metric_name, data_points: [
+        { date: '2026-11-01', value: 10 }, { date: '2026-12-01', value: 15 },
+      ] })),
+    }))
+    await page.goto('/')
+    await expect(page.getByText('Annual item')).toBeVisible()
+    const revenueChart = page.getByText('Trend fatturato', { exact: true }).locator('../../..')
+    await expect(revenueChart.getByText(/Seleziona account con la stessa valuta/)).toBeVisible()
+    await expect(revenueChart.locator('.recharts-wrapper')).toHaveCount(0)
+    await expect(page.locator('.recharts-wrapper').first()).toBeVisible()
+  })
+})
+
 test('date presets update the trend, keep real zeroes and distinguish missing account values', async ({ page }) => {
   await localData(page)
   await page.goto('/')

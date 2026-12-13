@@ -2,6 +2,7 @@
 import asyncio
 from typing import List, Optional
 from datetime import date, datetime, time as dt_time, timedelta, timezone
+from urllib.parse import quote
 from uuid import UUID
 from fastapi import APIRouter, HTTPException, Query, Request, status
 from fastapi.responses import Response, StreamingResponse
@@ -100,10 +101,12 @@ async def get_sales_data(
     end_date: date = Query(default_factory=lambda: date.today()),
     account_ids: Optional[List[UUID]] = Query(default=None),
     asins: Optional[List[str]] = Query(default=None),
-    limit: int = Query(default=1000, le=10000),
-    offset: int = Query(default=0),
+    limit: int = Query(default=1000, ge=1, le=10000),
+    offset: int = Query(default=0, ge=0),
 ):
     """Get sales data for specified date range."""
+    if start_date > end_date:
+        raise HTTPException(status_code=422, detail="start_date must be on or before end_date")
     # Get organization's accounts
     accounts_query = select(AmazonAccount.id).where(
         AmazonAccount.organization_id == organization.id
@@ -120,7 +123,7 @@ async def get_sales_data(
             SalesData.date >= start_date,
             SalesData.date <= end_date,
         )
-        .order_by(SalesData.date.desc(), SalesData.asin)
+        .order_by(SalesData.date.desc(), SalesData.asin, SalesData.account_id, SalesData.id)
         .limit(limit)
         .offset(offset)
     )
@@ -150,6 +153,8 @@ async def get_sales_aggregated(
     group_by: str = Query(default="day", pattern="^(day|week|month)$"),
 ):
     """Get aggregated sales data."""
+    if start_date > end_date:
+        raise HTTPException(status_code=422, detail="start_date must be on or before end_date")
     accounts_query = select(AmazonAccount.id).where(
         AmazonAccount.organization_id == organization.id
     )
@@ -608,7 +613,7 @@ async def run_report_schedule_now(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Scheduled report not found")
     run = await service.create_run(schedule)
     await db.commit()
-    enqueue_scheduled_run_processing(str(run.id))
+    await asyncio.to_thread(enqueue_scheduled_run_processing, str(run.id))
     await db.refresh(run)
     return scheduled_report_run_to_response(run)
 
@@ -625,11 +630,14 @@ async def download_report_schedule_run(
     run = await service.get_run(run_id, organization.id)
     if not run:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Scheduled report run not found")
-    if not run.artifact_data:
+    data = run.artifact_data
+    if not data:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Report artifact is not ready")
     filename = run.artifact_filename or f"scheduled-report-{run.id}"
+    encoded = quote(filename, safe="")
+    disposition = f'filename="{filename}"' if encoded == filename else f"filename*=UTF-8''{encoded}"
     return StreamingResponse(
-        iter([run.artifact_data]),
+        iter([data]),
         media_type=run.artifact_content_type or "application/octet-stream",
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        headers={"Content-Disposition": f"attachment; {disposition}"},
     )

@@ -176,6 +176,24 @@ async def test_sync_vendor_inventory_maps_report_rows(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_unpublished_week_keeps_existing_stock_and_reports_the_delay(monkeypatch):
+    module = DATA_EXTRACTION_MODULE
+    service = module.DataExtractionService(FakeDb())
+    client = Mock()
+    client.get_vendor_inventory_report.side_effect = module.AmazonAPIError(
+        "Report ended with status FATAL. The report data for the requested date range is not yet available.",
+        error_code="REPORT_FATAL",
+    )
+    monkeypatch.setattr(service, "_create_sp_api_client", lambda *_: client)
+    service._upsert_inventory_record = AsyncMock()
+    with pytest.raises(module.AmazonAPIError) as error:
+        await service.sync_vendor_inventory(SimpleNamespace(id=uuid4(), account_name="Vendor IT"))
+    assert error.value.error_code == "VENDOR_INVENTORY_PENDING"
+    assert client.get_vendor_inventory_report.call_count == 1
+    service._upsert_inventory_record.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_inventory_retries_the_view_allowed_by_vendor_central(monkeypatch):
     service = DATA_EXTRACTION_MODULE.DataExtractionService(FakeDb())
     views = []

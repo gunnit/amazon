@@ -328,6 +328,8 @@ type SalesSortKey = 'date' | 'total_units' | 'total_sales' | 'total_orders'
 type SalesSortDirection = 'asc' | 'desc'
 const SALES_PAGE_SIZE = 20
 const CAMPAIGN_PAGE_SIZE = 25
+const INVENTORY_PAGE_SIZE = 100
+const INVENTORY_LIMIT = 10000
 
 function compareSalesRows(
   left: SalesRow,
@@ -431,7 +433,7 @@ function PanoramicaTab({
     enabled: active,
   })
 
-  const { data: sellerSales, isLoading: sellerSalesLoading } = useQuery<SalesAggregated[]>({
+  const { data: sellerSales, isLoading: sellerSalesLoading, isError: sellerError, refetch: retrySeller } = useQuery<SalesAggregated[]>({
     queryKey: ['sales-aggregated-seller', dateRange, sellerAccountIds, reportsGroupBy],
     queryFn: () => reportsApi.getSalesAggregated({
       start_date: dateRange.start,
@@ -442,7 +444,7 @@ function PanoramicaTab({
     enabled: active && isMixed && hasSeller,
   })
 
-  const { data: vendorSales, isLoading: vendorSalesLoading } = useQuery<SalesAggregated[]>({
+  const { data: vendorSales, isLoading: vendorSalesLoading, isError: vendorError, refetch: retryVendor } = useQuery<SalesAggregated[]>({
     queryKey: ['sales-aggregated-vendor', dateRange, vendorAccountIds, reportsGroupBy],
     queryFn: () => reportsApi.getSalesAggregated({
       start_date: dateRange.start,
@@ -705,7 +707,13 @@ function PanoramicaTab({
     topProductsChartData.map((product) => Number(product[topMetric]) || 0)
   )
 
-  if (salesError) return <QueryError message={t('reports.salesError')} retry={retrySales} />
+  if (salesError || (isMixed && (sellerError || vendorError))) {
+    return <QueryError message={t('reports.salesError')} retry={() => {
+      if (salesError) void retrySales()
+      if (sellerError) void retrySeller()
+      if (vendorError) void retryVendor()
+    }} />
+  }
 
   if (overviewLoading) {
     return (
@@ -2177,18 +2185,21 @@ function AdsVsOrganicTab({
 function InventarioTab({ active, accountIds }: TabProps) {
   const { t, language } = useTranslation()
   const { reportsLowStockOnly } = useFilterStore()
+  const [inventoryPage, setInventoryPage] = useState(0)
+  const [search, setSearch] = useState('')
 
   const { data: inventoryData = [], isLoading: inventoryLoading, isError: inventoryError, refetch: retryInventory } = useQuery<InventoryReportItem[]>({
     queryKey: ['inventory', accountIds, reportsLowStockOnly],
     queryFn: () => reportsApi.getInventory({
       account_ids: accountIds.length > 0 ? accountIds : undefined,
       low_stock_only: reportsLowStockOnly || undefined,
+      limit: INVENTORY_LIMIT,
     }),
     enabled: active,
   })
 
   const { data: inventoryAccounts = [], isLoading: inventoryAccountsLoading, isError: accountsError, refetch: retryAccounts } = useQuery<AmazonAccount[]>({
-    queryKey: ['accounts', 'inventory'],
+    queryKey: ['accounts'],
     queryFn: () => accountsApi.list(),
     enabled: active,
   })
@@ -2198,6 +2209,14 @@ function InventarioTab({ active, accountIds }: TabProps) {
       ? inventoryAccounts.filter((account) => accountIds.includes(account.id))
       : inventoryAccounts
   const inventoryAccountMap = new Map(scopedInventoryAccounts.map((account) => [account.id, account]))
+  const term = search.trim().toLowerCase()
+  const matchingRows = !term ? inventoryData : inventoryData.filter(item =>
+    [item.asin, item.sku, item.title].some(value => value?.toLowerCase().includes(term))
+  )
+  const lastPage = Math.max(0, Math.ceil(matchingRows.length / INVENTORY_PAGE_SIZE) - 1)
+  const page = Math.min(inventoryPage, lastPage)
+  const offset = page * INVENTORY_PAGE_SIZE
+  const visibleRows = matchingRows.slice(offset, offset + INVENTORY_PAGE_SIZE)
   const stockAmount = (primary: number | null, secondary: number | null, type?: string, unverified?: boolean) => {
     if (unverified) return t('reports.stockUnverified')
     if (primary == null) return t('comparison.valueNotAvailable')
@@ -2222,14 +2241,17 @@ function InventarioTab({ active, accountIds }: TabProps) {
   const inventoryDetailMessage =
     inventoryErrorAccounts.length > 0
       ? inventoryErrorAccounts
-          .map((account) =>
-            t(
+          .map((account) => {
+            if (account.sync_error_code === 'VENDOR_INVENTORY_PENDING') {
+              return `${account.account_name} · ${t('accounts.syncError.VENDOR_INVENTORY_PENDING')}`
+            }
+            return t(
               /not registered in marketplace/i.test(account.sync_error_message || '')
                 ? 'reports.inventoryErrorNotRegistered'
                 : 'reports.inventoryErrorNoData',
               { account: account.account_name }
             )
-          )
+          })
           .join(' ')
       : null
 
@@ -2256,6 +2278,37 @@ function InventarioTab({ active, accountIds }: TabProps) {
             {inventoryDetailMessage && (
               <p role="status" className="mb-3 text-sm text-amber-700">{inventoryDetailMessage}</p>
             )}
+            {inventoryData.length >= INVENTORY_LIMIT && (
+              <p role="status" className="mb-3 text-sm text-amber-700">
+                {t('reports.inventoryLimit', { count: formatNumber(INVENTORY_LIMIT) })}
+              </p>
+            )}
+            {(inventoryData.length > INVENTORY_PAGE_SIZE || search) && (
+              <div className="mb-3 flex flex-wrap items-center gap-2">
+                <Input
+                  type="search"
+                  className="max-w-xs"
+                  aria-label={t('catalog.products.searchPlaceholder')}
+                  placeholder={t('catalog.products.searchPlaceholder')}
+                  value={search}
+                  onChange={event => {
+                    setSearch(event.target.value)
+                    setInventoryPage(0)
+                  }}
+                />
+                <span className="text-sm text-muted-foreground" aria-live="polite">
+                  {t('alerts.pageRange', {
+                    start: matchingRows.length ? offset + 1 : 0, end: offset + visibleRows.length, total: matchingRows.length,
+                  })}
+                </span>
+                {lastPage > 0 && (
+                  <div className="flex gap-2">
+                    <Button variant="outline" size="sm" disabled={page === 0} onClick={() => setInventoryPage(page - 1)}>{t('alerts.previousPage')}</Button>
+                    <Button variant="outline" size="sm" disabled={page === lastPage} onClick={() => setInventoryPage(page + 1)}>{t('alerts.nextPage')}</Button>
+                  </div>
+                )}
+              </div>
+            )}
             <table className="w-full">
               <thead>
                 <tr className="border-b">
@@ -2268,7 +2321,7 @@ function InventarioTab({ active, accountIds }: TabProps) {
                 </tr>
               </thead>
               <tbody>
-                {inventoryData.map((item) => {
+                {visibleRows.map((item) => {
                   const account = inventoryAccountMap.get(item.account_id)
                   return (
                     <tr key={item.id} className="border-b last:border-0">
@@ -2352,8 +2405,7 @@ export default function Performance() {
   } = filterState
 
   const tabParam = (searchParams.get('tab') || '').toLowerCase()
-  const initialTab: PerformanceTab = TAB_ALIASES[tabParam] || 'overview'
-  const [activeTab, setActiveTab] = useState<PerformanceTab>(initialTab)
+  const activeTab = TAB_ALIASES[tabParam] || 'overview'
   const [selectedAsin, setSelectedAsin] = useState(ALL_ASINS_VALUE)
 
   const dateRange = getFilterDateRange({ datePreset, customStartDate, customEndDate })
@@ -2372,17 +2424,11 @@ export default function Performance() {
     setSearchParams(params, { replace: true })
   }
 
-  // Deep-links carrying an asin (Dashboard trend cards) land on Per ASIN; an
-  // explicit ?tab= wins when present.
-  useEffect(() => {
-    if (tabParam && TAB_ALIASES[tabParam]) {
-      setActiveTab(TAB_ALIASES[tabParam])
-      return
-    }
-    if (trendAsinFilter) {
-      setActiveTab('overview')
-    }
-  }, [tabParam, trendAsinFilter])
+  const changeTab = (tab: string) => {
+    const params = new URLSearchParams(searchParams)
+    params.set('tab', tab)
+    setSearchParams(params)
+  }
 
   const setTrendSearchParam = (key: 'asin' | 'trend_class', value: string | null) => {
     const nextParams = new URLSearchParams(searchParams)
@@ -2395,14 +2441,19 @@ export default function Performance() {
   }
 
   const handleResetAll = () => {
-    resetDashboard()
-    resetReports()
-    resetAnalytics()
-    setSelectedAsin(ALL_ASINS_VALUE)
-    setSearchParams({}, { replace: true })
+    if (activeTab === 'inventory') {
+      setAccountIds([])
+      setReportsLowStockOnly(false)
+    } else {
+      resetDashboard()
+      resetReports()
+      resetAnalytics()
+      setSelectedAsin(ALL_ASINS_VALUE)
+    }
+    setSearchParams({ tab: activeTab }, { replace: true })
   }
 
-  const { data: allAccounts = [] } = useQuery<AmazonAccount[]>({
+  const { data: allAccounts = [], isError: accountsFailed, refetch: retryAccounts } = useQuery<AmazonAccount[]>({
     queryKey: ['accounts'],
     queryFn: () => accountsApi.list(),
   })
@@ -2446,7 +2497,7 @@ export default function Performance() {
           <p className="text-muted-foreground">{t('performance.subtitle')}</p>
         </div>
         <FilterBar onReset={handleResetAll}>
-          <DateRangeFilter />
+          {activeTab !== 'inventory' && <DateRangeFilter />}
           <AccountFilter onSelectionChange={clearLinkedAccount} />
           {activeTab === 'overview' && (
             <GroupByFilter
@@ -2498,7 +2549,10 @@ export default function Performance() {
       {productsError && activeTab === 'ads-vs-organic' && (
         <QueryError message={t('analytics.productsError')} retry={retryProducts} />
       )}
-      <Tabs value={activeTab} onValueChange={(value) => setActiveTab(value as PerformanceTab)} className="space-y-4">
+      {accountsFailed && activeTab !== 'inventory' && (
+        <QueryError message={t('accounts.loadFailed')} retry={retryAccounts} />
+      )}
+      <Tabs value={activeTab} onValueChange={changeTab} className="space-y-4">
         <TabsList>
           <TabsTrigger value="overview">{t('analytics.overviewTab')}</TabsTrigger>
           <TabsTrigger value="per-product">{t('performance.perAsinTab')}</TabsTrigger>
@@ -2551,9 +2605,10 @@ export default function Performance() {
 
         <TabsContent value="inventory">
           <InventarioTab
+            key={JSON.stringify([trendAccountIds, reportsLowStockOnly])}
             active={activeTab === 'inventory'}
             dateRange={dateRange}
-            accountIds={accountIds}
+            accountIds={trendAccountIds}
           />
         </TabsContent>
 

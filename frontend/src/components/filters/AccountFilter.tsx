@@ -5,6 +5,7 @@ import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover
 import { Checkbox } from '@/components/ui/checkbox'
 import { Badge } from '@/components/ui/badge'
 import { accountsApi } from '@/services/api'
+import { QueryError } from '@/components/QueryError'
 import { useFilterStore } from '@/store/filterStore'
 import { useTranslation } from '@/i18n'
 import type { AmazonAccount } from '@/types'
@@ -13,7 +14,7 @@ export function AccountFilter({ onSelectionChange }: { onSelectionChange?: () =>
   const { accountIds, toggleAccountId, setAccountIds } = useFilterStore()
   const { t } = useTranslation()
 
-  const { data: accounts } = useQuery<AmazonAccount[]>({
+  const { data: accounts, isLoading, isError, refetch } = useQuery<AmazonAccount[]>({
     queryKey: ['accounts'],
     queryFn: () => accountsApi.list(),
   })
@@ -90,7 +91,11 @@ export function AccountFilter({ onSelectionChange }: { onSelectionChange?: () =>
                 {vendorAccounts.map((account) => renderAccountRow(account))}
               </div>
             )}
-            {(!accounts || accounts.length === 0) && (
+            {isError ? (
+              <QueryError message={t('accounts.loadFailed')} retry={refetch} />
+            ) : isLoading ? (
+              <p className="text-sm">{t('common.loading')}</p>
+            ) : !accounts?.length && (
               <p className="text-xs text-muted-foreground py-2">{t('filter.noAccountsFound')}</p>
             )}
           </div>

@@ -157,7 +157,7 @@ class ScheduledOperationalPdfBuilder:
         )
 
         elements: List[Any] = [
-            Paragraph(self.title, self.styles["title"]),
+            Paragraph(escape(self.title), self.styles["title"]),
             Paragraph(self.subtitle, self.styles["subtitle"]),
             Paragraph(f"Generated at {self.generated_at.strftime('%Y-%m-%d %H:%M UTC')}", self.styles["body"]),
             Spacer(1, 0.35 * cm),

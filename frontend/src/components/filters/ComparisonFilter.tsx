@@ -60,13 +60,18 @@ function ComparisonDateRangeButton({
   }
   const displayedRange: DateRange = pendingRange ?? committedRange
 
-  const handleSelect = (selected: DateRange | undefined) => {
-    setPendingRange(selected)
-    if (selected?.from && selected?.to) {
-      onChange({ start: format(selected.from, 'yyyy-MM-dd'), end: format(selected.to, 'yyyy-MM-dd') })
-      setOpen(false)
-      setPendingRange(undefined)
+  const handleSelect = (_selected: DateRange | undefined, day: Date) => {
+    // The committed range is highlighted for context. Replacing it always
+    // takes two clicks, even when the new first day lies outside that range.
+    const first = pendingRange?.from
+    if (!first) {
+      setPendingRange({ from: day })
+      return
     }
+    const [start, end] = day < first ? [day, first] : [first, day]
+    onChange({ start: format(start, 'yyyy-MM-dd'), end: format(end, 'yyyy-MM-dd') })
+    setOpen(false)
+    setPendingRange(undefined)
   }
 
   const defaultMonth = displayedRange.from ?? subMonths(new Date(), 1)

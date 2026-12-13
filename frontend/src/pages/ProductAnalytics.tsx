@@ -21,11 +21,13 @@ import { Link, useParams } from 'react-router-dom'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { analyticsApi } from '@/services/api'
 import { formatCurrency, formatNumber, formatTrendPercent } from '@/lib/utils'
+import { formatPeriodLabel } from '@/lib/granularity'
 import { AREA_FILL, CHART_PRIMARY, CHART_SERIES } from '@/lib/chart-theme'
 import { FilterBar, DateRangeFilter, AccountFilter } from '@/components/filters'
 import { useFilterStore, getFilterDateRange } from '@/store/filterStore'
 import { useTranslation } from '@/i18n'
 import { ReturnsCoverageNote } from '@/components/analytics/ReturnsCoverageNote'
+import { QueryError } from '@/components/QueryError'
 import { ObservedDays, TrendCoverage } from '@/components/analytics/TrendCoverage'
 import ProductTrendBadge from '@/components/analytics/ProductTrendBadge'
 import { SellerReportCoverage } from '@/components/analytics/SellerReportCoverage'
@@ -62,27 +64,6 @@ function formatOptionalPercent(value: number | null | undefined): string {
   return value == null ? '-' : `${value.toFixed(1)}%`
 }
 
-function formatDayLabel(value: string, language: 'en' | 'it'): string {
-  const locale = language === 'it' ? 'it-IT' : 'en-US'
-
-  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}/.test(value)) {
-    return value ?? ''
-  }
-
-  const parsed = new Date(`${value.slice(0, 10)}T00:00:00`)
-  if (Number.isNaN(parsed.getTime())) {
-    return value
-  }
-
-  // Vendor monthly series lands on the first of the month — show month/year
-  // instead of a misleading day-of-month axis.
-  const isMonthly = value.slice(8, 10) === '01'
-  return parsed.toLocaleDateString(locale, {
-    month: 'short',
-    ...(isMonthly ? { year: 'numeric' } : { day: 'numeric' }),
-  })
-}
-
 function KpiCell({ label, value }: { label: string; value: string }) {
   return (
     <div className="rounded-lg border p-4">
@@ -99,7 +80,7 @@ export default function ProductAnalytics() {
   const dateRange = getFilterDateRange({ datePreset, customStartDate, customEndDate })
   const accountParam = accountIds.length > 0 ? accountIds : undefined
 
-  const { data: kpiData, isLoading: kpiLoading } = useQuery({
+  const { data: kpiData, isLoading: kpiLoading, isError: salesError, refetch: retrySales } = useQuery({
     queryKey: ['product-kpi', asin, dateRange, accountIds],
     queryFn: () =>
       analyticsApi.getPerProductPerformance({
@@ -112,7 +93,7 @@ export default function ProductAnalytics() {
     enabled: !!asin,
   })
 
-  const { data: trendsData, isLoading: trendsLoading } = useQuery({
+  const { data: trendsData, isLoading: trendsLoading, isError: trendsError, refetch: retryTrends } = useQuery({
     queryKey: ['product-trends-single', asin, dateRange, accountIds, language],
     queryFn: () =>
       analyticsApi.getProductTrends({
@@ -143,7 +124,7 @@ export default function ProductAnalytics() {
     enabled: !!asin && !!trendProduct,
   })
 
-  const { data: adsData, isLoading: adsLoading } = useQuery({
+  const { data: adsData, isLoading: adsLoading, isError: adsError, refetch: retryAds } = useQuery({
     queryKey: ['product-ads-vs-organic', asin, dateRange, accountIds, language],
     queryFn: () =>
       analyticsApi.getAdsVsOrganic({
@@ -157,7 +138,7 @@ export default function ProductAnalytics() {
     enabled: !!asin,
   })
 
-  const { data: returnsData, isLoading: returnsLoading } = useQuery({
+  const { data: returnsData, isLoading: returnsLoading, isError: returnsError, refetch: retryReturns } = useQuery({
     queryKey: ['product-returns', asin, dateRange, accountIds, language],
     queryFn: () =>
       analyticsApi.getReturnsAnalysis({
@@ -183,7 +164,7 @@ export default function ProductAnalytics() {
   const fullSplit = adsData?.ads_coverage === 'full' && adsData?.retail_coverage === 'full'
   const revenueChartData = (adsData?.time_series || []).map((point) => ({
     ...point,
-    displayDate: formatDayLabel(point.date, language),
+    displayDate: formatPeriodLabel(point.date.slice(0, 10), adsData?.group_by ?? 'day', language),
   }))
   const retailAmounts = revenueChartData.flatMap(point => point.total_sales == null ? [] : [point.total_sales])
   const revenueAxisMax = getChartAxisMax(retailAmounts)
@@ -197,7 +178,7 @@ export default function ProductAnalytics() {
   }))
   const returnTrendData = (returnsData?.return_rate_over_time || []).map((point) => ({
     ...point,
-    displayDate: formatDayLabel(point.date, language),
+    displayDate: formatPeriodLabel(point.date.slice(0, 10), 'day', language),
   }))
   const returnTrendAxisMax = getChartAxisMax(returnTrendData.map((point) => point.returned_units || 0))
 
@@ -221,7 +202,9 @@ export default function ProductAnalytics() {
         </FilterBar>
       </div>
 
-      {kpiLoading ? (
+      {salesError ? (
+        <QueryError message={t('reports.salesError')} retry={retrySales} />
+      ) : kpiLoading ? (
         <Card>
           <CardContent className="flex min-h-[320px] items-center justify-center">
             <div className="flex items-center gap-3 text-sm text-muted-foreground">
@@ -263,7 +246,7 @@ export default function ProductAnalytics() {
                 />
                 <KpiCell
                   label={t('analytics.tableAdSpend')}
-                  value={kpiRow.ad_spend ? formatRetailAmount(kpiRow.ad_spend) : '—'}
+                  value={formatRetailAmount(kpiRow.ad_spend)}
                 />
                 <KpiCell label="ACoS" value={kpiRow.acos != null ? `${kpiRow.acos.toFixed(1)}%` : '—'} />
                 <KpiCell label="ROAS" value={kpiRow.roas != null ? kpiRow.roas.toFixed(2) : '—'} />
@@ -282,7 +265,9 @@ export default function ProductAnalytics() {
 
                 <TrendCoverage data={trendsData} />
                 {trendProduct && <ObservedDays product={trendProduct} />}
-                {trendsLoading ? (
+                {trendsError ? (
+                  <QueryError message={t('analytics.trendError')} retry={retryTrends} />
+                ) : trendsLoading ? (
                   <div className="flex min-h-[140px] items-center justify-center">
                     <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" />
                   </div>
@@ -351,6 +336,9 @@ export default function ProductAnalytics() {
             </CardContent>
           </Card>
 
+          {adsError ? (
+            <QueryError message={t('analytics.revenueSplitError')} retry={retryAds} />
+          ) : <>
           <Card>
             <CardHeader>
               <CardTitle>{t('analytics.productPage.revenueOverTime')}</CardTitle>
@@ -463,7 +451,7 @@ export default function ProductAnalytics() {
               </div>
             </CardContent>
           </Card>
-
+          </>}
         </>
       )}
 
@@ -473,7 +461,9 @@ export default function ProductAnalytics() {
           <CardDescription>{t('analytics.productPage.returnsDesc')}</CardDescription>
         </CardHeader>
         <CardContent>
-          {returnsLoading ? (
+          {returnsError ? (
+            <QueryError message={t('reports.returnsError')} retry={retryReturns} />
+          ) : returnsLoading ? (
             <div className="flex min-h-[280px] items-center justify-center">
               <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" />
             </div>

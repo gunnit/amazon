@@ -33,6 +33,8 @@ DAILY_TOTAL_ASIN = "__DAILY_TOTAL__"
 
 VENDOR_MARKETPLACE_MISMATCH = "VENDOR_MARKETPLACE_MISMATCH"
 VENDOR_PENDING_MESSAGE = "Amazon accepted Vendor Retail sales reports for automatic recovery after processing."
+VENDOR_INVENTORY_PENDING_MESSAGE = "Amazon has not yet published the requested weekly inventory report."
+VENDOR_INVENTORY_DELAY = "report data for the requested date range is not yet available"
 
 # Vendor sales data settles with a few days of lag; the current (incomplete)
 # reporting period is never requested.
@@ -149,6 +151,14 @@ def _month_windows(start_date: date, end_date: date) -> List[tuple]:
     return windows
 
 
+def _valid_sales_asin(value):
+    """Keep the daily total key reserved and reject unusable IDs before any writes."""
+    return (
+        isinstance(value, str) and 0 < len(value) <= 20 and value != DAILY_TOTAL_ASIN
+        and "\x00" not in value and not any(ch.isspace() for ch in value)
+    )
+
+
 def _vendor_day_rows(aggregates, asin_rows, start, end, currency, *, shipped):
     """Accept only dated, single-currency ASIN detail that matches Amazon's day total."""
     money_fields = ("shippedRevenue", "shippedCogs") if shipped else ("orderedRevenue",)
@@ -176,7 +186,7 @@ def _vendor_day_rows(aggregates, asin_rows, start, end, currency, *, shipped):
                 if by_asin:
                     asin = row["asin"]
                     day_items = items.setdefault(day, {})
-                    if not asin or asin in day_items:
+                    if not _valid_sales_asin(asin) or asin in day_items:
                         raise ValueError
                     day_items[asin] = (row, metrics)
                 else:
@@ -725,12 +735,12 @@ class DataExtractionService:
             account.sync_error_code = warning_codes[0] if warning_codes else None
             account.sync_error_kind = "warning" if warning_messages else None
             await self.db.flush()
-            if warning_messages == [VENDOR_PENDING_MESSAGE]:
+            if account.sync_error_code == "VENDOR_REPORT_PENDING":
                 # Recovery can finish while the inventory / Ads steps are running.
                 from app.services.vendor_sales_receipts import reconcile_pending_vendor_warning
 
                 if await reconcile_pending_vendor_warning(self.db, account.id):
-                    warning_messages.clear()
+                    warning_messages = account.sync_error_message.split(" | ") if account.sync_error_message else []
 
             return {
                 "status": "success",
@@ -813,7 +823,7 @@ class DataExtractionService:
                 asin = entry["childAsin"]
                 sales = entry["salesByAsin"]
                 money = sales["orderedProductSales"]
-                if (not asin or asin == DAILY_TOTAL_ASIN or asin in seen or
+                if (not _valid_sales_asin(asin) or asin in seen or
                         money["currencyCode"] != currency or type(sales["unitsOrdered"]) is not int or
                         type(sales["totalOrderItems"]) is not int):
                     raise ValueError
@@ -845,7 +855,7 @@ class DataExtractionService:
                 sales = row["salesByAsin"]
                 revenue = Decimal(str(sales["orderedProductSales"]["amount"]))
                 units, orders = sales["unitsOrdered"], sales["totalOrderItems"]
-                if (not asin or asin == DAILY_TOTAL_ASIN or asin in metrics or not revenue.is_finite()
+                if (not _valid_sales_asin(asin) or asin in metrics or not revenue.is_finite()
                         or type(units) is not int or type(orders) is not int):
                     raise ValueError
                 metrics[asin] = {"units": units, "revenue": str(revenue), "orders": orders,
@@ -1023,6 +1033,7 @@ class DataExtractionService:
         end_date: Optional[date] = None,
         *,
         wait_for_reports: bool | None = None,
+        counted_rows: set[tuple[date, str]] | None = None,
     ) -> int:
         """Sync vendor sales from the SP-API Vendor Sales report.
 
@@ -1080,7 +1091,9 @@ class DataExtractionService:
                     self.vendor_sales_windows_pending += 1
                 elif exc.error_code == "VENDOR_MARKETPLACE_MISMATCH":
                     self.vendor_sales_marketplace_mismatch = True
-            amount, complete = await self._store_vendor_sales_documents(account, window_start, window_end, documents, sourcing_only)
+            amount, complete = await self._store_vendor_sales_documents(
+                account, window_start, window_end, documents, sourcing_only, counted_rows=counted_rows,
+            )
             count += amount
             if not complete:
                 self.vendor_sales_months_skipped += 1
@@ -1088,7 +1101,8 @@ class DataExtractionService:
                 break
         return count
 
-    async def _store_vendor_sales_documents(self, account, window_start, window_end, documents, sourcing_only):
+    async def _store_vendor_sales_documents(self, account, window_start, window_end, documents, sourcing_only,
+                                            *, counted_rows=None):
         from app.models.vendor_sales_report import RETURN_EVIDENCE_STATUS, RETURN_REPLAY_STATUS
         from app.services.catalog_service import _CURRENCY_BY_MARKETPLACE
         from app.services.vendor_sales_receipts import VendorSalesReceipts
@@ -1158,7 +1172,12 @@ class DataExtractionService:
                     "shipped_revenue": Decimal(str(shipment.get("shippedRevenue", {}).get("amount", 0))) if day_shipments else None,
                     "shipped_cogs": Decimal(str(shipment.get("shippedCogs", {}).get("amount", 0))) if day_shipments else None,
                 })
-                count += 1
+                # Missing views can arrive on a later attempt. Always apply
+                # corrections, but count a date/ASIN only once per backfill.
+                if counted_rows is None or (day, asin) not in counted_rows:
+                    count += 1
+                    if counted_rows is not None:
+                        counted_rows.add((day, asin))
             if day_orders and not day_shipments:
                 # A newly ordered ASIN absent from a previously stored
                 # shipment day must not inflate that day's shipped totals.
@@ -1230,13 +1249,14 @@ class DataExtractionService:
         skipped so one bad window does not abort the whole backfill."""
         # Clamp to settled data before windowing so the trailing window never
         # covers only unsettled days.
+        self.backfill_windows_skipped = 0
         end_date = min(end_date, date.today() - timedelta(days=VENDOR_REPORT_LAG_DAYS))
         if start_date > end_date:
             return 0
         windows = _day_windows(start_date, end_date)
         total = 0
-        self.backfill_windows_skipped = 0
         for index, (window_start, window_end) in enumerate(windows):
+            counted_rows = set()  # windows never overlap, retain only the current 15 days
             if index > 0:
                 # Pause between windows so a long historical backfill does not
                 # hammer Amazon's report API and trigger throttling.
@@ -1244,22 +1264,24 @@ class DataExtractionService:
             for attempt in range(1, VENDOR_BACKFILL_MAX_WINDOW_ATTEMPTS + 1):
                 count = await self.sync_vendor_sales_data(
                     account, organization, window_start, window_end,
+                    counted_rows=counted_rows,
                 )
                 await self.db.commit()
-                # sync_vendor_sales_data swallows per-window report errors and
-                # reports them via the skip counter; with exactly one window per
-                # call, a nonzero counter means this window yielded nothing.
-                window_skipped = self.vendor_sales_months_skipped > 0
-                if not window_skipped:
-                    total += count
+                total += count
+                if self.vendor_sales_marketplace_mismatch:
+                    # The same rejected grant applies to every remaining date.
+                    self.backfill_windows_skipped += len(windows) - index
+                    logger.warning("Vendor backfill stopped after marketplace rejection for %s", account.id)
+                    return total
+                if not self.vendor_sales_months_skipped:
                     logger.info(
                         "Backfilled vendor sales for %s %s..%s: %d records",
-                        account.account_name, window_start, window_end, count,
+                        account.account_name, window_start, window_end, len(counted_rows),
                     )
                     break
                 if attempt < VENDOR_BACKFILL_MAX_WINDOW_ATTEMPTS:
                     logger.warning(
-                        "Vendor backfill window %s..%s yielded no data for %s; "
+                        "Vendor backfill window %s..%s incomplete for %s; "
                         "cooling down %.0fs before attempt %d/%d",
                         window_start, window_end, account.account_name,
                         VENDOR_BACKFILL_THROTTLE_COOLDOWN_SECONDS,
@@ -1998,6 +2020,10 @@ class DataExtractionService:
                 view = "SOURCING"
                 payload = client.get_vendor_inventory_report(week_start, week_end, distributor_view=view)
         except AmazonAPIError as exc:
+            if exc.error_code == "REPORT_FATAL" and VENDOR_INVENTORY_DELAY in str(exc).casefold():
+                # Sunday's just-ended weekly report may still be unpublished.
+                # Preserve the last snapshot for the next regular sync.
+                raise AmazonAPIError(VENDOR_INVENTORY_PENDING_MESSAGE, error_code="VENDOR_INVENTORY_PENDING") from exc
             if exc.error_code != "REPORT_TIMEOUT" or client.marketplace.marketplace_id != account.marketplace_id:
                 raise
             # The normal polling budget was exhausted. Bound the new request
@@ -2439,8 +2465,10 @@ class DataExtractionService:
         )
         await self.db.execute(stmt)
 
-    async def _request_advertising_receipt(self, client, profile_id, account, report_type, start_date, end_date):
-        from app.models.advertising import AdvertisingReportRequest as Receipt
+    async def _request_advertising_receipt(
+        self, client, profile_id, account, report_type, start_date, end_date, *, retry_only=False,
+    ):
+        from app.models.advertising import AdvertisingReportRequest as Receipt, AdvertisingReportRetry as Retry
 
         # An account sync may roll back or the worker may exit before any report
         # completes. Commit Amazon's ID independently of the metric transaction.
@@ -2450,6 +2478,17 @@ class DataExtractionService:
                       Receipt.report_type == report_type, Receipt.start_date == start_date, Receipt.end_date == end_date)
             scope = f"ads-request:{account.id}:{profile_id}:{report_type}:{start_date}:{end_date}"
             await journal.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:scope, 0))"), {"scope": scope})
+            # Recheck under the same advisory lock as ordinary submissions.
+            # Two schedulers may have discovered the same deferred format.
+            now = datetime.now(timezone.utc)
+            key = (account.id, profile_id, report_type, start_date, end_date)
+            retry = await journal.get(Retry, key)
+            if retry_only and retry is None:
+                return None
+            if retry is not None and retry.retry_at > now:
+                return None
+            if retry is not None:
+                await journal.delete(retry)
             existing = await journal.scalar(select(Receipt).where(*window, Receipt.status == "pending")
                                             .order_by(Receipt.requested_at.desc(), Receipt.id.desc()).limit(1))
             if existing is not None:
@@ -2460,9 +2499,44 @@ class DataExtractionService:
                 text("SELECT id FROM amazon_accounts WHERE id = :id FOR KEY SHARE"),
                 {"id": account.id},
             )).scalar_one()
+            if retry_only:
+                from app.config import settings
+
+                active = await journal.scalar(select(AmazonAccount.id).where(
+                    AmazonAccount.id == account.id, AmazonAccount.organization_id == account.organization_id,
+                    AmazonAccount.is_active.is_(True), AmazonAccount.advertising_refresh_token_encrypted != "",
+                    AmazonAccount.advertising_refresh_token_encrypted == account.advertising_refresh_token_encrypted,
+                    func.coalesce(func.nullif(AmazonAccount.advertising_profile_id, ""),
+                                  settings.AMAZON_ADS_PROFILE_ID) == profile_id,
+                ).with_for_update(read=True))
+                if not active or end_date < now.date() - timedelta(days=1):
+                    return None
             requested_at = datetime.now(timezone.utc)
-            report_id = client.request_report(profile_id=profile_id, report_type=report_type,
-                                              date_range=(start_date, end_date))
+            daily = (end_date == now.date() and (end_date - start_date).days == ADS_REPORT_MAX_WINDOW_DAYS - 1)
+            submit = client.request_report
+            if daily or retry_only:
+                submit = getattr(client, "request_report_once", submit)
+            try:
+                report_id = await asyncio.to_thread(
+                    submit, profile_id=profile_id, report_type=report_type, date_range=(start_date, end_date),
+                )
+            except (AmazonAPIError, httpx.HTTPError) as exc:
+                throttled = getattr(exc, "error_code", None) == "THROTTLED"
+                if not retry_only and not (daily and throttled):
+                    raise
+                # A 429 has no provider ID to poll. Commit this retry in the
+                # independent journal, even if the outer account sync rolls back.
+                attempts = retry.attempts + 1 if retry else 1
+                if attempts <= 3 and (throttled or isinstance(exc, httpx.HTTPError)):
+                    delay = max(900 * 2 ** (attempts - 1), getattr(exc, "retry_after", None) or 0)
+                    if delay <= 86400:
+                        journal.add(Retry(account_id=account.id, profile_id=profile_id, report_type=report_type,
+                                          start_date=start_date, end_date=end_date, attempts=attempts,
+                                          retry_at=datetime.now(timezone.utc) + timedelta(seconds=delay)))
+                        logger.warning("Deferred Ads submission %s for account %s", report_type, account.id)
+                        return None
+                logger.warning("Ads submission retries stopped for %s on account %s", report_type, account.id)
+                return None
             requested_at = getattr(client, "report_creation_times", {}).get(report_id, requested_at)
             await journal.execute(pg_insert(Receipt).values(
                 account_id=account.id, profile_id=profile_id, report_type=report_type,
@@ -2595,8 +2669,8 @@ class DataExtractionService:
             raise
 
     async def resume_advertising_reports(self, account, organization=None, *, limit=20) -> int:
-        """Check each pending provider ID once, prioritizing the least recently checked."""
-        from app.models.advertising import AdvertisingReportRequest as Receipt
+        """Retry due submissions, then check pending IDs in order of last check."""
+        from app.models.advertising import AdvertisingReportRequest as Receipt, AdvertisingReportRetry as Retry
 
         if not account.advertising_refresh_token_encrypted or limit <= 0:
             return 0
@@ -2605,6 +2679,20 @@ class DataExtractionService:
         client, profile_id = self._create_advertising_api_client(account, organization)
         total = 0
         try:
+            deferred = (await self.db.scalars(select(Retry).where(
+                Retry.account_id == account.id, Retry.profile_id == profile_id, Retry.retry_at <= func.now(),
+            ).order_by(Retry.retry_at, Retry.report_type).limit(min(limit, 2)))).all()
+            for item in deferred:
+                try:
+                    await self._request_advertising_receipt(
+                        client, profile_id, account, item.report_type, item.start_date, item.end_date, retry_only=True,
+                    )
+                except DBAPIError as exc:
+                    if exc.connection_invalidated or getattr(exc.orig, "sqlstate", None) != "55P03":
+                        raise
+                    # The independent journal rolled back. Leave the format due
+                    # and continue collecting IDs already accepted by Amazon.
+                    logger.warning("Deferred Ads submission still locked for account %s", account.id)
             pending = (await self.db.scalars(select(Receipt).where(
                 Receipt.account_id == account.id, Receipt.profile_id == profile_id, Receipt.status == "pending",
             ).order_by(Receipt.last_checked_at.asc().nulls_first(), Receipt.requested_at, Receipt.id)
@@ -2644,7 +2732,10 @@ class DataExtractionService:
         for report_type in report_types:
             try:
                 receipt = await self._request_advertising_receipt(client, profile_id, account, report_type, start_date, end_date)
-                receipts.append(receipt)
+                if receipt is None:
+                    failed.append(report_type)
+                else:
+                    receipts.append(receipt)
             except (AmazonAPIError, httpx.HTTPError) as exc:
                 logger.warning(
                     "Advertising report %s (%s..%s) failed for %s: %s",

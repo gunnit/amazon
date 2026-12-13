@@ -2,15 +2,16 @@
 from __future__ import annotations
 
 import asyncio
-import io
 import logging
 import threading
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Optional
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select, update
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.orm import defer
 
 from app.config import settings
 from app.models.amazon_account import AmazonAccount
@@ -35,10 +36,7 @@ from app.services.scheduled_report_utils import compute_next_run_at, resolve_rep
 
 logger = logging.getLogger(__name__)
 
-# A run is terminal once generation has finished, regardless of delivery: a
-# generated artifact is a usable deliverable even when email is unconfigured or
-# bounces. Only genuine generation failures use "failed".
-RUN_TERMINAL_STATUS = {"generated", "delivered", "failed"}
+STUCK_RUN_THRESHOLD = timedelta(minutes=30)
 
 
 def _filename_slug(name: str) -> str:
@@ -148,6 +146,7 @@ class ScheduledReportService:
         account_ids = await self._validate_accounts(organization.id, payload.account_ids)
         await self._persist_org_timezone(organization, payload.timezone)
 
+        next_run_at = compute_next_run_at(payload.frequency, payload.schedule_config, payload.timezone)
         schedule = ScheduledReport(
             organization_id=organization.id,
             created_by_id=user_id,
@@ -161,7 +160,7 @@ class ScheduledReportService:
             parameters=payload.parameters.model_dump(),
             schedule_config=payload.schedule_config,
             is_enabled=payload.is_enabled,
-            next_run_at=compute_next_run_at(payload.frequency, payload.schedule_config, payload.timezone),
+            next_run_at=next_run_at if payload.is_enabled else None,
         )
         self.db.add(schedule)
         await self.db.flush()
@@ -247,6 +246,12 @@ class ScheduledReportService:
 
     async def create_run(self, schedule: ScheduledReport, reference_time: Optional[datetime] = None) -> ScheduledReportRun:
         period_start, period_end = resolve_report_period(schedule.frequency, schedule.timezone, reference_time)
+        account_ids = list(schedule.account_ids or [])
+        if not account_ids:
+            ids = await self.db.scalars(
+                select(AmazonAccount.id).where(AmazonAccount.organization_id == schedule.organization_id)
+            )
+            account_ids = [str(account_id) for account_id in ids]
         run = ScheduledReportRun(
             scheduled_report_id=schedule.id,
             organization_id=schedule.organization_id,
@@ -254,19 +259,19 @@ class ScheduledReportService:
             generation_status="pending",
             delivery_status="pending",
             progress_step="Queued",
+            triggered_at=utcnow(),
             period_start=period_start,
             period_end=period_end,
             report_name=schedule.name,
             format=schedule.format,
             timezone=schedule.timezone,
             recipients_snapshot=list(schedule.recipients or []),
-            parameters_snapshot=dict(schedule.parameters or {}),
+            parameters_snapshot={**(schedule.parameters or {}), "account_ids": account_ids},
             report_types_snapshot=list(schedule.report_types or []),
         )
         self.db.add(run)
-        schedule.last_run_at = utcnow()
+        schedule.last_run_at = run.triggered_at
         schedule.last_run_status = "pending"
-        schedule.next_run_at = compute_next_run_at(schedule.frequency, schedule.schedule_config, schedule.timezone)
         await self.db.flush()
         await self.db.refresh(run)
         return run
@@ -280,6 +285,23 @@ class ScheduledReportArtifactService:
         self.export_service = ExportService(db)
 
     async def build_artifact(self, schedule: ScheduledReport, run: ScheduledReportRun) -> tuple[bytes, str, str]:
+        # A queued run must use the same scope as its recipient list. Older
+        # runs predate account snapshots and cannot supply that information.
+        parameters = getattr(run, "parameters_snapshot", None) or {}
+        if "account_ids" in parameters:
+            ids = [UUID(value) for value in parameters["account_ids"]]
+            if not ids:
+                raise ValueError("No account was available when the report was requested")
+            await ScheduledReportService(self.db)._validate_accounts(run.organization_id, ids)
+            # Use a detached configuration so generation cannot overwrite edits.
+            schedule = ScheduledReport(
+                organization_id=run.organization_id,
+                name=run.report_name,
+                format=run.format,
+                report_types=run.report_types_snapshot,
+                account_ids=parameters["account_ids"],
+                parameters=parameters,
+            )
         if "quarterly_review" in (schedule.report_types or []):
             return await self._quarterly_deck(schedule, run)
 
@@ -349,6 +371,7 @@ class ScheduledReportArtifactService:
                     bool((schedule.parameters or {}).get("low_stock_only", False)),
                     lang,
                     bool((schedule.parameters or {}).get("include_comparison", True)),
+                    as_of=run.period_end,
                 )
             else:
                 collected = await self.export_service._collect_advertising_data(
@@ -381,65 +404,54 @@ class ScheduledReportArtifactService:
 
 def enqueue_scheduled_run_processing(run_id: str) -> None:
     """Queue background execution for a scheduled report run."""
-    from workers.tasks.scheduled_reports import process_scheduled_report_run_task
+    if not settings.run_tasks_inline:
+        try:
+            from workers.tasks.scheduled_reports import process_scheduled_report_run_task
 
-    try:
-        process_scheduled_report_run_task.delay(run_id)
-    except Exception:
-        logger.exception("Failed to enqueue scheduled report run %s; using in-process thread fallback", run_id)
-        # Daemon thread is best-effort: it may die on process shutdown, leaving
-        # the run non-terminal. recover_stuck_scheduled_report_runs is the
-        # safety net that re-enqueues or fails such runs.
-        thread = threading.Thread(target=process_scheduled_report_run_job, args=(run_id,), daemon=True)
-        thread.start()
+            process_scheduled_report_run_task.delay(run_id)
+            return
+        except Exception:
+            logger.exception("Failed to enqueue scheduled report run %s, using local worker", run_id)
+
+    threading.Thread(target=process_scheduled_report_run_job, args=(run_id,), daemon=True).start()
+
+
+async def scan_due_reports(session_factory) -> int:
+    """Claim each due schedule once and commit before a worker opens its own session."""
+    now = utcnow()
+    run_ids = []
+    async with session_factory() as db:
+        schedules = await db.scalars(
+            select(ScheduledReport)
+            .where(ScheduledReport.is_enabled.is_(True), ScheduledReport.next_run_at <= now)
+            .with_for_update(skip_locked=True)
+        )
+        service = ScheduledReportService(db)
+        for schedule in schedules:
+            # A late poll crossing midnight still belongs to the scheduled day.
+            run = await service.create_run(schedule, schedule.next_run_at)
+            schedule.next_run_at = compute_next_run_at(
+                schedule.frequency, schedule.schedule_config, schedule.timezone, now=now,
+            )
+            run_ids.append(str(run.id))
+        await db.commit()
+
+    for run_id in run_ids:
+        enqueue_scheduled_run_processing(run_id)
+    return len(run_ids)
 
 
 def run_scheduled_report_scan() -> None:
     """In-process scheduler entrypoint: find due schedules and enqueue them.
 
-    Mirrors the Celery ``scan_scheduled_reports_due`` task so deployments that
-    run APScheduler in-process (no Redis/Celery) still send scheduled reports.
-    Uses a private engine + event loop, like ``process_scheduled_report_run_job``,
-    because APScheduler runs the job in a worker thread and the shared asyncpg
-    pool is bound to the API event loop.
+    The private engine keeps APScheduler's worker thread separate from the
+    asyncpg pool bound to the API event loop.
     """
-    from datetime import timezone
+    from app.services.alert_check_service import _run_with_private_engine
 
-    from app.db.session import db_url as _db_url
-
-    engine = create_async_engine(_db_url, echo=False, pool_size=2, max_overflow=1)
-    SessionLocal = async_sessionmaker(bind=engine, class_=AsyncSession, expire_on_commit=False, autoflush=False)
-
-    async def _scan() -> int:
-        now = datetime.now(timezone.utc)
-        queued = 0
-        async with SessionLocal() as db:
-            result = await db.execute(
-                select(ScheduledReport).where(
-                    ScheduledReport.is_enabled.is_(True),
-                    ScheduledReport.next_run_at.is_not(None),
-                    ScheduledReport.next_run_at <= now,
-                )
-            )
-            for schedule in result.scalars().all():
-                service = ScheduledReportService(db)
-                run = await service.create_run(schedule, now)
-                queued += 1
-                enqueue_scheduled_run_processing(str(run.id))
-            await db.commit()
-        return queued
-
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
-    try:
-        queued = loop.run_until_complete(_scan())
-        if queued:
-            logger.info("In-process scan queued %d scheduled report run(s)", queued)
-    except Exception:
-        logger.exception("In-process scheduled report scan failed")
-    finally:
-        loop.run_until_complete(engine.dispose())
-        loop.close()
+    queued = _run_with_private_engine("scheduled report scan", scan_due_reports)
+    if queued:
+        logger.info("In-process scan queued %d scheduled report run(s)", queued)
 
 
 def process_scheduled_report_run_job(run_id: str) -> None:
@@ -454,12 +466,18 @@ def process_scheduled_report_run_job(run_id: str) -> None:
     )
     SessionLocal = async_sessionmaker(bind=engine, class_=AsyncSession, expire_on_commit=False, autoflush=False)
 
-    async def _process() -> None:
+    async def _process() -> bool:
         async with SessionLocal() as db:
-            run_result = await db.execute(select(ScheduledReportRun).where(ScheduledReportRun.id == UUID(run_id)))
+            run_result = await db.execute(
+                select(ScheduledReportRun).where(
+                    ScheduledReportRun.id == UUID(run_id),
+                    ScheduledReportRun.status == "pending",
+                    ScheduledReportRun.generation_status == "pending",
+                ).with_for_update(skip_locked=True)
+            )
             run = run_result.scalar_one_or_none()
             if not run:
-                return
+                return False
 
             schedule_result = await db.execute(select(ScheduledReport).where(ScheduledReport.id == run.scheduled_report_id))
             schedule = schedule_result.scalar_one_or_none()
@@ -468,53 +486,65 @@ def process_scheduled_report_run_job(run_id: str) -> None:
                 run.error_message = "Scheduled report not found"
                 run.completed_at = utcnow()
                 await db.commit()
-                return
+                return False
+
+            run.status = "processing"
+            run.generation_status = "processing"
+            run.progress_step = "Generating report"
+            schedule.last_run_status = "processing"
+            await db.commit()
 
             try:
-                run.status = "processing"
-                run.generation_status = "processing"
-                run.progress_step = "Generating report"
-                schedule.last_run_status = "processing"
-                await db.commit()
-
-                artifact_service = ScheduledReportArtifactService(db)
-                data, filename, content_type = await artifact_service.build_artifact(schedule, run)
-
-                run.artifact_data = data
-                run.artifact_filename = filename
-                run.artifact_content_type = content_type
-                run.generation_status = "generated"
-                run.status = "generated"
-                run.progress_step = "Report generated"
-                schedule.last_run_status = "generated"
-                await db.commit()
+                # Roll back failed queries before recording the failure. A
+                # PostgreSQL statement error otherwise aborts the status update.
+                async with db.begin_nested():
+                    artifact_service = ScheduledReportArtifactService(db)
+                    data, filename, content_type = await artifact_service.build_artifact(schedule, run)
+                    if not data:
+                        raise ValueError("The generated report was empty")
+                    run.artifact_data = data
+                    run.artifact_filename = filename
+                    run.artifact_content_type = content_type
+                    run.generation_status = "generated"
+                    run.status = "generated"
+                    run.progress_step = "Report generated"
+                    schedule.last_run_status = "generated"
             except Exception as exc:
                 logger.exception("Scheduled report generation failed for run %s", run_id)
                 run.status = "failed"
                 run.generation_status = "failed"
                 run.delivery_status = "failed"
-                run.error_message = str(exc)[:500]
+                run.error_message = (
+                    "Report data could not be loaded" if isinstance(exc, SQLAlchemyError) else str(exc)[:500]
+                )
                 run.progress_step = "Generation failed"
                 run.completed_at = utcnow()
                 schedule.last_run_status = "failed"
                 await db.commit()
-                return
-
-        from workers.tasks.scheduled_reports import deliver_scheduled_report_run_task
-
-        try:
-            deliver_scheduled_report_run_task.delay(run_id)
-        except Exception:
-            logger.exception("Failed to enqueue delivery for scheduled report run %s", run_id)
-            deliver_scheduled_report_run_job(run_id)
+                return False
+            await db.commit()
+            return True
 
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
     try:
-        loop.run_until_complete(_process())
+        generated = loop.run_until_complete(_process())
     finally:
         loop.run_until_complete(engine.dispose())
         loop.close()
+
+    if not generated:
+        return
+    if not settings.run_tasks_inline:
+        try:
+            from workers.tasks.scheduled_reports import deliver_scheduled_report_run_task
+
+            deliver_scheduled_report_run_task.delay(run_id)
+            return
+        except Exception:
+            logger.exception("Failed to enqueue delivery for scheduled report run %s", run_id)
+    # Delivery creates its own loop. The generator's loop must be closed first.
+    deliver_scheduled_report_run_job(run_id)
 
 
 def deliver_scheduled_report_run_job(run_id: str) -> None:
@@ -532,7 +562,16 @@ def deliver_scheduled_report_run_job(run_id: str) -> None:
 
     async def _deliver() -> None:
         async with SessionLocal() as db:
-            run_result = await db.execute(select(ScheduledReportRun).where(ScheduledReportRun.id == UUID(run_id)))
+            # Commit the pending -> processing transition under a row lock.
+            # Concurrent retries then cannot submit the same email twice.
+            run_result = await db.execute(
+                select(ScheduledReportRun).where(
+                    ScheduledReportRun.id == UUID(run_id),
+                    ScheduledReportRun.status == "generated",
+                    ScheduledReportRun.generation_status == "generated",
+                    ScheduledReportRun.delivery_status == "pending",
+                ).with_for_update(skip_locked=True)
+            )
             run = run_result.scalar_one_or_none()
             if not run:
                 return
@@ -645,43 +684,63 @@ def deliver_scheduled_report_run_job(run_id: str) -> None:
         loop.close()
 
 
+async def recover_stalled_reports(session_factory) -> dict:
+    """Retry unsent files, keeping downloads intact if provider acceptance is unknown."""
+    cutoff = utcnow() - STUCK_RUN_THRESHOLD
+    redeliver = []
+    failed = 0
+    async with session_factory() as db:
+        runs = await db.scalars(
+            select(ScheduledReportRun)
+            .options(defer(ScheduledReportRun.artifact_data_compressed))
+            .where(
+                ScheduledReportRun.triggered_at <= cutoff,
+                or_(
+                    ScheduledReportRun.status.in_(("pending", "processing")),
+                    and_(
+                        ScheduledReportRun.status == "generated",
+                        ScheduledReportRun.generation_status == "generated",
+                        ScheduledReportRun.delivery_status.in_(("pending", "processing")),
+                        # Legacy generated files lack an account snapshot. Do
+                        # not turn a deployment into a historical mail replay.
+                        ScheduledReportRun.parameters_snapshot["account_ids"].is_not(None),
+                    ),
+                ),
+            )
+            .with_for_update(skip_locked=True)
+        )
+        for run in runs:
+            if run.status == "generated":
+                if run.delivery_status == "pending":
+                    redeliver.append(str(run.id))
+                    continue
+                # A crash during sending can happen after the provider accepted
+                # the message. Do not retry an ambiguous submission.
+                run.error_message = "Email delivery could not be confirmed. The report is available to download."
+                run.progress_step = "Delivery unconfirmed"
+            else:
+                run.status = "failed"
+                run.generation_status = "failed"
+                run.error_message = "Run stalled before completion and was failed by the monitor"
+                run.progress_step = "Stalled"
+                await db.execute(
+                    update(ScheduledReport).where(
+                        ScheduledReport.id == run.scheduled_report_id,
+                        ScheduledReport.last_run_at == run.triggered_at,
+                    ).values(last_run_status="failed")
+                )
+            run.delivery_status = "failed"
+            run.completed_at = utcnow()
+            failed += 1
+        await db.commit()
+    return {"redeliver": redeliver, "failed": failed}
+
+
 def run_scheduled_report_recovery() -> None:
-    """Safety net for runs whose generation or delivery was lost.
-
-    In-process mirror of Celery ``recover_stuck_scheduled_report_runs``: runs
-    generated but never delivered get their delivery retried inline; runs
-    stuck mid-processing (thread killed by a deploy) are marked failed.
-    """
-    from datetime import timedelta, timezone
-
+    """Recover stalled generation and delivery on in-process installations."""
     from app.services.alert_check_service import _run_with_private_engine
 
-    async def _recover(SessionLocal):
-        cutoff = datetime.now(timezone.utc) - timedelta(minutes=30)
-        redeliver: list[str] = []
-        failed = 0
-        async with SessionLocal() as db:
-            result = await db.execute(
-                select(ScheduledReportRun).where(
-                    ScheduledReportRun.status.notin_(tuple(RUN_TERMINAL_STATUS)),
-                    ScheduledReportRun.triggered_at <= cutoff,
-                )
-            )
-            for run in result.scalars().all():
-                if run.generation_status == "generated" and run.delivery_status in ("pending", "processing"):
-                    redeliver.append(str(run.id))
-                else:
-                    run.status = "failed"
-                    run.generation_status = "failed"
-                    run.delivery_status = "failed"
-                    run.error_message = "Run stalled before completion and was failed by the monitor"
-                    run.progress_step = "Stalled"
-                    run.completed_at = utcnow()
-                    failed += 1
-            await db.commit()
-        return {"redeliver": redeliver, "failed": failed}
-
-    outcome = _run_with_private_engine("scheduled report recovery", _recover) or {}
+    outcome = _run_with_private_engine("scheduled report recovery", recover_stalled_reports) or {}
     for run_id in outcome.get("redeliver", []):
         try:
             deliver_scheduled_report_run_job(run_id)

@@ -14,6 +14,7 @@ from app.models.vendor_sales_report import (
 )
 from app.services.data_extraction import (
     DAILY_TOTAL_ASIN, VENDOR_PENDING_MESSAGE, VENDOR_REPORT_LAG_DAYS, VENDOR_SYNC_DEFAULT_DAYS,
+    VENDOR_INVENTORY_DELAY, VENDOR_INVENTORY_PENDING_MESSAGE, VENDOR_MARKETPLACE_MISMATCH,
     _day_windows, _requires_sourcing_view,
 )
 
@@ -23,7 +24,7 @@ def _now():
 
 
 async def reconcile_pending_vendor_warning(db, account_id) -> bool:
-    """Clear only a proven, fully recovered daily sync. The caller owns the transaction."""
+    """Reconcile the current daily sync, preserving independent warnings."""
     from app.core.amazon.sp_api_client import resolve_marketplace
 
     account = await db.scalar(select(AmazonAccount).where(
@@ -31,13 +32,16 @@ async def reconcile_pending_vendor_warning(db, account_id) -> bool:
         AmazonAccount.account_type == AccountType.VENDOR, AmazonAccount.sp_api_refresh_token_encrypted != "",
         AmazonAccount.sync_status == SyncStatus.SUCCESS, AmazonAccount.sync_error_kind == "warning",
         AmazonAccount.sync_error_code == "VENDOR_REPORT_PENDING",
-        AmazonAccount.sync_error_message == VENDOR_PENDING_MESSAGE,
+        AmazonAccount.sync_error_message.startswith(VENDOR_PENDING_MESSAGE),
         AmazonAccount.last_sync_started_at <= AmazonAccount.last_sync_succeeded_at,
         AmazonAccount.last_sync_at == AmazonAccount.last_sync_succeeded_at,
         or_(AmazonAccount.last_sync_failed_at.is_(None),
             AmazonAccount.last_sync_failed_at < AmazonAccount.last_sync_started_at),
     ).with_for_update(key_share=True, skip_locked=True).execution_options(populate_existing=True))
     if account is None:
+        return False
+    pending, *other = account.sync_error_message.split(" | ")
+    if pending != VENDOR_PENDING_MESSAGE:
         return False
     try:
         if resolve_marketplace(account.marketplace_country).marketplace_id != account.marketplace_id:
@@ -62,6 +66,33 @@ async def reconcile_pending_vendor_warning(db, account_id) -> bool:
         if key in by_scope:  # no unambiguous link to this sync
             return False
         by_scope[key] = receipt
+
+    # A provider refusal can arrive after the initial sync has returned.
+    # Require explicit evidence from the exact daily windows of this sync.
+    expected = {(first, last, view) for first, last in _day_windows(start, end)
+                for view in ("MANUFACTURING", "SOURCING")}
+    if expected == set(by_scope) and all(
+        r.status == "failed" and r.last_error_code == VENDOR_MARKETPLACE_MISMATCH
+        for r in by_scope.values()
+    ):
+        account.sync_error_code = VENDOR_MARKETPLACE_MISMATCH
+        account.sync_error_message = " | ".join([
+            "Amazon rejected the selected marketplace for this Vendor account.", *other,
+        ])
+        await db.flush()
+        return True
+
+    if other:
+        # Only promote an identified inventory delay. Never clear or relabel
+        # an unknown warning based on a successful sales import.
+        prefix = f"Inventory sync warning for {account.account_name}: "
+        if not (other[0].startswith(prefix) and (
+            other[0] == prefix + VENDOR_INVENTORY_PENDING_MESSAGE
+            or VENDOR_INVENTORY_DELAY in other[0][len(prefix):].casefold()
+        )):
+            return False
+        other[0] = prefix + VENDOR_INVENTORY_PENDING_MESSAGE
+
     for first, last in _day_windows(start, end):
         days = {str(first + timedelta(days=n)) for n in range((last - first).days + 1)}
         shipped = by_scope.get((first, last, "SOURCING"))
@@ -81,7 +112,11 @@ async def reconcile_pending_vendor_warning(db, account_id) -> bool:
     ))
     if len(set(observed)) != (end - start).days + 1:
         return False
-    account.sync_error_code = account.sync_error_kind = account.sync_error_message = None
+    if other:
+        account.sync_error_code = "VENDOR_INVENTORY_PENDING"
+        account.sync_error_message = " | ".join(other)
+    else:
+        account.sync_error_code = account.sync_error_kind = account.sync_error_message = None
     await db.flush()
     return True
 

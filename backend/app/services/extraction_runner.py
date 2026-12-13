@@ -10,9 +10,11 @@ from __future__ import annotations
 
 import asyncio
 from calendar import monthrange
+from collections import OrderedDict
 from datetime import date, datetime, timedelta, timezone
 import logging
 import threading
+import time
 from typing import Iterable, List, Optional, Set, Tuple
 from uuid import UUID
 
@@ -48,6 +50,13 @@ VENDOR_BACKFILL_MAX_MONTHS = 48
 # Prevent the daily full sync and the lighter intraday sales refresh from
 # competing for the same Amazon Reports API quota.
 _SCHEDULED_SYNC_LOCK = threading.Lock()
+
+# The intraday job gets one child report per account. A temporarily incomplete
+# day should yield to other candidates for up to twelve hours. This
+# only changes ordering in the scheduler process and never edits report evidence.
+_SELLER_CHILD_RETRY_SECONDS = 12 * 60 * 60
+_SELLER_CHILD_RETRY_LIMIT = 1024
+_seller_child_retry_after: OrderedDict[tuple[UUID, date], float] = OrderedDict()
 
 # Orders API has its own quota, so the hourly orders refresh only needs to
 # guard against overlapping with itself, not with the report-based syncs.
@@ -552,6 +561,22 @@ async def list_active_seller_account_ids(db: AsyncSession) -> List[UUID]:
     return [row[0] for row in result.all()]
 
 
+def _remember_failed_seller_day(account_id: UUID, day: date) -> None:
+    key = account_id, day
+    _seller_child_retry_after[key] = time.monotonic() + _SELLER_CHILD_RETRY_SECONDS
+    _seller_child_retry_after.move_to_end(key)
+    if len(_seller_child_retry_after) > _SELLER_CHILD_RETRY_LIMIT:
+        _seller_child_retry_after.popitem(last=False)
+
+
+def _recent_seller_failures(account_id: UUID) -> list[date]:
+    # Entries are in expiry order, including days that have failed again.
+    now = time.monotonic()
+    while _seller_child_retry_after and next(iter(_seller_child_retry_after.values())) <= now:
+        _seller_child_retry_after.popitem(last=False)
+    return [day for aid, day in _seller_child_retry_after if aid == account_id]
+
+
 async def _refresh_recent_seller_sales(account_id: UUID, session_factory) -> int:
     """Refresh the rolling seller Sales & Traffic window without a full account sync."""
     async with session_factory() as db:
@@ -575,18 +600,25 @@ async def _refresh_recent_seller_sales(account_id: UUID, session_factory) -> int
             from app.services.seller_product_reports import current_seller_day
             settled = date.today() - timedelta(days=SALES_GAP_PUBLISH_LAG_DAYS)
             revised = SalesData.asin_report_at.is_not(None) & ~current_seller_day(SalesData)
+            recent_failures = _recent_seller_failures(account_id)
+            priority = [revised.desc(), SalesData.date.desc()]
+            if recent_failures:
+                # Retry immediately if there is no other day to reconcile.
+                priority.insert(0, SalesData.date.in_(recent_failures).asc())
             day = await db.scalar(select(SalesData.date).where(
                 SalesData.account_id == account.id, SalesData.asin == DAILY_TOTAL_ASIN,
                 SalesData.date.between(settled - timedelta(days=90), settled),
                 ~current_seller_day(SalesData) |
                 (func.date(SalesData.asin_report_at) < SalesData.date + SALES_GAP_PUBLISH_LAG_DAYS),
-            ).order_by(revised.desc(), SalesData.date.desc()).limit(1))
+            ).order_by(*priority).limit(1))
             if day is not None:
                 try:
                     count += await service.sync_sales_data(account, organization, day, day)
                     await db.commit()
+                    _seller_child_retry_after.pop((account_id, day), None)
                 except Exception:
                     await db.rollback()
+                    _remember_failed_seller_day(account_id, day)
                     logger.exception("Seller child-ASIN refresh failed for %s on %s", account_name, day)
             logger.info(
                 "Recent seller sales refresh completed for %s: %d records",
@@ -1258,7 +1290,7 @@ async def _with_account(account_id: UUID, session_factory, runner) -> int:
 
 async def list_pending_advertising_account_ids(db: AsyncSession) -> List[UUID]:
     from app.config import settings
-    from app.models.advertising import AdvertisingReportRequest
+    from app.models.advertising import AdvertisingReportRequest, AdvertisingReportRetry as Retry
 
     profile = func.coalesce(func.nullif(AmazonAccount.advertising_profile_id, ""), settings.AMAZON_ADS_PROFILE_ID)
     pending = select(AdvertisingReportRequest.id).where(
@@ -1266,10 +1298,13 @@ async def list_pending_advertising_account_ids(db: AsyncSession) -> List[UUID]:
         AdvertisingReportRequest.profile_id == profile,
         AdvertisingReportRequest.status == "pending",
     ).exists()
+    due = select(Retry.account_id).where(
+        Retry.account_id == AmazonAccount.id, Retry.profile_id == profile, Retry.retry_at <= func.now(),
+    ).exists()
     return list(await db.scalars(select(AmazonAccount.id).where(
         AmazonAccount.is_active.is_(True),
         AmazonAccount.advertising_refresh_token_encrypted != "",
-        pending,
+        or_(pending, due),
     )))
 
 

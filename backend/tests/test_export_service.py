@@ -239,7 +239,8 @@ class _FakeExportService:
     async def _latest_snapshot_date(self, account_ids):
         return None
 
-    async def _inventory_snapshot_rows(self, account_ids, snapshot_date, lang):
+    async def _inventory_snapshot_rows(self, account_ids, snapshot_date, lang, *, as_of):
+        assert as_of == date(2026, 6, 30)
         return []
 
     async def _advertising_rollup_rows(self, account_ids, start_date, end_date):
@@ -352,8 +353,9 @@ def test_powerpoint_ranks_only_reported_available_stock():
         async def _latest_snapshot_date(self, account_ids):
             return date(2026, 6, 30)
 
-        async def _inventory_snapshot_rows(self, account_ids, snapshot_date, lang):
-            return [dict(asin=asin, snapshot_date=date(2026, 6, 30), title=asin,
+        async def _inventory_snapshot_rows(self, account_ids, snapshot_date, lang, *, as_of):
+            assert as_of == date(2026, 6, 30)
+            return [dict(asin=asin, account_name="Account", snapshot_date=date(2026, 6, 30), title=asin,
                          total_available=quantity, inbound_total=None, stock_status="Stock")
                     for asin, quantity in [("UNKNOWN", None), ("CONFIRMED", 0)]]
 
@@ -361,6 +363,24 @@ def test_powerpoint_ranks_only_reported_available_stock():
     cells = [cell.text for slide in prs.slides for shape in slide.shapes if shape.has_table
              for row in shape.table.rows for cell in row.cells]
     assert "CONFIRMED" in cells and "UNKNOWN" not in cells
+
+
+def test_powerpoint_keeps_all_fifteen_inventory_rows_within_slide_bounds():
+    class FullInventory(_FakeExportService):
+        async def _inventory_snapshot_rows(self, account_ids, snapshot_date, lang, *, as_of):
+            return [
+                dict(asin=f"ASIN-{i}", account_name="Account", snapshot_date=as_of, title="Stock",
+                     total_available=i, inbound_total=0, stock_status="In stock")
+                for i in range(20)
+            ]
+
+    prs, *_ = _run_powerpoint_endpoint(_load_exports_module(), _OkRecService, FullInventory, ["inventory"])
+    tables = [shape for slide in prs.slides for shape in slide.shapes if shape.has_table]
+    assert len(tables) == 2
+    assert all(t.top + t.height <= prs.slide_height for t in tables)
+    assert [row.cells[0].text for t in tables for row in list(t.table.rows)[1:]] == [
+        f"ASIN-{i}" for i in range(15)
+    ]
 
 
 class _UnreconciledExportService(_FakeExportService):

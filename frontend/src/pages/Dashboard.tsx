@@ -16,7 +16,6 @@ import {
   Target,
   Info,
   Store,
-  AlertCircle,
   AlertTriangle,
 } from 'lucide-react'
 import {
@@ -35,7 +34,7 @@ import {
   Legend,
 } from 'recharts'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
-import { Alert, AlertTitle, AlertDescription } from '@/components/ui/alert'
+import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { analyticsApi, accountsApi, catalogApi } from '@/services/api'
@@ -374,7 +373,7 @@ export default function Dashboard() {
     queryFn: () => accountsApi.getSummary({ start_date: dateRange.start, end_date: dateRange.end }),
   })
 
-  const { data: accounts, isError: accountsFailed, refetch: retryAccounts } = useQuery<AmazonAccount[]>({
+  const { data: accounts, isLoading: accountListLoading, isError: accountsFailed, refetch: retryAccounts } = useQuery<AmazonAccount[]>({
     queryKey: ['accounts'],
     queryFn: () => accountsApi.list(),
   })
@@ -455,7 +454,7 @@ export default function Dashboard() {
   const mixed = hasSeller && hasVendor
   const granularity = granularityForAccountTypes(inScopeAccounts.map((a) => a.account_type))
 
-  const { data: kpis, isLoading: kpisLoading, isError: kpisError } = useQuery<DashboardKPIs>({
+  const { data: kpis, isLoading: kpisLoading, isError: kpisError, refetch: retryKpis } = useQuery<DashboardKPIs>({
     queryKey: ['dashboard-kpis', dateRange, effectiveAccountIds, dashboardBrand, dashboardCategory],
     queryFn: () => analyticsApi.getDashboard({
       start_date: dateRange.start,
@@ -477,7 +476,9 @@ export default function Dashboard() {
     refetchInterval: 5 * 60 * 1000,
   })
 
-  const { data: trends, isLoading: trendsLoading } = useQuery<TrendData[]>({
+  // A single account type needs only one series. When mixed, both scoped
+  // requests must succeed before we can display a complete chart.
+  const { data: trends, isLoading: trendsLoading, isError: seriesError, refetch: retrySeries } = useQuery<TrendData[]>({
     queryKey: ['dashboard-trends', dateRange, effectiveAccountIds, dashboardBrand, dashboardCategory],
     queryFn: () => analyticsApi.getTrends({
       metrics: ['revenue', 'units'],
@@ -486,12 +487,10 @@ export default function Dashboard() {
       account_ids: effectiveAccountIds.length > 0 ? effectiveAccountIds : undefined,
       ...productFilter,
     }),
-    enabled: queriesEnabled,
+    enabled: queriesEnabled && !!accounts && !mixed,
   })
 
-  // When both seller and vendor accounts are in scope, fetch the seller-only series
-  // separately so we can render it as the daily Area/Line baseline.
-  const { data: sellerTrends } = useQuery<TrendData[]>({
+  const { data: sellerTrends, isLoading: sellerLoading, isError: sellerError, refetch: retrySeller } = useQuery<TrendData[]>({
     queryKey: ['dashboard-trends-seller', dateRange, sellerAccountIds, dashboardBrand, dashboardCategory],
     queryFn: () => analyticsApi.getTrends({
       metrics: ['revenue', 'units'],
@@ -503,8 +502,7 @@ export default function Dashboard() {
     enabled: queriesEnabled && mixed && hasSeller,
   })
 
-  // Vendor-only series, used both in the vendor-only path and the mixed path.
-  const { data: vendorTrends } = useQuery<TrendData[]>({
+  const { data: vendorTrends, isLoading: vendorLoading, isError: vendorError, refetch: retryVendor } = useQuery<TrendData[]>({
     queryKey: ['dashboard-trends-vendor', dateRange, vendorAccountIds, dashboardBrand, dashboardCategory],
     queryFn: () => analyticsApi.getTrends({
       metrics: ['revenue', 'units'],
@@ -513,7 +511,7 @@ export default function Dashboard() {
       account_ids: vendorAccountIds,
       ...productFilter,
     }),
-    enabled: queriesEnabled && hasVendor,
+    enabled: queriesEnabled && mixed,
   })
 
   const { data: trendingProducts, isLoading: trendingProductsLoading, isError: trendError, refetch: retryTrends } = useQuery<ProductTrendsResponse>({
@@ -557,7 +555,7 @@ export default function Dashboard() {
     }
   }, [requestedAccountId, scope, searchParams, setSearchParams, t, toast])
 
-  const { data: comparison, isLoading: comparisonLoading } = useQuery<ComparisonResponse>({
+  const { data: comparison, isError: comparisonError, refetch: retryComparison } = useQuery<ComparisonResponse>({
     queryKey: ['dashboard-comparison', comparisonPeriods, effectiveAccountIds, dashboardBrand, dashboardCategory],
     queryFn: () => analyticsApi.getComparison({
       period1_start: comparisonPeriods.period1.start,
@@ -575,11 +573,18 @@ export default function Dashboard() {
     setSearchParams(buildDashboardSearchParams(searchParams, null))
   }
 
+  const chartError = mixed ? sellerError || vendorError : seriesError
+  const retryCharts = () => {
+    if (!mixed) void retrySeries()
+    if (mixed && sellerError) void retrySeller()
+    if (mixed && vendorError) void retryVendor()
+  }
   const isLoading =
     accountsLoading ||
+    accountListLoading ||
     !queriesEnabled ||
     kpisLoading ||
-    trendsLoading ||
+    (mixed ? sellerLoading || vendorLoading : trendsLoading) ||
     trendingProductsLoading
 
   const headerSubtitle =
@@ -666,8 +671,8 @@ export default function Dashboard() {
       .map(([date, value]) => ({ date, value }))
     return { ...trend, data_points }
   }
-  const vendorRevenue = toMonthly(vendorTrends?.find((t) => t.metric_name === 'revenue'))
-  const vendorUnits = toMonthly(vendorTrends?.find((t) => t.metric_name === 'units'))
+  const vendorRevenue = toMonthly(mixed ? vendorTrends?.find((t) => t.metric_name === 'revenue') : revenueTrend)
+  const vendorUnits = toMonthly(mixed ? vendorTrends?.find((t) => t.metric_name === 'units') : unitsTrend)
 
   const vendorColor = CHART_SERIES[2]
 
@@ -703,10 +708,9 @@ export default function Dashboard() {
   const monthLabelFormatter = (label: string) =>
     new Date(label + 'T00:00:00').toLocaleDateString(chartLocale, { month: 'long', year: 'numeric' })
 
-  const currency = kpis?.currency || 'EUR'
+  const currency = kpis?.currency || undefined
   const compactCurrency = new Intl.NumberFormat(chartLocale, {
-    style: 'currency',
-    currency,
+    ...(currency ? { style: 'currency', currency } as const : {}),
     notation: 'compact',
     maximumFractionDigits: 1,
   })
@@ -898,11 +902,7 @@ export default function Dashboard() {
 
       {/* KPI Cards */}
       {kpisError ? (
-        <Alert variant="destructive">
-          <AlertCircle className="h-4 w-4" />
-          <AlertTitle>{t('dashboard.kpiLoadError')}</AlertTitle>
-          <AlertDescription>{t('dashboard.kpiLoadErrorDesc')}</AlertDescription>
-        </Alert>
+        <QueryError message={t('dashboard.kpiLoadError')} retry={retryKpis} />
       ) : (
       <>
       {!!kpis?.missing_retail_marketplaces?.length && (
@@ -923,7 +923,7 @@ export default function Dashboard() {
       <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-4">
         <KPICard
           title={t('dashboard.totalRevenue')}
-          value={kpis?.total_revenue.is_available ? kpis.total_revenue.value : null}
+          value={currency && kpis?.total_revenue.is_available ? kpis.total_revenue.value : null}
           change={hasNoSalesData ? undefined : kpis?.total_revenue.change_percent}
           trend={hasNoSalesData ? undefined : kpis?.total_revenue.trend}
           icon={DollarSign}
@@ -976,7 +976,7 @@ export default function Dashboard() {
         <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
           <KPICard
             title={t('dashboard.adSpend')}
-            value={kpis?.total_ad_spend.value || 0}
+            value={currency ? kpis?.total_ad_spend.value ?? null : null}
             change={adsPrevPeriodCovered ? kpis?.total_ad_spend.change_percent : undefined}
             trend={adsPrevPeriodCovered ? kpis?.total_ad_spend.trend : undefined}
             icon={DollarSign}
@@ -1004,16 +1004,21 @@ export default function Dashboard() {
       </>
       )}
 
-      <PeriodComparisonCard
-        comparison={comparisonLoading ? undefined : comparison}
-        title={t('comparison.dashboardTitle')}
-        description={comparisonDescription}
-        adsCoverage={
-          kpis ? { from: kpis.ads_data_from ?? null, until: kpis.ads_data_until ?? null } : undefined
-        }
-      />
+      {comparisonError ? (
+        <QueryError message={t('dashboard.comparisonError')} retry={retryComparison} />
+      ) : (
+        <PeriodComparisonCard
+          comparison={comparison}
+          title={t('comparison.dashboardTitle')}
+          description={comparisonDescription}
+          adsCoverage={
+            kpis ? { from: kpis.ads_data_from ?? null, until: kpis.ads_data_until ?? null } : undefined
+          }
+        />
+      )}
 
       {/* Charts */}
+      {chartError ? <QueryError message={t('dashboard.chartError')} retry={retryCharts} /> : (
       <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
         <Card>
           <CardHeader className="pb-3">
@@ -1027,7 +1032,12 @@ export default function Dashboard() {
           </CardHeader>
           <CardContent>
             <div className="h-[300px]">
-              {mixed && revenueComposed.length > 0 ? (
+              {!currency ? (
+                <p className="grid h-full place-items-center text-center text-sm text-muted-foreground">
+                  {t(kpis?.total_revenue.unavailable_reason === 'mixed_currency'
+                    ? 'comparison.unavailable.mixed_currency' : 'comparison.unavailable.missing_data_source')}
+                </p>
+              ) : mixed && revenueComposed.length > 0 ? (
                 <ResponsiveContainer width="100%" height="100%">
                   <ComposedChart data={revenueComposed}>
                     <CartesianGrid strokeDasharray="3 3" stroke="hsl(var(--border))" />
@@ -1181,6 +1191,7 @@ export default function Dashboard() {
           </CardContent>
         </Card>
       </div>
+      )}
 
       <Card>
         <CardHeader>

@@ -1,0 +1,201 @@
+"""Use the real job/session boundaries against local PostgreSQL, never a broker or mail service."""
+import asyncio
+import os
+from datetime import datetime, timedelta, timezone
+from unittest.mock import AsyncMock, Mock
+from uuid import UUID, uuid4
+
+import pytest
+import pytest_asyncio
+from sqlalchemy import delete, select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+
+from app.db import session
+from app.models.amazon_account import AccountType, AmazonAccount
+from app.models.scheduled_report import ScheduledReport, ScheduledReportRun
+from app.models.user import Organization
+from app.services import scheduled_report_service as reports
+from app.services.notification_service import NotificationService
+from workers.tasks import scheduled_reports as tasks
+
+pytestmark = [pytest.mark.asyncio, pytest.mark.skipif(not os.getenv("TEST_DATABASE_URL"), reason="requires PostgreSQL")]
+
+
+@pytest_asyncio.fixture
+async def setup(monkeypatch):
+    url = os.environ["TEST_DATABASE_URL"]
+    monkeypatch.setattr(session, "db_url", url)
+    monkeypatch.setattr(reports.settings, "SENDGRID_API_KEY", "mock")
+    monkeypatch.setattr(reports.settings, "ENABLE_INPROCESS_SCHEDULER", True)
+    monkeypatch.setattr(tasks.process_scheduled_report_run_task, "delay", Mock(side_effect=RuntimeError("no broker")))
+    monkeypatch.setattr(tasks.deliver_scheduled_report_run_task, "delay", Mock(side_effect=RuntimeError("no broker")))
+    send = AsyncMock(return_value=True)
+    monkeypatch.setattr(NotificationService, "send_email", send)
+    engine = create_async_engine(url)
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    org_id = uuid4()
+    try:
+        async with sessions() as db:
+            db.add(Organization(id=org_id, name="Reports", slug=org_id.hex))
+            await db.flush()
+            account = AmazonAccount(
+                organization_id=org_id, account_type=AccountType.VENDOR, account_name="Selected",
+                marketplace_id="market", marketplace_country="IT",
+            )
+            db.add(account)
+            await db.flush()
+            schedule = ScheduledReport(
+                organization_id=org_id, name="Weekly", frequency="weekly", format="excel", timezone="UTC",
+                report_types=["sales"], account_ids=[str(account.id)], recipients=["test@example.org"],
+                schedule_config={"weekday": 0, "hour": 8, "minute": 0}, parameters={"language": "it"},
+                is_enabled=True, next_run_at=reports.utcnow() - timedelta(minutes=5),
+            )
+            db.add(schedule)
+            await db.commit()
+        yield sessions, schedule, send
+    finally:
+        async with sessions() as db:
+            await db.execute(delete(Organization).where(Organization.id == org_id))
+            await db.commit()
+        await engine.dispose()
+
+
+@pytest.mark.parametrize("inline", [True, False])
+async def test_generation_and_delivery_use_original_run_scope_once(setup, monkeypatch, inline):
+    sessions, config, send = setup
+    monkeypatch.setattr(reports.settings, "ENABLE_INPROCESS_SCHEDULER", inline)
+    monkeypatch.setattr(reports.settings, "EXECUTE_TASKS_INLINE", False)
+    build = AsyncMock(return_value=(b"workbook", "report.xlsx"))
+    monkeypatch.setattr(reports.ExportService, "generate_excel_bundle", build)
+    async with sessions() as db:
+        schedule = await db.get(ScheduledReport, config.id)
+        run = await reports.ScheduledReportService(db).create_run(schedule)
+        schedule.account_ids = []
+        schedule.report_types = ["inventory"]
+        schedule.parameters = {"language": "en"}
+        schedule.recipients = ["other@example.org"]
+        await db.commit()
+
+    await asyncio.to_thread(reports.process_scheduled_report_run_job, str(run.id))
+    await asyncio.to_thread(reports.process_scheduled_report_run_job, str(run.id))
+    await asyncio.to_thread(reports.deliver_scheduled_report_run_job, str(run.id))
+    build.assert_awaited_once()
+    assert build.await_args.kwargs["report_types"] == ["sales"]
+    assert build.await_args.kwargs["account_ids"] == [UUID(config.account_ids[0])]
+    assert build.await_args.kwargs["language"] == "it"
+    send.assert_awaited_once()
+    assert send.await_args.kwargs["to_emails"] == ["test@example.org"]
+    assert send.await_args.kwargs["attachments"][0]["content"] == b"workbook"
+    assert tasks.deliver_scheduled_report_run_task.delay.call_count == (0 if inline else 1)
+    async with sessions() as db:
+        stored = await db.get(ScheduledReportRun, run.id)
+        assert (stored.status, stored.delivery_status, stored.artifact_data) == ("delivered", "sent", b"workbook")
+
+
+async def test_run_now_preserves_automatic_schedule_and_disabled_schedules(setup):
+    sessions, config, _ = setup
+    async with sessions() as db:
+        schedule = await db.get(ScheduledReport, config.id)
+        service = reports.ScheduledReportService(db)
+        run = await service.create_run(schedule)
+        assert abs((run.triggered_at - reports.utcnow()).total_seconds()) < 30
+        assert schedule.next_run_at == config.next_run_at
+        await service.toggle_schedule(schedule, False)
+        await service.create_run(schedule)
+        assert schedule.next_run_at is None
+
+
+async def test_generation_database_error_records_failure(setup, monkeypatch):
+    from sqlalchemy import text
+
+    sessions, config, send = setup
+
+    async def broken(self, *_):
+        await self.db.execute(text("SELECT 1 / 0"))
+
+    monkeypatch.setattr(reports.ScheduledReportArtifactService, "build_artifact", broken)
+    async with sessions() as db:
+        run = await reports.ScheduledReportService(db).create_run(await db.get(ScheduledReport, config.id))
+        await db.commit()
+    await asyncio.to_thread(reports.process_scheduled_report_run_job, str(run.id))
+    async with sessions() as db:
+        stored = await db.get(ScheduledReportRun, run.id)
+        assert stored.status == stored.generation_status == "failed"
+        assert stored.completed_at and stored.error_message and not stored.artifact_data
+    send.assert_not_awaited()
+
+
+async def test_scans_lock_due_schedule_and_commit_before_dispatch(setup, monkeypatch):
+    sessions, config, _ = setup
+    now = datetime(2026, 12, 8, 0, 3, tzinfo=timezone.utc)
+    monkeypatch.setattr(reports, "utcnow", lambda: now)
+    async with sessions() as db:
+        schedule = await db.get(ScheduledReport, config.id)
+        schedule.next_run_at = now - timedelta(minutes=5)
+        schedule.schedule_config = {"weekday": 0, "hour": 23, "minute": 58}
+        schedule.account_ids = []
+        await db.commit()
+    events = []
+    commit = AsyncSession.commit
+
+    async def record_commit(db):
+        await commit(db)
+        events.append("commit")
+
+    monkeypatch.setattr(AsyncSession, "commit", record_commit)
+    monkeypatch.setattr(reports, "enqueue_scheduled_run_processing", events.append)
+    counts = await asyncio.gather(reports.scan_due_reports(sessions), reports.scan_due_reports(sessions))
+    assert sorted(counts) == [0, 1]
+    assert events[0] == "commit"
+    async with sessions() as db:
+        runs = list(await db.scalars(select(ScheduledReportRun).where(ScheduledReportRun.scheduled_report_id == config.id)))
+        assert len(runs) == 1
+        assert [event for event in events if event != "commit"] == [str(runs[0].id)]
+        assert runs[0].period_end == now.date() - timedelta(days=2)
+        assert runs[0].parameters_snapshot["account_ids"] == config.account_ids
+        assert (await db.get(ScheduledReport, config.id)).next_run_at > now
+
+
+async def test_recovery_only_sends_unattempted_new_files_and_never_resubmits(setup):
+    sessions, config, send = setup
+    cases = {}
+    async with sessions() as db:
+        schedule = await db.get(ScheduledReport, config.id)
+        for state in ("pending", "processing", "sent", "not_configured", "failed", "legacy", "fresh"):
+            run = await reports.ScheduledReportService(db).create_run(schedule)
+            run.artifact_data = b"workbook"
+            run.status = "delivered" if state == "sent" else "generated"
+            run.generation_status = "generated"
+            run.delivery_status = "pending" if state in ("legacy", "fresh") else state
+            if state == "legacy":
+                run.parameters_snapshot = {}
+            if state != "fresh":
+                run.triggered_at = reports.utcnow() - timedelta(hours=1)
+            cases[state] = run.id
+        await db.commit()
+    result = await reports.recover_stalled_reports(sessions)
+    assert result == {"redeliver": [str(cases["pending"])], "failed": 1}
+    await asyncio.gather(*[
+        asyncio.to_thread(reports.deliver_scheduled_report_run_job, str(cases["pending"])) for _ in range(2)
+    ])
+    send.assert_awaited_once()
+    assert await reports.recover_stalled_reports(sessions) == {"redeliver": [], "failed": 0}
+    async with sessions() as db:
+        unconfirmed = await db.get(ScheduledReportRun, cases["processing"])
+        assert unconfirmed.delivery_status == "failed"
+        assert unconfirmed.status == "generated" and unconfirmed.artifact_data == b"workbook"
+        assert unconfirmed.completed_at and "confirm" in unconfirmed.error_message
+
+
+async def test_stalled_generation_updates_current_schedule_without_sending(setup):
+    sessions, config, send = setup
+    async with sessions() as db:
+        schedule = await db.get(ScheduledReport, config.id)
+        run = await reports.ScheduledReportService(db).create_run(schedule)
+        run.triggered_at = schedule.last_run_at = reports.utcnow() - timedelta(hours=1)
+        await db.commit()
+    assert await reports.recover_stalled_reports(sessions) == {"redeliver": [], "failed": 1}
+    async with sessions() as db:
+        assert (await db.get(ScheduledReport, config.id)).last_run_status == "failed"
+        assert (await db.get(ScheduledReportRun, run.id)).status == "failed"
+    send.assert_not_awaited()
