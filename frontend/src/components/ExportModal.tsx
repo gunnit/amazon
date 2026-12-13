@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { format, subMonths } from 'date-fns'
 import { Download, Loader2, CalendarIcon, Building2, ChevronDown, FileSpreadsheet, Presentation, FileText } from 'lucide-react'
@@ -144,25 +144,30 @@ function TemplatePreview({
 }
 
 interface ExportModalProps {
+  accountIds: string[]
   open: boolean
   onOpenChange: (open: boolean) => void
 }
 
-export function ExportModal({ open, onOpenChange }: ExportModalProps) {
+export function ExportModal({ open, onOpenChange, accountIds }: ExportModalProps) {
   const { t, language: uiLanguage } = useTranslation()
   const { toast } = useToast()
 
-  // Start with the visible report scope. Overrides in this dialog stay local.
-  const { datePreset: pagePreset, customStartDate, customEndDate, accountIds: pageAccountIds } = useFilterStore()
+  // Mount a fresh draft on each open. The page resolves URL-linked accounts
+  // synchronously, before the saved filters have caught up.
+  const { datePreset: pagePreset, customStartDate, customEndDate } = useFilterStore()
   const [reportTypes, setReportTypes] = useState<Set<ReportType>>(new Set(['sales', 'inventory']))
   // Export language defaults to the UI language so client documents come out
   // in the language the user is already working in.
   const [language, setLanguage] = useState<'en' | 'it'>(uiLanguage)
   const [exportFormat, setExportFormat] = useState<ExportFormat>('excel')
   const [datePreset, setDatePreset] = useState<DatePreset>(pagePreset)
-  const [customRange, setCustomRange] = useState<ExportDateRange | null>(null)
+  const [customRange, setCustomRange] = useState<ExportDateRange | null>(() =>
+    pagePreset === 'custom' && customStartDate && customEndDate
+      ? { start: customStartDate, end: customEndDate } : null,
+  )
   const [pendingStart, setPendingStart] = useState<Date>()
-  const [selectedAccountIds, setSelectedAccountIds] = useState<string[]>(pageAccountIds)
+  const [selectedAccountIds, setSelectedAccountIds] = useState<string[]>(accountIds)
   const [selectedTemplate, setSelectedTemplate] = useState<TemplateType>('corporate')
   const [isExporting, setIsExporting] = useState(false)
   const [calendarOpen, setCalendarOpen] = useState(false)
@@ -173,19 +178,6 @@ export function ExportModal({ open, onOpenChange }: ExportModalProps) {
     queryFn: () => accountsApi.list(),
     enabled: open,
   })
-
-  useEffect(() => {
-    setDatePreset(pagePreset)
-    setCustomRange(pagePreset === 'custom' && customStartDate && customEndDate
-      ? { start: customStartDate, end: customEndDate } : null)
-    setPendingStart(undefined)
-    setSelectedAccountIds(pageAccountIds)
-  }, [pagePreset, customStartDate, customEndDate, pageAccountIds])
-
-  // Keep the export language aligned with the UI language each time the modal opens.
-  useEffect(() => {
-    if (open) setLanguage(uiLanguage)
-  }, [open, uiLanguage])
 
   const toggleReportType = (type: ReportType) => {
     setReportTypes((prev) => {
