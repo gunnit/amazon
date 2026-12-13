@@ -411,3 +411,49 @@ async def test_deferred_report_rechecks_profile_and_limits_repeat_throttles(acco
             await resume(sessions, first, client)
         assert len(client.calls) == 4  # original submission plus three delayed attempts
         assert first not in await list_pending_advertising_account_ids(db)
+
+
+async def test_daily_throttle_does_not_sleep_in_the_transaction(accounts, monkeypatch):
+    from unittest.mock import Mock
+    import httpx
+    from app.core.amazon import advertising_client
+    from app.models.advertising import AdvertisingReportRetry as Retry
+
+    sessions, (first, _) = accounts
+    client = advertising_client.AdvertisingAPIClient("client", "secret", "refresh", "IT")
+    monkeypatch.setattr(client, "_ensure_access_token", lambda: "test")
+    request = Mock(return_value=httpx.Response(429, headers={"Retry-After": "2400"}))
+    monkeypatch.setattr(client._client, "request", request)
+    sleep = Mock()
+    monkeypatch.setattr(advertising_client.time, "sleep", sleep)
+    try:
+        end = date.today()
+        await submit(sessions, first, client, end - timedelta(days=30), end)
+        sleep.assert_not_called()
+        assert request.call_count == 1
+        async with sessions() as db:
+            retry = await db.scalar(select(Retry).where(Retry.account_id == first))
+            assert retry.retry_at > datetime.now(timezone.utc) + timedelta(minutes=38)
+    finally:
+        client.close()
+
+
+async def test_locked_deferred_format_does_not_block_completed_report_download(accounts, monkeypatch):
+    from app.models.advertising import AdvertisingReportRetry as Retry
+
+    sessions, (first, _) = accounts
+    day = date.today()
+    client = ThrottledReports(1)
+    await submit(sessions, first, client, day - timedelta(days=30), day, report_type="sb_campaigns")
+    await submit(sessions, first, client, day, day)
+    client.payloads[client.requests[0]] = [campaign_row(day, 5)]
+    async with sessions() as db:
+        await db.execute(update(Retry).where(Retry.account_id == first).values(retry_at=datetime.now(timezone.utc)))
+        await db.commit()
+    error = Exception("locked")
+    error.sqlstate = "55P03"
+    locked = AsyncMock(side_effect=DBAPIError(None, None, error))
+    monkeypatch.setattr(DataExtractionService, "_request_advertising_receipt", locked)
+    assert await resume(sessions, first, client) == 1
+    locked.assert_awaited_once()
+    assert await costs(sessions, first) == {day: 5}

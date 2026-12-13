@@ -607,7 +607,11 @@ class AdvertisingAPIClient:
 
     @with_throttle_retry(max_retries=3, base_delay=2.0)
     def request_report(self, profile_id: str, report_type: str | dict[str, Any], date_range: Any) -> str:
-        """Request an asynchronous report and return the report id."""
+        """Request a report with inline throttle retries for callers without a retry queue."""
+        return self.request_report_once(profile_id, report_type, date_range)
+
+    def request_report_once(self, profile_id: str, report_type: str | dict[str, Any], date_range: Any) -> str:
+        """Submit once so a durable caller can defer a throttle without holding locks."""
         start_date, end_date = self._normalize_date_range(date_range)
         config = self._resolve_report_config(report_type)
 

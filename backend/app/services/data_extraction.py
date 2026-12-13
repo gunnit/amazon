@@ -2512,13 +2512,16 @@ class DataExtractionService:
                 if not active or end_date < now.date() - timedelta(days=1):
                     return None
             requested_at = datetime.now(timezone.utc)
+            daily = (end_date == now.date() and (end_date - start_date).days == ADS_REPORT_MAX_WINDOW_DAYS - 1)
+            submit = client.request_report
+            if daily or retry_only:
+                submit = getattr(client, "request_report_once", submit)
             try:
-                report_id = client.request_report(profile_id=profile_id, report_type=report_type,
-                                                  date_range=(start_date, end_date))
+                report_id = await asyncio.to_thread(
+                    submit, profile_id=profile_id, report_type=report_type, date_range=(start_date, end_date),
+                )
             except (AmazonAPIError, httpx.HTTPError) as exc:
                 throttled = getattr(exc, "error_code", None) == "THROTTLED"
-                daily = (end_date == now.date() and
-                         (end_date - start_date).days == ADS_REPORT_MAX_WINDOW_DAYS - 1)
                 if not retry_only and not (daily and throttled):
                     raise
                 # A 429 has no provider ID to poll. Commit this retry in the
@@ -2680,9 +2683,16 @@ class DataExtractionService:
                 Retry.account_id == account.id, Retry.profile_id == profile_id, Retry.retry_at <= func.now(),
             ).order_by(Retry.retry_at, Retry.report_type).limit(min(limit, 2)))).all()
             for item in deferred:
-                await self._request_advertising_receipt(
-                    client, profile_id, account, item.report_type, item.start_date, item.end_date, retry_only=True,
-                )
+                try:
+                    await self._request_advertising_receipt(
+                        client, profile_id, account, item.report_type, item.start_date, item.end_date, retry_only=True,
+                    )
+                except DBAPIError as exc:
+                    if exc.connection_invalidated or getattr(exc.orig, "sqlstate", None) != "55P03":
+                        raise
+                    # The independent journal rolled back. Leave the format due
+                    # and continue collecting IDs already accepted by Amazon.
+                    logger.warning("Deferred Ads submission still locked for account %s", account.id)
             pending = (await self.db.scalars(select(Receipt).where(
                 Receipt.account_id == account.id, Receipt.profile_id == profile_id, Receipt.status == "pending",
             ).order_by(Receipt.last_checked_at.asc().nulls_first(), Receipt.requested_at, Receipt.id)
