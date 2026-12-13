@@ -149,6 +149,14 @@ def _month_windows(start_date: date, end_date: date) -> List[tuple]:
     return windows
 
 
+def _valid_sales_asin(value):
+    """Keep the daily total key reserved and reject unusable IDs before any writes."""
+    return (
+        isinstance(value, str) and 0 < len(value) <= 20 and value != DAILY_TOTAL_ASIN
+        and "\x00" not in value and not any(ch.isspace() for ch in value)
+    )
+
+
 def _vendor_day_rows(aggregates, asin_rows, start, end, currency, *, shipped):
     """Accept only dated, single-currency ASIN detail that matches Amazon's day total."""
     money_fields = ("shippedRevenue", "shippedCogs") if shipped else ("orderedRevenue",)
@@ -176,7 +184,7 @@ def _vendor_day_rows(aggregates, asin_rows, start, end, currency, *, shipped):
                 if by_asin:
                     asin = row["asin"]
                     day_items = items.setdefault(day, {})
-                    if not asin or asin in day_items:
+                    if not _valid_sales_asin(asin) or asin in day_items:
                         raise ValueError
                     day_items[asin] = (row, metrics)
                 else:
@@ -813,7 +821,7 @@ class DataExtractionService:
                 asin = entry["childAsin"]
                 sales = entry["salesByAsin"]
                 money = sales["orderedProductSales"]
-                if (not asin or asin == DAILY_TOTAL_ASIN or asin in seen or
+                if (not _valid_sales_asin(asin) or asin in seen or
                         money["currencyCode"] != currency or type(sales["unitsOrdered"]) is not int or
                         type(sales["totalOrderItems"]) is not int):
                     raise ValueError
@@ -845,7 +853,7 @@ class DataExtractionService:
                 sales = row["salesByAsin"]
                 revenue = Decimal(str(sales["orderedProductSales"]["amount"]))
                 units, orders = sales["unitsOrdered"], sales["totalOrderItems"]
-                if (not asin or asin == DAILY_TOTAL_ASIN or asin in metrics or not revenue.is_finite()
+                if (not _valid_sales_asin(asin) or asin in metrics or not revenue.is_finite()
                         or type(units) is not int or type(orders) is not int):
                     raise ValueError
                 metrics[asin] = {"units": units, "revenue": str(revenue), "orders": orders,

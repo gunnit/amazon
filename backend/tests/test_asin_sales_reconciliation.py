@@ -145,6 +145,22 @@ async def test_single_day_window_writes_per_asin_rows(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("bad_asin", ["  ", " ABC", "A\x00B", "X" * 21, 42, DAILY_TOTAL_ASIN])
+async def test_invalid_seller_child_does_not_replace_daily_or_period_evidence(bad_asin):
+    from datetime import datetime, timezone
+
+    report = _report()
+    report["by_asin"][0]["childAsin"] = bad_asin
+    service = DataExtractionService(FakeDb())
+    first, last = date(2026, 7, 1), date(2026, 7, 2)
+    assert not await service.store_seller_asin_period(uuid4(), first, last, datetime.now(timezone.utc), report)
+    report["by_date"] = [dict(report["by_date"][-1], salesByDate=report["by_asin"][0]["salesByAsin"])]
+    with pytest.raises(AmazonAPIError, match="Incomplete child-ASIN"):
+        service._check_seller_day(report, last)
+    assert not service.db.executed
+
+
+@pytest.mark.asyncio
 @pytest.mark.usefixtures("immediate_vendor_documents")
 async def test_vendor_asin_day_missing_from_sourcing_is_shipped_zero(monkeypatch):
     """Per-ASIN shipped sums must equal the sentinel shipped total: an ASIN-day

@@ -145,6 +145,70 @@ async def test_legacy_backdated_marker_is_not_proof_and_is_retried_first(scope, 
     assert refresh.await_args.args[-2:] == (day, day)
 
 
+async def test_failed_seller_correction_gives_next_refresh_to_another_day(scope, monkeypatch):
+    db, account, factory = scope
+    revised = date.today() - timedelta(days=7)
+    newer = revised + timedelta(days=1)
+    db.add_all([
+        SalesData(account_id=account.id, date=revised, asin=DAILY_TOTAL_ASIN, units_ordered=5,
+                  asin_report_at=datetime.now(timezone.utc) - timedelta(days=3),
+                  asin_revision_at=datetime.now(timezone.utc) - timedelta(hours=2)),
+        SalesData(account_id=account.id, date=revised, asin="B0PREVIOUS", units_ordered=3),
+        SalesData(account_id=account.id, date=newer, asin=DAILY_TOTAL_ASIN, units_ordered=1),
+    ])
+    await db.commit()
+    requests = []
+
+    def report(start, end):
+        requests.append((start, end))
+        if start != end:
+            return {"by_date": [], "by_asin": []}
+        if start == revised:
+            return _report(revised, 5, child=False)
+        return _report(newer, 1)
+
+    monkeypatch.setattr(DataExtractionService, "_create_sp_api_client",
+                        lambda *_: SimpleNamespace(get_sales_report=report))
+    for _ in range(3):
+        await _refresh_recent_seller_sales(account.id, factory)
+    assert len(requests) == 6  # one rolling request plus one daily request per pass
+    assert [first for first, last in requests if first == last] == [revised, newer, revised]
+    assert await db.scalar(select(SalesData.units_ordered).where(
+        SalesData.account_id == account.id, SalesData.date == revised, SalesData.asin == "B0PREVIOUS",
+    )) == 3
+    assert list(await db.scalars(select(SalesData.date).where(
+        SalesData.account_id == account.id, SalesData.asin == DAILY_TOTAL_ASIN, current_seller_day(SalesData),
+    ))) == [newer]
+
+
+@pytest.mark.parametrize("bad_asin", [DAILY_TOTAL_ASIN, " B0INVALID ", 123, "X" * 21])
+async def test_invalid_vendor_child_cannot_replace_stored_daily_total(scope, bad_asin):
+    db, account, _ = scope
+    account.account_type = AccountType.VENDOR
+    day = date.today() - timedelta(days=9)
+    db.add_all([
+        SalesData(account_id=account.id, date=day, asin=asin, shipped_units=7, shipped_revenue=70)
+        for asin in [DAILY_TOTAL_ASIN, "B0PREVIOUS"]
+    ])
+    await db.commit()
+
+    def row(units):
+        return {"startDate": str(day), "endDate": str(day), "shippedUnits": units,
+                "shippedRevenue": {"amount": 10 * units, "currencyCode": "EUR"},
+                "shippedCogs": {"amount": 4 * units, "currencyCode": "EUR"}}
+
+    document = {"salesAggregate": [row(3)],
+                "salesByAsin": [dict(row(1), asin=bad_asin), dict(row(2), asin="B0OTHER")]}
+    service = DataExtractionService(db)
+    assert await service._store_vendor_sales_documents(
+        account, day, day, {"SOURCING": (None, document, None)}, True,
+    ) == (0, False)
+    rows = (await db.execute(select(SalesData.asin, SalesData.shipped_units).where(
+        SalesData.account_id == account.id, SalesData.date == day
+    ))).all()
+    assert dict(rows) == {DAILY_TOTAL_ASIN: 7, "B0PREVIOUS": 7}
+
+
 async def test_vendor_repairs_missing_shipments_not_zero_or_pending_and_retries_after_cooldown(scope, monkeypatch):
     db, account, factory = scope
     account.account_type = AccountType.VENDOR
