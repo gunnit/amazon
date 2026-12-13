@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 from calendar import monthrange
+from collections import OrderedDict
 from datetime import date, datetime, timedelta, timezone
 import logging
 import threading
@@ -54,7 +55,8 @@ _SCHEDULED_SYNC_LOCK = threading.Lock()
 # day should yield to other candidates for up to twelve hours. This
 # only changes ordering in the scheduler process and never edits report evidence.
 _SELLER_CHILD_RETRY_SECONDS = 12 * 60 * 60
-_seller_child_retry_after: dict[tuple[UUID, date], float] = {}
+_SELLER_CHILD_RETRY_LIMIT = 1024
+_seller_child_retry_after: OrderedDict[tuple[UUID, date], float] = OrderedDict()
 
 # Orders API has its own quota, so the hourly orders refresh only needs to
 # guard against overlapping with itself, not with the report-based syncs.
@@ -559,6 +561,22 @@ async def list_active_seller_account_ids(db: AsyncSession) -> List[UUID]:
     return [row[0] for row in result.all()]
 
 
+def _remember_failed_seller_day(account_id: UUID, day: date) -> None:
+    key = account_id, day
+    _seller_child_retry_after[key] = time.monotonic() + _SELLER_CHILD_RETRY_SECONDS
+    _seller_child_retry_after.move_to_end(key)
+    if len(_seller_child_retry_after) > _SELLER_CHILD_RETRY_LIMIT:
+        _seller_child_retry_after.popitem(last=False)
+
+
+def _recent_seller_failures(account_id: UUID) -> list[date]:
+    # Entries are in expiry order, including days that have failed again.
+    now = time.monotonic()
+    while _seller_child_retry_after and next(iter(_seller_child_retry_after.values())) <= now:
+        _seller_child_retry_after.popitem(last=False)
+    return [day for aid, day in _seller_child_retry_after if aid == account_id]
+
+
 async def _refresh_recent_seller_sales(account_id: UUID, session_factory) -> int:
     """Refresh the rolling seller Sales & Traffic window without a full account sync."""
     async with session_factory() as db:
@@ -582,11 +600,7 @@ async def _refresh_recent_seller_sales(account_id: UUID, session_factory) -> int
             from app.services.seller_product_reports import current_seller_day
             settled = date.today() - timedelta(days=SALES_GAP_PUBLISH_LAG_DAYS)
             revised = SalesData.asin_report_at.is_not(None) & ~current_seller_day(SalesData)
-            now = time.monotonic()
-            for key, retry_after in list(_seller_child_retry_after.items()):
-                if retry_after <= now:
-                    _seller_child_retry_after.pop(key, None)
-            recent_failures = [day for aid, day in _seller_child_retry_after if aid == account.id]
+            recent_failures = _recent_seller_failures(account_id)
             priority = [revised.desc(), SalesData.date.desc()]
             if recent_failures:
                 # Retry immediately if there is no other day to reconcile.
@@ -604,7 +618,7 @@ async def _refresh_recent_seller_sales(account_id: UUID, session_factory) -> int
                     _seller_child_retry_after.pop((account_id, day), None)
                 except Exception:
                     await db.rollback()
-                    _seller_child_retry_after[account_id, day] = time.monotonic() + _SELLER_CHILD_RETRY_SECONDS
+                    _remember_failed_seller_day(account_id, day)
                     logger.exception("Seller child-ASIN refresh failed for %s on %s", account_name, day)
             logger.info(
                 "Recent seller sales refresh completed for %s: %d records",

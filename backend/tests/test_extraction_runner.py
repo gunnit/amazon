@@ -53,6 +53,33 @@ from app.models.amazon_account import AccountType  # noqa: E402
 from app.services import extraction_runner  # noqa: E402
 
 
+def test_seller_retry_priority_is_bounded_per_process_and_expires(monkeypatch):
+    from collections import OrderedDict
+    from types import SimpleNamespace
+    from uuid import uuid4
+
+    clock = 0
+    monkeypatch.setattr(extraction_runner, "time", SimpleNamespace(monotonic=lambda: clock))
+    monkeypatch.setattr(extraction_runner, "_seller_child_retry_after", OrderedDict())
+    monkeypatch.setattr(extraction_runner, "_SELLER_CHILD_RETRY_LIMIT", 2)
+    first, second = uuid4(), uuid4()
+    older, newer = date(2026, 12, 1), date(2026, 12, 2)
+    remember = extraction_runner._remember_failed_seller_day
+    recent = extraction_runner._recent_seller_failures
+    remember(first, older)
+    remember(second, older)
+    clock = 10
+    remember(first, older)
+    remember(first, newer)
+    assert recent(first) == [older, newer]
+    assert recent(second) == []
+    clock = extraction_runner._SELLER_CHILD_RETRY_SECONDS
+    assert recent(first) == [older, newer]
+    clock += 10
+    assert recent(first) == []
+    assert not extraction_runner._seller_child_retry_after
+
+
 class _ExpiringAccount:
     """Stands in for an ORM row: after a rollback, reading an attribute would
     lazy-load from inside a sync context and raise MissingGreenlet."""
