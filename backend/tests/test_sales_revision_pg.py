@@ -209,6 +209,57 @@ async def test_invalid_vendor_child_cannot_replace_stored_daily_total(scope, bad
     assert dict(rows) == {DAILY_TOTAL_ASIN: 7, "B0PREVIOUS": 7}
 
 
+async def test_vendor_backfill_stops_at_marketplace_rejection_and_flags_remaining_windows(scope, monkeypatch):
+    from app.services import data_extraction
+
+    db, account, _ = scope
+    account.account_type = AccountType.VENDOR
+    await db.commit()
+    service = DataExtractionService(db)
+    service._create_sp_api_client = lambda *_: object()
+    service._load_vendor_sales_document = AsyncMock(side_effect=AmazonAPIError(
+        "Wrong marketplace", error_code=data_extraction.VENDOR_MARKETPLACE_MISMATCH,
+    ))
+    sleep = AsyncMock()
+    monkeypatch.setattr(data_extraction.asyncio, "sleep", sleep)
+    start = date(2026, 1, 1)
+    assert await service.backfill_vendor_sales_data(
+        account, start_date=start, end_date=start + timedelta(days=45),
+    ) == 0
+    assert service.backfill_windows_skipped == 4
+    assert service._load_vendor_sales_document.await_count == 1
+    sleep.assert_not_awaited()
+
+
+async def test_vendor_partial_backfill_counts_unique_written_rows_across_retries(scope, monkeypatch):
+    from app.services import data_extraction
+
+    db, account, _ = scope
+    account.account_type = AccountType.VENDOR
+    await db.commit()
+    service = DataExtractionService(db)
+    service._create_sp_api_client = lambda *_: object()
+    monkeypatch.setattr(data_extraction.asyncio, "sleep", AsyncMock())
+    start = date(2026, 1, 1)
+
+    def report(day, asin, units):
+        row = {"startDate": str(day), "endDate": str(day), "orderedUnits": units,
+               "orderedRevenue": {"amount": 10 * units, "currencyCode": "EUR"}}
+        return None, {"salesAggregate": [row], "salesByAsin": [dict(row, asin=asin)]}, None
+
+    service._load_vendor_sales_document = AsyncMock(side_effect=[
+        report(start, "A", 3), AmazonAPIError("Still processing", error_code="VENDOR_REPORT_PENDING"),
+        report(start, "B", 2), AmazonAPIError("Still processing", error_code="VENDOR_REPORT_PENDING"),
+    ])
+    count = await service.backfill_vendor_sales_data(account, start_date=start, end_date=start)
+    assert service.backfill_windows_skipped == 1
+    assert count == 3  # sentinel was written twice
+    rows = (await db.execute(select(SalesData.asin, SalesData.units_ordered).where(
+        SalesData.account_id == account.id, SalesData.date == start,
+    ))).all()
+    assert dict(rows) == {DAILY_TOTAL_ASIN: 2, "A": 0, "B": 2}
+
+
 async def test_vendor_repairs_missing_shipments_not_zero_or_pending_and_retries_after_cooldown(scope, monkeypatch):
     db, account, factory = scope
     account.account_type = AccountType.VENDOR

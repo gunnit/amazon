@@ -1031,6 +1031,7 @@ class DataExtractionService:
         end_date: Optional[date] = None,
         *,
         wait_for_reports: bool | None = None,
+        counted_rows: set[tuple[date, str]] | None = None,
     ) -> int:
         """Sync vendor sales from the SP-API Vendor Sales report.
 
@@ -1088,7 +1089,9 @@ class DataExtractionService:
                     self.vendor_sales_windows_pending += 1
                 elif exc.error_code == "VENDOR_MARKETPLACE_MISMATCH":
                     self.vendor_sales_marketplace_mismatch = True
-            amount, complete = await self._store_vendor_sales_documents(account, window_start, window_end, documents, sourcing_only)
+            amount, complete = await self._store_vendor_sales_documents(
+                account, window_start, window_end, documents, sourcing_only, counted_rows=counted_rows,
+            )
             count += amount
             if not complete:
                 self.vendor_sales_months_skipped += 1
@@ -1096,7 +1099,8 @@ class DataExtractionService:
                 break
         return count
 
-    async def _store_vendor_sales_documents(self, account, window_start, window_end, documents, sourcing_only):
+    async def _store_vendor_sales_documents(self, account, window_start, window_end, documents, sourcing_only,
+                                            *, counted_rows=None):
         from app.models.vendor_sales_report import RETURN_EVIDENCE_STATUS, RETURN_REPLAY_STATUS
         from app.services.catalog_service import _CURRENCY_BY_MARKETPLACE
         from app.services.vendor_sales_receipts import VendorSalesReceipts
@@ -1166,7 +1170,12 @@ class DataExtractionService:
                     "shipped_revenue": Decimal(str(shipment.get("shippedRevenue", {}).get("amount", 0))) if day_shipments else None,
                     "shipped_cogs": Decimal(str(shipment.get("shippedCogs", {}).get("amount", 0))) if day_shipments else None,
                 })
-                count += 1
+                # Missing views can arrive on a later attempt. Always apply
+                # corrections, but count a date/ASIN only once per backfill.
+                if counted_rows is None or (day, asin) not in counted_rows:
+                    count += 1
+                    if counted_rows is not None:
+                        counted_rows.add((day, asin))
             if day_orders and not day_shipments:
                 # A newly ordered ASIN absent from a previously stored
                 # shipment day must not inflate that day's shipped totals.
@@ -1238,13 +1247,14 @@ class DataExtractionService:
         skipped so one bad window does not abort the whole backfill."""
         # Clamp to settled data before windowing so the trailing window never
         # covers only unsettled days.
+        self.backfill_windows_skipped = 0
         end_date = min(end_date, date.today() - timedelta(days=VENDOR_REPORT_LAG_DAYS))
         if start_date > end_date:
             return 0
         windows = _day_windows(start_date, end_date)
         total = 0
-        self.backfill_windows_skipped = 0
         for index, (window_start, window_end) in enumerate(windows):
+            counted_rows = set()  # windows never overlap, retain only the current 15 days
             if index > 0:
                 # Pause between windows so a long historical backfill does not
                 # hammer Amazon's report API and trigger throttling.
@@ -1252,22 +1262,24 @@ class DataExtractionService:
             for attempt in range(1, VENDOR_BACKFILL_MAX_WINDOW_ATTEMPTS + 1):
                 count = await self.sync_vendor_sales_data(
                     account, organization, window_start, window_end,
+                    counted_rows=counted_rows,
                 )
                 await self.db.commit()
-                # sync_vendor_sales_data swallows per-window report errors and
-                # reports them via the skip counter; with exactly one window per
-                # call, a nonzero counter means this window yielded nothing.
-                window_skipped = self.vendor_sales_months_skipped > 0
-                if not window_skipped:
-                    total += count
+                total += count
+                if self.vendor_sales_marketplace_mismatch:
+                    # The same rejected grant applies to every remaining date.
+                    self.backfill_windows_skipped += len(windows) - index
+                    logger.warning("Vendor backfill stopped after marketplace rejection for %s", account.id)
+                    return total
+                if not self.vendor_sales_months_skipped:
                     logger.info(
                         "Backfilled vendor sales for %s %s..%s: %d records",
-                        account.account_name, window_start, window_end, count,
+                        account.account_name, window_start, window_end, len(counted_rows),
                     )
                     break
                 if attempt < VENDOR_BACKFILL_MAX_WINDOW_ATTEMPTS:
                     logger.warning(
-                        "Vendor backfill window %s..%s yielded no data for %s; "
+                        "Vendor backfill window %s..%s incomplete for %s; "
                         "cooling down %.0fs before attempt %d/%d",
                         window_start, window_end, account.account_name,
                         VENDOR_BACKFILL_THROTTLE_COOLDOWN_SECONDS,
