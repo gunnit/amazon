@@ -371,6 +371,7 @@ class ScheduledReportArtifactService:
                     bool((schedule.parameters or {}).get("low_stock_only", False)),
                     lang,
                     bool((schedule.parameters or {}).get("include_comparison", True)),
+                    as_of=run.period_end,
                 )
             else:
                 collected = await self.export_service._collect_advertising_data(

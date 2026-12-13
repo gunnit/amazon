@@ -153,6 +153,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "note_revenue_source": "The Source column identifies the Amazon report or provisional order data for each row.",
         "data_source": "Source",
         "account_days_unit": "reported / expected account-days",
+        "snapshot_accounts_unit": "accounts with stock reports / selected accounts",
         "daily_report": "Amazon daily account report",
         "product_estimate": "Product estimate (daily account report unavailable)",
         "unreported": "No daily report",
@@ -284,6 +285,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "note_revenue_source": "La colonna Fonte indica il report Amazon o i dati provvisori degli ordini per ogni riga.",
         "data_source": "Fonte",
         "account_days_unit": "giorni-account pubblicati / previsti",
+        "snapshot_accounts_unit": "account con dati di inventario / account selezionati",
         "daily_report": "Report giornaliero account Amazon",
         "product_estimate": "Stima per prodotto (report giornaliero account assente)",
         "unreported": "Nessun report giornaliero",
@@ -435,9 +437,9 @@ class ExportService:
         lang: Language = "en"
         renderer = ExcelTemplateRenderer(TEMPLATES["corporate"])
 
-        query = select(AmazonAccount).order_by(AmazonAccount.account_name)
-        if account_ids:
-            query = query.where(AmazonAccount.id.in_(account_ids))
+        # This legacy entry point only receives an already-scoped list. An
+        # empty scope must never remove the account constraint.
+        query = select(AmazonAccount).where(AmazonAccount.id.in_(account_ids)).order_by(AmazonAccount.account_name)
         result = await self.db.execute(query)
         accounts = result.scalars().all()
 
@@ -456,7 +458,7 @@ class ExportService:
             if report_type == "sales":
                 collected = await self._collect_sales_data(accounts, start_date, end_date, "day", lang, True)
             elif report_type == "inventory":
-                collected = await self._collect_inventory_data(accounts, False, lang, True)
+                collected = await self._collect_inventory_data(accounts, False, lang, True, as_of=end_date)
             else:
                 collected = await self._collect_advertising_data(accounts, start_date, end_date, lang, True)
 
@@ -509,7 +511,7 @@ class ExportService:
         if report_type == "sales":
             files = await self._build_sales_package(accounts, start_date, end_date, group_by, lang, include_comparison)
         elif report_type == "inventory":
-            files = await self._build_inventory_package(accounts, low_stock_only, lang, include_comparison)
+            files = await self._build_inventory_package(accounts, low_stock_only, lang, include_comparison, end_date)
         else:
             files = await self._build_advertising_package(accounts, start_date, end_date, lang, include_comparison)
 
@@ -544,7 +546,7 @@ class ExportService:
             if report_type == "sales":
                 files = await self._build_sales_package(accounts, start_date, end_date, group_by, lang, include_comparison)
             elif report_type == "inventory":
-                files = await self._build_inventory_package(accounts, low_stock_only, lang, include_comparison)
+                files = await self._build_inventory_package(accounts, low_stock_only, lang, include_comparison, end_date)
             else:
                 files = await self._build_advertising_package(accounts, start_date, end_date, lang, include_comparison)
             # Single-section downloads retain their original file names.
@@ -593,7 +595,9 @@ class ExportService:
             if report_type == "sales":
                 collected = await self._collect_sales_data(accounts, start_date, end_date, group_by, lang, include_comparison)
             elif report_type == "inventory":
-                collected = await self._collect_inventory_data(accounts, low_stock_only, lang, include_comparison)
+                collected = await self._collect_inventory_data(
+                    accounts, low_stock_only, lang, include_comparison, as_of=end_date,
+                )
             else:
                 collected = await self._collect_advertising_data(accounts, start_date, end_date, lang, include_comparison)
 
@@ -810,16 +814,31 @@ class ExportService:
         low_stock_only: bool,
         lang: Language,
         include_comparison: bool,
+        *,
+        as_of: Optional[date] = None,
     ) -> dict[str, Any]:
         """Collect all inventory data for export rendering."""
         account_ids = self._account_ids(accounts)
-        current_rows = await self._inventory_snapshot_rows(account_ids, None, lang)
-        previous_rows = await self._inventory_snapshot_rows(account_ids, None, lang, previous=True) if include_comparison else []
-        current_snapshot = self._inventory_snapshot_dates(current_rows)
-        previous_snapshot = self._inventory_snapshot_dates(previous_rows)
+        current_rows = await self._inventory_snapshot_rows(account_ids, None, lang, as_of=as_of)
+        previous_rows = await self._inventory_snapshot_rows(
+            account_ids, None, lang, as_of=as_of, previous=True,
+        ) if include_comparison else []
+        current_snapshot = self._inventory_snapshot_dates(accounts, current_rows)
+        previous_snapshot = self._inventory_snapshot_dates(accounts, previous_rows)
+        expected = set(account_ids)
+        current_accounts = {row["account_id"] for row in current_rows}
+        previous_accounts = {row["account_id"] for row in previous_rows}
 
         current_metrics = self._inventory_metrics(current_rows, low_stock_only)
-        previous_metrics = self._inventory_metrics(previous_rows, low_stock_only) if previous_rows else None
+        if current_accounts != expected:
+            for key in ("total_available", "total_inbound", "reserved_quantity"):
+                current_metrics[key] = None
+        # Comparing a subset against the full scope would manufacture growth.
+        previous_metrics = (
+            self._inventory_metrics(previous_rows, low_stock_only)
+            if previous_rows and previous_accounts == current_accounts == expected
+            else None
+        )
         low_stock_rows = self._low_stock_rows(current_rows)
         snapshot_rows = low_stock_rows if low_stock_only else current_rows
 
@@ -828,6 +847,12 @@ class ExportService:
             self._metric_row(lang, "metadata", "generated_at", datetime.utcnow()),
             self._metric_row(lang, "metadata", "account_name", self._accounts_label(accounts, lang)),
             self._metric_row(lang, "metadata", "snapshot_date", current_snapshot or ""),
+            self._metric_row(
+                lang, "metadata", "report_coverage",
+                f"{len(current_accounts)}/{len(expected)}",
+                f"{len(previous_accounts)}/{len(expected)}" if include_comparison else "",
+                unit_key="snapshot_accounts_unit",
+            ),
             self._metric_row(lang, "metadata", "report_scope", self._text(lang, "low_stock_only_on" if low_stock_only else "low_stock_only_off")),
         ]
 
@@ -1061,9 +1086,10 @@ class ExportService:
         low_stock_only: bool,
         lang: Language,
         include_comparison: bool,
+        end_date: date,
     ) -> list[tuple[str, bytes]]:
         """Build the inventory report ZIP contents."""
-        data = await self._collect_inventory_data(accounts, low_stock_only, lang, include_comparison)
+        data = await self._collect_inventory_data(accounts, low_stock_only, lang, include_comparison, as_of=end_date)
         files = [("00_summary.csv", self._csv_bytes(data["summary_rows"], data["summary_columns"], lang))]
         for filename, sheet in zip(("01_inventory_snapshot.csv", "02_low_stock.csv"), data["sheets"], strict=True):
             files.append((filename, self._csv_bytes(sheet["rows"], sheet["columns"], lang)))
@@ -1532,8 +1558,9 @@ class ExportService:
         return (await self.db.execute(query)).scalar()
 
     @staticmethod
-    def _inventory_snapshot_dates(rows):
-        return ", ".join(sorted({row["snapshot_date"].isoformat() for row in rows}))
+    def _inventory_snapshot_dates(accounts, rows):
+        dates = {row["account_id"]: row["snapshot_date"].isoformat() for row in rows}
+        return ", ".join(f"{account.account_name} ({dates.get(account.id, '—')})" for account in accounts)
 
     async def _inventory_snapshot_rows(
         self,
@@ -1541,9 +1568,10 @@ class ExportService:
         snapshot_date: Optional[date],
         lang: Language,
         *,
+        as_of: Optional[date] = None,
         previous: bool = False,
     ) -> list[dict[str, Any]]:
-        """Build enriched inventory rows for a specific snapshot."""
+        """Return the exact snapshot requested or the latest per account as of the cutoff."""
         if not account_ids:
             return []
 
@@ -1551,6 +1579,7 @@ class ExportService:
         query = (
             select(
                 InventoryData.snapshot_date.label("snapshot_date"),
+                InventoryData.account_id,
                 AmazonAccount.account_name.label("account_name"),
                 AmazonAccount.account_type,
                 InventoryData.asin.label("asin"),
@@ -1580,7 +1609,7 @@ class ExportService:
         )
 
         if snapshot_date is None:
-            latest = latest_inventory_dates(account_ids, previous=previous)
+            latest = latest_inventory_dates(account_ids, as_of=as_of, previous=previous)
             query = query.join(latest, and_(latest.c.account_id == InventoryData.account_id,
                                             latest.c.snapshot_date == InventoryData.snapshot_date))
         else:
@@ -1594,6 +1623,7 @@ class ExportService:
             output.append(
                 {
                     "snapshot_date": row.snapshot_date,
+                    "account_id": row.account_id,
                     "account_name": row.account_name,
                     "asin": row.asin,
                     "sku": row.sku or "",
@@ -1636,7 +1666,7 @@ class ExportService:
         low_stock_rows = self._low_stock_rows(rows)
         exported_rows = len(low_stock_rows) if low_stock_only else len(rows)
         def reported_total(field):
-            return sum(row[field] for row in rows) if all(row[field] is not None for row in rows) else None
+            return sum(row[field] for row in rows) if rows and all(row[field] is not None for row in rows) else None
         return {
             "total_skus": len(rows),
             "exported_rows": exported_rows,

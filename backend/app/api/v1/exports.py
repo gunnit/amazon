@@ -507,6 +507,11 @@ class _PowerPointBuilder:
         return output
 
 
+def _validate_export_period(start_date: date, end_date: date) -> None:
+    if start_date > end_date:
+        raise HTTPException(status_code=422, detail="start_date must be on or before end_date")
+
+
 @router.post("/csv")
 async def export_to_csv_package(
     current_user: CurrentUser,
@@ -522,6 +527,7 @@ async def export_to_csv_package(
     include_comparison: bool = Query(default=True),
 ):
     """Generate a professional CSV ZIP package for the selected report."""
+    _validate_export_period(start_date, end_date)
     export_service = ExportService(db)
     package_bytes, filename = await export_service.generate_csv_package(
         organization_id=organization.id,
@@ -557,6 +563,7 @@ async def export_bundle(
     include_comparison: bool = Query(default=True),
 ):
     """Generate a bundled CSV ZIP package with multiple report types."""
+    _validate_export_period(start_date, end_date)
     valid_types = {"sales", "inventory", "advertising"}
     for rt in report_types:
         if rt not in valid_types:
@@ -601,6 +608,7 @@ async def export_excel_bundle(
     template: str = Query(default="corporate", pattern="^(clean|corporate|executive)$"),
 ):
     """Generate a styled Excel workbook with multiple report types."""
+    _validate_export_period(start_date, end_date)
     valid_types = {"sales", "inventory", "advertising"}
     for rt in report_types:
         if rt not in valid_types:
@@ -642,6 +650,7 @@ async def export_to_excel(
     include_advertising: bool = Query(default=True),
 ):
     """Generate Excel export of data."""
+    _validate_export_period(start_date, end_date)
     from datetime import datetime
     from openpyxl import Workbook
 
@@ -786,7 +795,8 @@ async def export_to_powerpoint(
     """Export only requested sections. Omitted section selection keeps the legacy full deck."""
     from app.services.export_service import format_money_eu, format_int_eu, format_ratio_eu
 
-    if start_date > end_date or report_types == []:
+    _validate_export_period(start_date, end_date)
+    if report_types == []:
         raise HTTPException(status_code=422, detail="Choose a valid period and at least one report type.")
     sections = set(report_types or ("sales", "inventory", "advertising"))
 
@@ -967,48 +977,42 @@ async def export_to_powerpoint(
                     )
 
     if "inventory" in sections:
-        # Inventory — latest snapshot in scope, otherwise an empty-state line.
-        inventory_rows = await export_service._inventory_snapshot_rows(scoped_account_ids, None, language)
-        snapshot_dates = ", ".join(sorted({row["snapshot_date"].isoformat() for row in inventory_rows}))
-        inventory_sorted = sorted((row for row in inventory_rows if row["total_available"] is not None),
-                                  key=lambda row: row["total_available"])[:15]
-        # The snapshot is always the latest one, never the report period, and the
-        # table is the 15 lowest-availability ASINs — say both instead of implying
-        # the period's stock and a complete list.
-        inventory_subtitle = (
-            L(
-                f"Snapshot dates {snapshot_dates} · 15 lowest reported quantities · {scope_label}",
-                f"Date snapshot {snapshot_dates} · 15 quantità disponibili più basse dichiarate · {scope_label}",
+        inventory_rows = await export_service._inventory_snapshot_rows(
+            scoped_account_ids, None, language, as_of=end_date,
+        )
+        inventory_sorted = sorted(
+            (row for row in inventory_rows if row["total_available"] is not None),
+            key=lambda row: row["total_available"],
+        )[:15]
+        # Include the observed date beside each account. Eight rows leave room
+        # for wrapped product names within the slide's printable height.
+        for index in range(0, max(1, len(inventory_sorted)), 8):
+            builder.section_slide(
+                title=L("Inventory", "Inventario"),
+                subtitle=L(
+                    f"Up to 15 lowest quantities as of {end_date} · {scope_label}",
+                    f"Fino a 15 disponibilità più basse al {end_date} · {scope_label}",
+                ),
+                headers=[
+                    "ASIN", "Account", L("Date", "Data"), L("Product", "Prodotto"),
+                    L("Available", "Disponibili"), L("Inbound", "In arrivo"), L("Status", "Stato"),
+                ],
+                rows=[
+                    (
+                        r["asin"], r["account_name"][:20], r["snapshot_date"].isoformat(),
+                        (r["title"] or r["asin"])[:20],
+                        format_int_eu(r["total_available"]),
+                        format_int_eu(r["inbound_total"]) if r["inbound_total"] is not None else "—",
+                        r["stock_status"],
+                    )
+                    for r in inventory_sorted[index:index + 8]
+                ],
+                empty_message=L(
+                    "No reported available stock for the selected scope.",
+                    "Disponibilità non dichiarata per l'ambito selezionato.",
+                ),
+                right_align_from=4,
             )
-            if snapshot_dates
-            else scope_subtitle
-        )
-        builder.section_slide(
-            title=L("Inventory", "Inventario"),
-            subtitle=inventory_subtitle,
-            headers=[
-                L("ASIN", "ASIN"),
-                L("Product", "Prodotto"),
-                L("Available", "Disponibili"),
-                L("Inbound", "In arrivo"),
-                L("Status", "Stato"),
-            ],
-            rows=[
-                (
-                    r["asin"],
-                    (r["title"] or r["asin"])[:36],
-                    format_int_eu(r["total_available"]),
-                    format_int_eu(r["inbound_total"]) if r["inbound_total"] is not None else "—",
-                    r["stock_status"],
-                )
-                for r in inventory_sorted
-            ],
-            empty_message=L(
-                "No reported available stock for the selected scope.",
-                "Disponibilità non dichiarata per l'ambito selezionato.",
-            ),
-            right_align_from=2,
-        )
 
     if "advertising" in sections:
         ads_rollup = await export_service._advertising_rollup_rows(
