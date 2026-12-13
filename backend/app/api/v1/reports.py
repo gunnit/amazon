@@ -608,7 +608,7 @@ async def run_report_schedule_now(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Scheduled report not found")
     run = await service.create_run(schedule)
     await db.commit()
-    enqueue_scheduled_run_processing(str(run.id))
+    await asyncio.to_thread(enqueue_scheduled_run_processing, str(run.id))
     await db.refresh(run)
     return scheduled_report_run_to_response(run)
 
