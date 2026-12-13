@@ -401,6 +401,7 @@ export const reportsApi = {
     snapshot_date?: string
     account_ids?: string[]
     low_stock_only?: boolean
+    limit?: number
   }): Promise<InventoryReportItem[]> => {
     const response = await api.get('/reports/inventory', { params })
     return response.data

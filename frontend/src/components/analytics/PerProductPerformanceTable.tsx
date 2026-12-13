@@ -291,7 +291,7 @@ export function PerProductPerformanceTable({ dateRange, accountIds, enabled }: P
                     {item.total_orders?.toLocaleString() ?? '-'}
                   </TableCell>}
                   <TableCell className="text-right tabular-nums">
-                    {item.ad_spend ? money(item.ad_spend) : '—'}
+                    {money(item.ad_spend)}
                   </TableCell>
                   <TableCell className="text-right tabular-nums">
                     {(item.ad_spend ?? 0) > 0 && item.ad_sales != null && item.ad_sales <= 0 ? (

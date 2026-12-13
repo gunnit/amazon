@@ -29,7 +29,8 @@ import { downloadBlob, formatLocalizedDate } from '@/lib/utils'
 import { useTranslation } from '@/i18n'
 import type { AmazonAccount } from '@/types'
 import type { DateRange } from 'react-day-picker'
-import { getFilterDateRange, type DatePreset } from '@/store/filterStore'
+import { getFilterDateRange, useFilterStore, type DatePreset } from '@/store/filterStore'
+import { QueryError } from '@/components/QueryError'
 
 type ReportType = 'sales' | 'inventory' | 'advertising'
 type TemplateType = 'clean' | 'corporate' | 'executive'
@@ -151,26 +152,35 @@ export function ExportModal({ open, onOpenChange }: ExportModalProps) {
   const { t, language: uiLanguage } = useTranslation()
   const { toast } = useToast()
 
-  // Local state (independent from page filters)
+  // Start with the visible report scope. Overrides in this dialog stay local.
+  const { datePreset: pagePreset, customStartDate, customEndDate, accountIds: pageAccountIds } = useFilterStore()
   const [reportTypes, setReportTypes] = useState<Set<ReportType>>(new Set(['sales', 'inventory']))
   // Export language defaults to the UI language so client documents come out
   // in the language the user is already working in.
   const [language, setLanguage] = useState<'en' | 'it'>(uiLanguage)
   const [exportFormat, setExportFormat] = useState<ExportFormat>('excel')
-  const [datePreset, setDatePreset] = useState<DatePreset>('12m')
+  const [datePreset, setDatePreset] = useState<DatePreset>(pagePreset)
   const [customRange, setCustomRange] = useState<ExportDateRange | null>(null)
   const [pendingStart, setPendingStart] = useState<Date>()
-  const [selectedAccountIds, setSelectedAccountIds] = useState<string[]>([])
+  const [selectedAccountIds, setSelectedAccountIds] = useState<string[]>(pageAccountIds)
   const [selectedTemplate, setSelectedTemplate] = useState<TemplateType>('corporate')
   const [isExporting, setIsExporting] = useState(false)
   const [calendarOpen, setCalendarOpen] = useState(false)
   const [accountsOpen, setAccountsOpen] = useState(false)
 
-  const { data: accounts } = useQuery<AmazonAccount[]>({
+  const { data: accounts, isLoading: accountsLoading, isError: accountsFailed, refetch } = useQuery<AmazonAccount[]>({
     queryKey: ['accounts'],
     queryFn: () => accountsApi.list(),
     enabled: open,
   })
+
+  useEffect(() => {
+    setDatePreset(pagePreset)
+    setCustomRange(pagePreset === 'custom' && customStartDate && customEndDate
+      ? { start: customStartDate, end: customEndDate } : null)
+    setPendingStart(undefined)
+    setSelectedAccountIds(pageAccountIds)
+  }, [pagePreset, customStartDate, customEndDate, pageAccountIds])
 
   // Keep the export language aligned with the UI language each time the modal opens.
   useEffect(() => {
@@ -225,7 +235,9 @@ export function ExportModal({ open, onOpenChange }: ExportModalProps) {
     : getFilterDateRange({
         datePreset, customStartDate: customRange?.start ?? null, customEndDate: customRange?.end ?? null,
       })
-  const canExport = dateRange !== null && reportTypes.size > 0 && !isExporting
+  const missingAccount = !!accounts && selectedAccountIds.some(id => !accounts.some(account => account.id === id))
+  const canExport = dateRange !== null && reportTypes.size > 0 && !isExporting &&
+    !accountsLoading && !accountsFailed && !missingAccount
 
   const handleExport = async () => {
     if (!canExport) return
@@ -443,9 +455,11 @@ export function ExportModal({ open, onOpenChange }: ExportModalProps) {
           {/* Accounts */}
           <div className="space-y-2">
             <label className="text-sm font-medium">{t('export.accounts')}</label>
+            {accountsFailed && <QueryError message={t('accounts.loadFailed')} retry={refetch} />}
+            {missingAccount && <p role="alert" className="text-sm text-destructive">{t('export.accountUnavailable')}</p>}
             <Popover open={accountsOpen} onOpenChange={setAccountsOpen}>
               <PopoverTrigger asChild>
-                <Button variant="outline" className="w-full h-9 justify-between text-sm font-normal">
+                <Button variant="outline" disabled={accountsLoading || accountsFailed} className="w-full h-9 justify-between text-sm font-normal">
                   <span className="flex min-w-0 items-center gap-2">
                     <Building2 className="h-3.5 w-3.5 text-muted-foreground" />
                     <span className="truncate">{accountLabel}</span>

@@ -2,7 +2,7 @@ import { lazy, Suspense, useEffect, useState } from 'react'
 import { Button } from '@/components/ui/button'
 import { useTranslation } from '@/i18n'
 import { Loader2 } from 'lucide-react'
-import { Routes, Route, Navigate } from 'react-router-dom'
+import { Routes, Route, Navigate, useLocation } from 'react-router-dom'
 import { useAuthStore } from '@/store/authStore'
 import { Toaster } from '@/components/ui/toaster'
 import Layout from '@/components/Layout'
@@ -37,6 +37,11 @@ function ProtectedRoute({ children }: { children: React.ReactNode }) {
   }
 
   return <>{children}</>
+}
+
+function LegacyPerformanceLink() {
+  const { search, hash } = useLocation()
+  return <Navigate to={{ pathname: '/performance', search, hash }} replace />
 }
 
 function App() {
@@ -102,8 +107,8 @@ function App() {
             <Route index element={<Dashboard />} />
             <Route path="accounts" element={<Accounts />} />
             <Route path="performance" element={<Performance />} />
-            <Route path="reports" element={<Navigate to="/performance" replace />} />
-            <Route path="analytics" element={<Navigate to="/performance" replace />} />
+            <Route path="reports" element={<LegacyPerformanceLink />} />
+            <Route path="analytics" element={<LegacyPerformanceLink />} />
             <Route path="analytics/product/:asin" element={<ProductAnalytics />} />
             <Route path="advertising" element={<Advertising />} />
             <Route path="advertising/campaigns/:accountId/:campaignId" element={<CampaignDetails />} />
