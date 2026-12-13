@@ -1,7 +1,7 @@
 """Verify durable Amazon Ads report recovery through the real PostgreSQL import path."""
 import asyncio
 import os
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -339,3 +339,75 @@ async def test_late_overlapping_report_fills_only_days_not_already_replaced(acco
     provider.payloads[older] = [row(start, 5), row(middle, 4), row(end, 3)]
     await resume(sessions, account, provider)
     assert await costs(sessions, account, model) == {**expected, start: Decimal("5")}
+
+
+class ThrottledReports(AmazonReports):
+    def __init__(self, failures, code="THROTTLED"):
+        super().__init__()
+        self.failures, self.code, self.calls = failures, code, []
+
+    def request_report(self, profile_id, report_type, date_range):
+        self.calls.append((profile_id, report_type, date_range))
+        if len(self.calls) <= self.failures:
+            exc = AmazonAPIError("No report ID", error_code=self.code)
+            exc.retry_after = 2400
+            raise exc
+        return super().request_report(profile_id, report_type, date_range)
+
+
+async def test_throttled_submission_survives_rollback_and_retries_only_the_missing_format(accounts):
+    from app.services.extraction_runner import list_pending_advertising_account_ids
+    sessions, (first, second) = accounts
+    client = ThrottledReports(1)
+    end = date.today()
+    start = end - timedelta(days=30)
+    await submit(sessions, first, client, start, end, rollback=True)
+    async with sessions() as db:
+        assert not await db.scalar(select(AdvertisingReportRequest).where(AdvertisingReportRequest.account_id == first))
+        assert first not in await list_pending_advertising_account_ids(db)
+        from app.models.advertising import AdvertisingReportRetry as Retry
+        row = await db.scalar(select(Retry).where(Retry.account_id == first))
+        assert row.attempts == 1
+        assert row.retry_at > datetime.now(timezone.utc) + timedelta(minutes=38)
+        row.retry_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+        await db.commit()
+        due = await list_pending_advertising_account_ids(db)
+        assert first in due and second not in due
+    await asyncio.gather(resume(sessions, first, client), resume(sessions, first, client))
+    assert len(client.calls) == 2 and client.calls[0] == client.calls[1]
+    report_id, = client.requests
+    client.payloads[report_id] = [campaign_row(end, 14)]
+    assert await resume(sessions, first, client) == 1
+    assert await costs(sessions, first) == {end: 14}
+    async with sessions() as db:
+        assert first not in await list_pending_advertising_account_ids(db)
+        assert not await db.scalar(select(Retry).where(Retry.account_id == first))
+
+
+async def test_deferred_report_rechecks_profile_and_limits_repeat_throttles(accounts):
+    from app.models.advertising import AdvertisingReportRetry as Retry
+    from app.services.extraction_runner import list_pending_advertising_account_ids
+    sessions, (first, second) = accounts
+    end = date.today()
+    start = end - timedelta(days=30)
+    client = ThrottledReports(10)
+    await submit(sessions, first, client, start, end)
+    await submit(sessions, second, ThrottledReports(1, "ADS_UNAUTHORIZED"), start, end)
+    async with sessions() as db:
+        assert not await db.scalar(select(Retry).where(Retry.account_id == second))
+        a = await db.get(AmazonAccount, first)
+        profile = a.advertising_profile_id
+        a.advertising_profile_id = "changed"
+        await db.execute(update(Retry).where(Retry.account_id == first).values(retry_at=datetime.now(timezone.utc)))
+        await db.commit()
+        assert first not in await list_pending_advertising_account_ids(db)
+        await resume(sessions, first, client)
+        assert len(client.calls) == 1
+        a.advertising_profile_id = profile
+        await db.commit()
+        for _ in range(5):
+            await db.execute(update(Retry).where(Retry.account_id == first).values(retry_at=datetime.now(timezone.utc)))
+            await db.commit()
+            await resume(sessions, first, client)
+        assert len(client.calls) == 4  # original submission plus three delayed attempts
+        assert first not in await list_pending_advertising_account_ids(db)

@@ -1290,7 +1290,7 @@ async def _with_account(account_id: UUID, session_factory, runner) -> int:
 
 async def list_pending_advertising_account_ids(db: AsyncSession) -> List[UUID]:
     from app.config import settings
-    from app.models.advertising import AdvertisingReportRequest
+    from app.models.advertising import AdvertisingReportRequest, AdvertisingReportRetry as Retry
 
     profile = func.coalesce(func.nullif(AmazonAccount.advertising_profile_id, ""), settings.AMAZON_ADS_PROFILE_ID)
     pending = select(AdvertisingReportRequest.id).where(
@@ -1298,10 +1298,13 @@ async def list_pending_advertising_account_ids(db: AsyncSession) -> List[UUID]:
         AdvertisingReportRequest.profile_id == profile,
         AdvertisingReportRequest.status == "pending",
     ).exists()
+    due = select(Retry.account_id).where(
+        Retry.account_id == AmazonAccount.id, Retry.profile_id == profile, Retry.retry_at <= func.now(),
+    ).exists()
     return list(await db.scalars(select(AmazonAccount.id).where(
         AmazonAccount.is_active.is_(True),
         AmazonAccount.advertising_refresh_token_encrypted != "",
-        pending,
+        or_(pending, due),
     )))
 
 

@@ -32,6 +32,21 @@ class AdvertisingReportRequest(Base):
     last_error_code: Mapped[str | None] = mapped_column(String(80))
 
 
+class AdvertisingReportRetry(Base):
+    """Daily Ads submissions throttled before Amazon assigned a report ID."""
+    __tablename__ = "advertising_report_retries"
+
+    account_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("amazon_accounts.id", ondelete="CASCADE"), primary_key=True
+    )
+    profile_id: Mapped[str] = mapped_column(String(100), primary_key=True)
+    report_type: Mapped[str] = mapped_column(String(80), primary_key=True)
+    start_date: Mapped[date] = mapped_column(Date, primary_key=True)
+    end_date: Mapped[date] = mapped_column(Date, primary_key=True)
+    retry_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
 class AdvertisingCampaign(Base):
     """Advertising campaign model."""
     __tablename__ = "advertising_campaigns"

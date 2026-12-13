@@ -2459,8 +2459,10 @@ class DataExtractionService:
         )
         await self.db.execute(stmt)
 
-    async def _request_advertising_receipt(self, client, profile_id, account, report_type, start_date, end_date):
-        from app.models.advertising import AdvertisingReportRequest as Receipt
+    async def _request_advertising_receipt(
+        self, client, profile_id, account, report_type, start_date, end_date, *, retry_only=False,
+    ):
+        from app.models.advertising import AdvertisingReportRequest as Receipt, AdvertisingReportRetry as Retry
 
         # An account sync may roll back or the worker may exit before any report
         # completes. Commit Amazon's ID independently of the metric transaction.
@@ -2470,6 +2472,17 @@ class DataExtractionService:
                       Receipt.report_type == report_type, Receipt.start_date == start_date, Receipt.end_date == end_date)
             scope = f"ads-request:{account.id}:{profile_id}:{report_type}:{start_date}:{end_date}"
             await journal.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:scope, 0))"), {"scope": scope})
+            # Recheck under the same advisory lock as ordinary submissions.
+            # Two schedulers may have discovered the same deferred format.
+            now = datetime.now(timezone.utc)
+            key = (account.id, profile_id, report_type, start_date, end_date)
+            retry = await journal.get(Retry, key)
+            if retry_only and retry is None:
+                return None
+            if retry is not None and retry.retry_at > now:
+                return None
+            if retry is not None:
+                await journal.delete(retry)
             existing = await journal.scalar(select(Receipt).where(*window, Receipt.status == "pending")
                                             .order_by(Receipt.requested_at.desc(), Receipt.id.desc()).limit(1))
             if existing is not None:
@@ -2480,9 +2493,41 @@ class DataExtractionService:
                 text("SELECT id FROM amazon_accounts WHERE id = :id FOR KEY SHARE"),
                 {"id": account.id},
             )).scalar_one()
+            if retry_only:
+                from app.config import settings
+
+                active = await journal.scalar(select(AmazonAccount.id).where(
+                    AmazonAccount.id == account.id, AmazonAccount.organization_id == account.organization_id,
+                    AmazonAccount.is_active.is_(True), AmazonAccount.advertising_refresh_token_encrypted != "",
+                    AmazonAccount.advertising_refresh_token_encrypted == account.advertising_refresh_token_encrypted,
+                    func.coalesce(func.nullif(AmazonAccount.advertising_profile_id, ""),
+                                  settings.AMAZON_ADS_PROFILE_ID) == profile_id,
+                ).with_for_update(read=True))
+                if not active or end_date < now.date() - timedelta(days=1):
+                    return None
             requested_at = datetime.now(timezone.utc)
-            report_id = client.request_report(profile_id=profile_id, report_type=report_type,
-                                              date_range=(start_date, end_date))
+            try:
+                report_id = client.request_report(profile_id=profile_id, report_type=report_type,
+                                                  date_range=(start_date, end_date))
+            except (AmazonAPIError, httpx.HTTPError) as exc:
+                throttled = getattr(exc, "error_code", None) == "THROTTLED"
+                daily = (end_date == now.date() and
+                         (end_date - start_date).days == ADS_REPORT_MAX_WINDOW_DAYS - 1)
+                if not retry_only and not (daily and throttled):
+                    raise
+                # A 429 has no provider ID to poll. Commit this retry in the
+                # independent journal, even if the outer account sync rolls back.
+                attempts = retry.attempts + 1 if retry else 1
+                if attempts <= 3 and (throttled or isinstance(exc, httpx.HTTPError)):
+                    delay = max(900 * 2 ** (attempts - 1), getattr(exc, "retry_after", None) or 0)
+                    if delay <= 86400:
+                        journal.add(Retry(account_id=account.id, profile_id=profile_id, report_type=report_type,
+                                          start_date=start_date, end_date=end_date, attempts=attempts,
+                                          retry_at=datetime.now(timezone.utc) + timedelta(seconds=delay)))
+                        logger.warning("Deferred Ads submission %s for account %s", report_type, account.id)
+                        return None
+                logger.warning("Ads submission retries stopped for %s on account %s", report_type, account.id)
+                return None
             requested_at = getattr(client, "report_creation_times", {}).get(report_id, requested_at)
             await journal.execute(pg_insert(Receipt).values(
                 account_id=account.id, profile_id=profile_id, report_type=report_type,
@@ -2615,8 +2660,8 @@ class DataExtractionService:
             raise
 
     async def resume_advertising_reports(self, account, organization=None, *, limit=20) -> int:
-        """Check each pending provider ID once, prioritizing the least recently checked."""
-        from app.models.advertising import AdvertisingReportRequest as Receipt
+        """Retry due submissions, then check pending IDs in order of last check."""
+        from app.models.advertising import AdvertisingReportRequest as Receipt, AdvertisingReportRetry as Retry
 
         if not account.advertising_refresh_token_encrypted or limit <= 0:
             return 0
@@ -2625,6 +2670,13 @@ class DataExtractionService:
         client, profile_id = self._create_advertising_api_client(account, organization)
         total = 0
         try:
+            deferred = (await self.db.scalars(select(Retry).where(
+                Retry.account_id == account.id, Retry.profile_id == profile_id, Retry.retry_at <= func.now(),
+            ).order_by(Retry.retry_at, Retry.report_type).limit(min(limit, 2)))).all()
+            for item in deferred:
+                await self._request_advertising_receipt(
+                    client, profile_id, account, item.report_type, item.start_date, item.end_date, retry_only=True,
+                )
             pending = (await self.db.scalars(select(Receipt).where(
                 Receipt.account_id == account.id, Receipt.profile_id == profile_id, Receipt.status == "pending",
             ).order_by(Receipt.last_checked_at.asc().nulls_first(), Receipt.requested_at, Receipt.id)
@@ -2664,7 +2716,10 @@ class DataExtractionService:
         for report_type in report_types:
             try:
                 receipt = await self._request_advertising_receipt(client, profile_id, account, report_type, start_date, end_date)
-                receipts.append(receipt)
+                if receipt is None:
+                    failed.append(report_type)
+                else:
+                    receipts.append(receipt)
             except (AmazonAPIError, httpx.HTTPError) as exc:
                 logger.warning(
                     "Advertising report %s (%s..%s) failed for %s: %s",
