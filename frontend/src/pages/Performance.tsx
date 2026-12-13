@@ -2358,7 +2358,7 @@ function InventarioTab({ active, accountIds }: TabProps) {
 
 // ── Export: export modal trigger + scheduled reports ──────────────────────────
 
-function ExportTab() {
+function ExportTab({ accountIds }: { accountIds: string[] }) {
   const { t } = useTranslation()
   const [exportModalOpen, setExportModalOpen] = useState(false)
 
@@ -2378,7 +2378,14 @@ function ExportTab() {
       </Card>
       <QuarterlyReportCard />
       <ScheduledReportsPanel />
-      <ExportModal open={exportModalOpen} onOpenChange={setExportModalOpen} />
+      {exportModalOpen && (
+        <ExportModal
+          key={accountIds.join(',')}
+          open={exportModalOpen}
+          onOpenChange={setExportModalOpen}
+          accountIds={accountIds}
+        />
+      )}
     </div>
   )
 }
@@ -2613,7 +2620,7 @@ export default function Performance() {
         </TabsContent>
 
         <TabsContent value="export" className="space-y-6">
-          <ExportTab />
+          <ExportTab accountIds={trendAccountIds} />
         </TabsContent>
       </Tabs>
     </div>

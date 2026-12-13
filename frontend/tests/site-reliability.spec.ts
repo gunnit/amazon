@@ -77,6 +77,13 @@ test.describe('report scope', () => {
     await page.keyboard.press('Escape')
     await dialog.getByRole('button', { name: 'Annulla', exact: true }).click()
     await expect(page.getByRole('button', { name: 'Vendor Test', exact: true })).toBeVisible()
+    // Reopen without changing the page filters. A cancelled "all accounts"
+    // override must never broaden the next file or Google Sheets export.
+    await open.click()
+    await expect(dialog.getByRole('button', { name: 'Vendor Test', exact: true })).toBeVisible()
+    const reopened = page.waitForRequest(req => req.url().includes('/exports/excel-bundle?'))
+    await dialog.getByRole('button', { name: 'Esporta', exact: true }).click()
+    expect(new URL((await reopened).url()).searchParams.getAll('account_ids')).toEqual([id])
     await page.getByRole('combobox').filter({ hasText: /Intervallo/ }).first().click()
     await page.getByRole('option', { name: 'Ultimi 7 giorni' }).click()
     await open.click()
