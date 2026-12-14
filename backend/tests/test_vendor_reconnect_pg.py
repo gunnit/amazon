@@ -488,9 +488,10 @@ async def test_standalone_inventory_cannot_publish_an_old_vendor_grant(scope):
         await separate.commit()
     service = DataExtractionService(db)
     client = Mock()
-    client.get_vendor_inventory_report.return_value = {"inventoryByAsin": [{"asin": "SYNTHETIC"}]}
+    client.marketplace.marketplace_id = account.marketplace_id
     service._create_sp_api_client = Mock(return_value=client)
     service._upsert_inventory_record = AsyncMock()
     with pytest.raises(AmazonAPIError):
         await service.sync_vendor_inventory(account)
+    client.request_vendor_inventory_report.assert_not_called()
     service._upsert_inventory_record.assert_not_called()

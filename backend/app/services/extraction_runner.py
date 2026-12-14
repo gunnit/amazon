@@ -1322,6 +1322,37 @@ def run_pending_advertising_reports() -> dict:
     return _run_per_account_job("Advertising report recovery", resume_one, list_pending_advertising_account_ids)
 
 
+async def list_pending_vendor_inventory_account_ids(db: AsyncSession, *, limit: int = 10) -> List[UUID]:
+    from app.models.vendor_inventory_report import VendorInventoryReportRequest as Receipt
+
+    return list(await db.scalars(
+        select(AmazonAccount.id).join(Receipt, Receipt.account_id == AmazonAccount.id).where(
+            AmazonAccount.is_active.is_(True),
+            AmazonAccount.account_type == AccountType.VENDOR,
+            AmazonAccount.sp_api_refresh_token_encrypted != "",
+            Receipt.marketplace_id == AmazonAccount.marketplace_id,
+            Receipt.status == "pending", Receipt.poll_after <= func.now(),
+        ).group_by(AmazonAccount.id).order_by(func.min(Receipt.poll_after), AmazonAccount.id).limit(limit)
+    ))
+
+
+def run_pending_vendor_inventory_reports() -> dict:
+    """Check at most one stored weekly request per account without waiting for report generation."""
+    from app.services.vendor_inventory_receipts import VendorInventoryReceipts
+
+    async def resume(db, account):
+        if (not account.is_active or account.account_type != AccountType.VENDOR
+                or not account.sp_api_refresh_token_encrypted):
+            return 0
+        service = DataExtractionService(db)
+        return await VendorInventoryReceipts(service).resume(account, await service._load_organization(account))
+
+    async def resume_one(account_id, session_factory):
+        return await _with_account(account_id, session_factory, resume)
+
+    return _run_per_account_job("Vendor inventory report recovery", resume_one, list_pending_vendor_inventory_account_ids)
+
+
 async def list_pending_vendor_sales_account_ids(db: AsyncSession, *, limit: int = 20) -> List[UUID]:
     """Discover pending Vendor sales requests across reporting windows and organizations."""
     from app.models.vendor_sales_report import PENDING_SALES_STATUSES, VendorSalesReportRequest as Receipt
