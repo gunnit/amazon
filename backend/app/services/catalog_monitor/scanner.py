@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import threading
 import time
 from collections import defaultdict
@@ -70,7 +71,6 @@ from app.services.catalog_monitor.repository import CatalogMonitorRepository
 from app.services.catalog_monitor.rule_config import resolve_rule_configs
 from app.services.catalog_monitor.rules import RuleContext, evaluate_listing
 from app.services.extraction_runner import (
-    _SCHEDULED_SYNC_LOCK,
     _make_local_session_factory,
     _run_per_account_job,
     list_active_account_ids,
@@ -79,6 +79,10 @@ from app.services.extraction_runner import (
 logger = logging.getLogger(__name__)
 
 MAX_RECORDED_ERRORS = 50
+# Catalog, Listings and A+ use different operations from the Seller/Vendor
+# Reports jobs. A long report must neither suppress the scan nor wait for it.
+_CATALOG_SCAN_LOCK = threading.Lock()
+CATALOG_BATCH_SIZE = 20
 CONTENT_CHANGED = "content_changed"
 VARIATION_KINDS = frozenset(
     {"child_detached", "family_broken", "unexpected_child", "theme_changed"}
@@ -102,10 +106,13 @@ class ScanSummary:
     anomalies_opened: int = 0
     anomalies_resolved: int = 0
     errors: list[str] = field(default_factory=list)
+    total: int = 0
+    listings_read: int = 0
+    aplus_read: int = 0
 
     def record_error(self, label: str, exc: Exception) -> None:
         if len(self.errors) < MAX_RECORDED_ERRORS:
-            self.errors.append(f"{label}: {type(exc).__name__}: {exc}"[:300])
+            self.errors.append(f"{label}: {type(exc).__name__}")
 
     def to_dict(self) -> dict:
         data = asdict(self)
@@ -258,13 +265,26 @@ class CatalogScanService:
             overrides=await self.repo.rule_overrides(account.organization_id),
             now=datetime.now(timezone.utc),
             day=self.today(),
-            summary=ScanSummary(account_id=account.id),
+            summary=ScanSummary(account_id=account.id, total=len(products)),
             open=_index_open(await self.repo.open_anomalies(account.id)),
         )
         self._catalog_calls = 0
 
-        for product in products:
-            await self._scan_product(run, product)
+        _progress(run.summary)
+        last_read = 0.0
+        for start in range(0, len(products), CATALOG_BATCH_SIZE):
+            batch = products[start:start + CATALOG_BATCH_SIZE]
+            await self.db.commit()
+            cached = self._fetch_batch(run, batch)
+            for product in batch:
+                # Cached Catalog rows must not burst through the Listings/A+ quota.
+                if product.asin in cached and (run.aplus_ok or (run.seller_id and product.sku)):
+                    delay = settings.CATALOG_SCAN_REQUEST_INTERVAL_S - (time.monotonic() - last_read)
+                    if delay > 0:
+                        self.sleep(delay)
+                last_read = time.monotonic()
+                await self._scan_product(run, product, cached.pop(product.asin, None))
+                _progress(run.summary)
         await self._check_families(
             run, scanned={p.asin for p in products}, subset=asins is not None
         )
@@ -273,20 +293,49 @@ class CatalogScanService:
         s = run.summary
         logger.info(
             "Catalog scan %s: %d scanned, %d failed, %d new versions, %d anomalies opened, "
-            "%d resolved",
+            "%d resolved, %d Listings reads, %d A+ reads",
             account.id, s.scanned, s.failed, s.new_versions, s.anomalies_opened,
-            s.anomalies_resolved,
+            s.anomalies_resolved, s.listings_read, s.aplus_read,
         )
         return s
 
     # ---- one product ----
 
-    async def _scan_product(self, run: _Run, product) -> None:
+    def _fetch_batch(self, run: _Run, products) -> dict:
+        """Only reuse complete, marketplace-specific rows from Catalog search.
+
+        A missing section in search can look like a removed image or a detached
+        child. Re-read such ASINs individually before making those decisions.
+        """
+        read = getattr(run.client, "get_catalog_metrics_batch", None)
+        ids = [p.asin for p in products if re.fullmatch(r"[A-Z0-9]{10}", p.asin)]
+        if not read or len(ids) < 2:
+            return {}
+        if self._catalog_calls:
+            self.sleep(settings.CATALOG_SCAN_REQUEST_INTERVAL_S)
+        self._catalog_calls += 1
+        try:
+            rows = read(ids, full=True)
+            return {
+                asin: row for asin, row in rows.items()
+                if asin in ids and isinstance(row, dict) and row.get("asin") == asin
+                and isinstance(row.get("attributes"), dict) and row["attributes"]
+                and _relationships_known(row, run.marketplace_id)
+                and all(any(isinstance(entry, dict) and entry.get("marketplaceId") == run.marketplace_id
+                            for entry in row.get(key) or [])
+                        for key in ("summaries", "productTypes", "images", "classifications"))
+            }
+        except Exception as exc:
+            logger.warning("Catalog search unavailable for %s (%s), using individual reads",
+                           run.account.id, type(exc).__name__)
+            return {}
+
+    async def _scan_product(self, run: _Run, product, prefetched: Optional[dict] = None) -> None:
         asin = product.asin
         writing = False
         try:
             await self.db.commit()  # no transaction stays open while Amazon answers
-            fetched = self._fetch_live(run, product)
+            fetched = self._fetch_live(run, product, prefetched)
             async with self.db.begin_nested():
                 content = await self._with_previous(run, asin, fetched)
                 lookups = await self._lookups(run, asin, content)
@@ -302,7 +351,8 @@ class CatalogScanService:
             # Baselines from previous releases store publish records, not module counts.
             # Keep their comparison stable and score today's actual document separately.
             aplus = fetched.aplus_quality or {}
-            quality_content = with_aplus(content, aplus.get("aplus_module_count"), fetched.aplus_quality is not None)
+            # A carried-forward keyword must not turn a failed read green.
+            quality_content = with_aplus(fetched.content, aplus.get("aplus_module_count"), fetched.aplus_quality is not None)
             evaluation = evaluate_listing(quality_content, ctx, configs)
             writing = True
             async with self.db.begin_nested():
@@ -327,6 +377,8 @@ class CatalogScanService:
                 run.open = _index_open(await self.repo.open_anomalies(run.account.id))
             return
         run.summary.scanned += 1
+        run.summary.listings_read += int(fetched.listing_fetched)
+        run.summary.aplus_read += int(fetched.aplus_quality is not None)
         run.summary.new_versions += int(is_new)
         run.summary.anomalies_opened += opened
         run.summary.anomalies_resolved += resolved
@@ -338,25 +390,32 @@ class CatalogScanService:
             self.sleep(settings.CATALOG_SCAN_REQUEST_INTERVAL_S)
         self._catalog_calls += 1
         payload = client.get_catalog_item_full(asin)
-        if not payload:
-            raise LookupError("Catalog Items returned no item")
+        if not payload or payload.get("asin") != asin:
+            raise LookupError("Catalog Items returned no matching ASIN")
         return payload
 
-    def _fetch_live(self, run: _Run, product) -> _Fetched:
+    def _fetch_live(self, run: _Run, product, prefetched: Optional[dict] = None) -> _Fetched:
         """Today's Amazon content: Catalog, then Listings and A+ when available. No database."""
         asin = product.asin
-        payload = self._catalog_item(run.client, asin)
+        payload = prefetched or self._catalog_item(run.client, asin)
+        summaries = payload.get("summaries") or []
+        if summaries and not any(s.get("marketplaceId") == run.marketplace_id for s in summaries):
+            raise LookupError("Catalog Items returned another marketplace")
         relationships_known = _relationships_known(payload, run.marketplace_id)
         content = content_from_catalog(payload, run.marketplace_id)
         del payload
-        if not content.asin:
-            content = replace(content, asin=asin)
 
         listing_fetched = False
         listing = None
         if run.seller_id and product.sku:
             try:
                 listing = run.client.get_listing(run.seller_id, product.sku)
+                if listing:
+                    summaries = listing.get("summaries") or []
+                    if ((listing.get("sku") and listing["sku"] != product.sku)
+                            or (summaries and not any(s.get("marketplaceId") == run.marketplace_id
+                                                      and s.get("asin", asin) == asin for s in summaries))):
+                        raise LookupError("Listings Items returned another product or marketplace")
             except Exception as exc:  # noqa: BLE001 - keep the previous listing fields
                 listing = None
                 logger.info("Listings Items unavailable for %s: %s", asin, exc)
@@ -639,6 +698,13 @@ def _release(account_id: UUID, summary: Optional[dict]) -> None:
         state.update(running=False, finished_at=_now_iso(), summary=summary)
 
 
+def _progress(summary: ScanSummary) -> None:
+    with _STATE_LOCK:
+        state = _STATE.get(summary.account_id)
+        if state and state["running"]:
+            state["summary"] = summary.to_dict()
+
+
 def scan_state(account_id: UUID) -> dict:
     """``{"running", "started_at", "finished_at", "summary"}`` of the account's last scan."""
     with _STATE_LOCK:
@@ -720,20 +786,33 @@ def run_catalog_scan_all() -> dict:
     """Scheduler entry (and its Celery twin): the daily scan; never raises.
 
     Does nothing unless CATALOG_SCAN_ENABLED; then scans the active accounts of
-    CATALOG_SCAN_ACCOUNT_IDS (all when empty), and skips the day when another
-    scheduled sync holds the shared lock. "Scan now" (``start_account_scan``)
+    CATALOG_SCAN_ACCOUNT_IDS (all when empty). "Scan now" (``start_account_scan``)
     does not depend on either setting.
     """
     if not settings.CATALOG_SCAN_ENABLED:
         logger.info("Catalog monitor scan skipped: CATALOG_SCAN_ENABLED is off")
         return {"status": "disabled", "accounts": 0, "records": 0}
     try:
-        return _run_per_account_job(
+        issues = []
+
+        async def scan(account_id, factory):
+            count = await _scheduled_scan_one(account_id, factory)
+            state = scan_state(account_id)
+            summary = state.get("summary") or {}
+            if state["running"] or summary.get("failed") or summary.get("errors"):
+                issues.append(str(account_id))
+            return count
+
+        result = _run_per_account_job(
             "Catalog monitor scan",
-            _scheduled_scan_one,
+            scan,
             _scheduled_account_ids,
-            lock=_SCHEDULED_SYNC_LOCK,
+            lock=_CATALOG_SCAN_LOCK,
         )
+        if issues:
+            result.update(status="partial", incomplete_accounts=issues)
+            logger.warning("Catalog scan incomplete for %d account(s)", len(issues))
+        return result
     except Exception:  # noqa: BLE001
         logger.exception("Catalog monitor scan failed")
         return {"status": "error", "accounts": 0, "records": 0}

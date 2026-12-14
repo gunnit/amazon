@@ -13,6 +13,9 @@ class PulsePeriod(BaseModel):
     window_days: int
     cadence: str = "unknown"
     awaiting_data: bool = False
+    retail_complete: bool = False
+    previous_retail_complete: bool = False
+    products_comparable: bool = False
 
 
 class PulsePeriodMetrics(BaseModel):
@@ -40,7 +43,7 @@ class PulseAsin(BaseModel):
     title: Optional[str] = None
     revenue: float
     previous_revenue: float
-    change_percent: float
+    change_percent: float | None
 
 
 class PulseDecliningAsin(PulseAsin):
@@ -49,6 +52,7 @@ class PulseDecliningAsin(PulseAsin):
 
 class PulseAds(BaseModel):
     is_available: bool
+    coverage: str = "none"
     unavailable_reason: Optional[str] = None
     spend: Optional[float] = None
     ad_sales: Optional[float] = None
@@ -70,6 +74,7 @@ class PulseRecommendation(BaseModel):
 
 
 class PulseResponse(BaseModel):
+    currency: str | None = None
     period: PulsePeriod
     overview: PulseOverview
     top_asins: List[PulseAsin]

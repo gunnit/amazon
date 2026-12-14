@@ -263,11 +263,10 @@ def test_live_none_counts_every_cell_as_change():
     assert item.patches[0]["path"] == "/attributes/item_name"
 
 
-def test_backend_keywords_over_250_bytes_is_row_error():
-    # 130 two-byte characters = 260 bytes but only 130 characters
-    row = parse_upload(_xlsx(["asin", "backend_keywords"], [["B0TEST0001", "è" * 130]]), "u.xlsx")[0]
+def test_backend_keywords_require_less_than_250_bytes():
+    row = parse_upload(_xlsx(["asin", "backend_keywords"], [["B0TEST0001", "è" * 125]]), "u.xlsx")[0]
     assert any("backend_keywords" in e for e in row.errors)
-    ok = parse_upload(_xlsx(["asin", "backend_keywords"], [["B0TEST0001", "è" * 125]]), "u.xlsx")[0]
+    ok = parse_upload(_xlsx(["asin", "backend_keywords"], [["B0TEST0001", "è" * 124 + "k"]]), "u.xlsx")[0]
     assert ok.errors == []
 
 

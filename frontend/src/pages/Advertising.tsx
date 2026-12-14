@@ -1,3 +1,4 @@
+import { useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import {
@@ -17,6 +18,7 @@ import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { EmptyState } from '@/components/EmptyState'
 import { CampaignLink, campaignAlias, campaignDetailPath } from '@/components/CampaignLink'
 import { CampaignPrivacyToggle } from '@/components/CampaignPrivacyToggle'
+import BrandPulse from '@/pages/BrandPulse'
 import { Badge } from '@/components/ui/badge'
 import { FilterBar, DateRangeFilter, AccountFilter } from '@/components/filters'
 import { useFilterStore, getFilterDateRange } from '@/store/filterStore'
@@ -83,16 +85,64 @@ function MetricCard({
   )
 }
 
+const formatLabels: Record<string, string> = {
+  sponsoredproducts: 'SP', sponsoredbrands: 'SB', sponsoreddisplay: 'SD', sp: 'SP', sb: 'SB', sd: 'SD', dsp: 'DSP',
+}
+
+function adFormat(type: string) {
+  return formatLabels[(type || '').toLowerCase().replace(/[_\s-]/g, '')] || type || '—'
+}
+
 function CampaignTypeLabel({ type }: { type: string }) {
-  const labels: Record<string, string> = {
-    sponsoredProducts: 'SP',
-    sponsoredBrands: 'SB',
-    sponsoredDisplay: 'SD',
-  }
   return (
     <Badge variant="outline" className="text-[10px] font-medium">
-      {labels[type] || type}
+      {adFormat(type)}
     </Badge>
+  )
+}
+
+function FormatTotals({ campaigns }: { campaigns: CampaignInsight[] }) {
+  const { t, language } = useTranslation()
+  const groups = new Map<string, { spend: number; sales: number; clicks: number; impressions: number; currency: string }>()
+  for (const row of campaigns) {
+    const key = adFormat(row.campaign_type) + ' · ' + row.currency
+    const total = groups.get(key) ?? { spend: 0, sales: 0, clicks: 0, impressions: 0, currency: row.currency }
+    total.spend += Number(row.spend)
+    total.sales += Number(row.sales)
+    total.clicks += Number(row.clicks)
+    total.impressions += Number(row.impressions)
+    groups.set(key, total)
+  }
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="text-base">{language === 'it' ? 'Risultati per formato e valuta' : 'Performance by format and currency'}</CardTitle>
+        <CardDescription className="text-xs">{language === 'it'
+          ? 'Report disponibili. Sponsored Products usa 7 giorni per Seller e 14 per Vendor. Gli altri formati seguono il report Amazon.'
+          : 'Reported data. Sponsored Products uses 7 days for Sellers and 14 for Vendors. Other formats follow the Amazon report.'}</CardDescription>
+      </CardHeader>
+      <CardContent className="overflow-x-auto">
+        <table className="w-full whitespace-nowrap text-right text-sm tabular-nums">
+          <thead><tr className="border-b text-xs text-muted-foreground">
+            {[t('reports.context.type'), t('reports.spend'), t('campaign.sales'), t('reports.impressions'), t('reports.clicks'), 'ROAS', 'ACoS'].map(label =>
+              <th key={label} scope="col" className="pb-2 pr-4 font-medium first:text-left">{label}</th>)}
+          </tr></thead>
+          <tbody>
+            {Array.from(groups).sort(([a], [b]) => a.localeCompare(b)).map(([key, row]) => (
+              <tr key={key} className="border-b last:border-0 [&>*]:py-2 [&>*]:pr-4">
+                <th scope="row" className="text-left font-medium">{key}</th>
+                <td>{formatCurrency(row.spend, row.currency)}</td>
+                <td>{formatCurrency(row.sales, row.currency)}</td>
+                <td>{formatNumber(row.impressions)}</td>
+                <td>{formatNumber(row.clicks)}</td>
+                <td>{row.spend > 0 ? formatDecimal(row.sales / row.spend) + '×' : '—'}</td>
+                <td>{row.sales > 0 ? formatDecimal(row.spend / row.sales * 100, 1) + '%' : '—'}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </CardContent>
+    </Card>
   )
 }
 
@@ -214,6 +264,7 @@ function CampaignTable({
 
 export default function Advertising() {
   const { t, language } = useTranslation()
+  const [pulse, setPulse] = useState(false)
   const navigate = useNavigate()
   const { datePreset, customStartDate, customEndDate, accountIds, resetDashboard, campaignPrivacy } = useFilterStore()
   const dateRange = getFilterDateRange({ datePreset, customStartDate, customEndDate })
@@ -241,6 +292,7 @@ export default function Advertising() {
   const showPartialAdsBanner = !showNoAdsBanner && okAdsAccounts < scopedAccounts.length && scopedAccounts.length > 0
 
   const hasAdsData =
+    !!data?.campaigns?.length ||
     data?.coverage === 'full' ||
     (data?.total_impressions || 0) > 0 ||
     (data?.total_spend || 0) > 0 ||
@@ -265,6 +317,17 @@ export default function Advertising() {
     )
   }
 
+  if (pulse && !campaignPrivacy) {
+    return (
+      <div className="space-y-4">
+        <button className="text-sm text-primary underline" onClick={() => setPulse(false)}>
+          ← {t('advertising.title')}
+        </button>
+        <BrandPulse initialAccountId={accountIds.length === 1 ? accountIds[0] : ''} />
+      </div>
+    )
+  }
+
   return (
     <div className="space-y-6">
       <div className="flex items-start justify-between gap-4 flex-wrap">
@@ -273,6 +336,9 @@ export default function Advertising() {
           <p className="text-muted-foreground">
             {accountIds.length > 0 ? t('advertising.subtitleAccount') : t('advertising.subtitle')}
           </p>
+          {!campaignPrivacy && <button className="mt-1 text-sm text-primary underline underline-offset-2" onClick={() => setPulse(true)}>
+            {t('brandPulse.title')} · Retail × Ads
+          </button>}
         </div>
         <FilterBar onReset={resetDashboard}>
           <DateRangeFilter />
@@ -345,6 +411,8 @@ export default function Advertising() {
         <MetricCard label="CTR" value={data?.overall_ctr != null ? `${formatDecimal(Number(data.overall_ctr), 2)}%` : '—'} icon={MousePointerClick} />
         <MetricCard label={t('advertising.impressions')} value={formatNumber(data?.total_impressions || 0)} icon={Eye} />
       </div>
+
+      {!!data?.campaigns?.length && <FormatTotals campaigns={data.campaigns} />}
 
       {/* Recommendations */}
       {data?.recommendations && data.recommendations.length > 0 && (

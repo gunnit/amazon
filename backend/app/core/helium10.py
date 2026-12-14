@@ -26,6 +26,8 @@ provenance list because Helium 10 values are modeled estimates refreshed
 
 import json
 import logging
+import math
+import re
 import threading
 import time
 from functools import lru_cache
@@ -46,22 +48,20 @@ TOKEN_REFRESH_MARGIN_SECONDS = 60
 # The connected account's quota is 1,000 tool calls a month (get_mcp_usage_info,
 # 2026-11); cap uncached lookups per market search so one request can't burn it.
 MARKET_SEARCH_CALL_CAP = 10
-# MT360 product pages: 100 rows each; 10 pages = 1,000 ASINs per market and year.
+# Never turn a truncated sample into a whole-market revenue denominator.
 MT360_PAGE_SIZE = 100
-MT360_MAX_PAGES = 10
+MT360_MAX_PAGES = 25
 
 # Snapshot fields this integration is allowed to fill, with the payload key
 # variants Helium 10 may use for each. Keys are matched *normalized* (lowercase,
 # non-alphanumerics stripped), so one entry covers snake_case, camelCase, and
 # "Title Case" spellings of the same field.
 #
-# NOT YET VALIDATED against a live response: Helium 10 publishes no output
-# schemas and the MCP server is OAuth-gated, so these names remain informed
-# guesses. Extraction is deliberately defensive and never invents values — an
-# unmatched field simply stays None. Run scripts/probe_helium10.py once a real
-# OAuth token exists and reconcile this table with the printed payload.
+# get_listing_details returned data.seed_data with reviews_rating, review_count,
+# price, monthly_revenue and monthly_sales on Amazon.it in December 2026.
+# Legacy spellings are still accepted for earlier cached results.
 _FIELD_KEYS = {
-    "rating": ("rating", "averagerating", "reviewrating", "stars"),
+    "rating": ("reviewsrating", "rating", "averagerating", "reviewrating", "stars"),
     "review_count": (
         "reviewcount", "reviewscount", "ratingstotal", "numberofreviews", "reviews",
     ),
@@ -82,6 +82,24 @@ _INT_FIELDS = {"review_count", "estimated_monthly_sales", "bsr"}
 
 class Helium10Error(Exception):
     pass
+
+
+class IncompleteMarketError(Helium10Error):
+    """The provider did not return every row in the selected market."""
+
+
+class Helium10QuotaError(Helium10Error):
+    """A temporary rate or subscription limit. Reconnecting cannot resolve it."""
+
+
+def _positive_id(raw):
+    value = str(raw).strip()
+    return int(value) if re.fullmatch(r"[1-9][0-9]{0,15}", value) else None
+
+
+def _has_more(data, page) -> bool:
+    last = _positive_id(data.get("last_page"))
+    return str(data.get("has_more")).lower() in {"1", "true"} or (last is not None and page < last)
 
 
 class Helium10Client:
@@ -113,6 +131,8 @@ class Helium10Client:
         self._session_id: Optional[str] = None
         self._request_id = 0
         self._lock = threading.Lock()
+        self._market_lock = threading.Lock()
+        self._market_cache = {}
         self._cache: Dict[tuple, tuple] = {}  # ponytail: in-process cache; move to a DB table if quota gets tight
         self._disabled_until = 0.0
 
@@ -202,6 +222,8 @@ class Helium10Client:
                 f"Helium 10 auth failed ({response.status_code}); "
                 f"disabled for {AUTH_FAILURE_BACKOFF_SECONDS // 60} minutes"
             )
+        if response.status_code == 429:
+            raise Helium10QuotaError("Helium 10 request limit reached")
         return response
 
     def _next_id(self) -> int:
@@ -235,7 +257,9 @@ class Helium10Client:
         response.raise_for_status()
         message = self._parse_rpc_response(response, request_id)
         if message.get("error"):
-            raise Helium10Error(f"{method} failed: {message['error']}")
+            if re.search(r"quota|rate.?limit|limit exceeded", str(message["error"]), flags=re.I):
+                raise Helium10QuotaError("Helium 10 request limit reached")
+            raise Helium10Error(f"{method} failed")
         return message.get("result") or {}
 
     def _ensure_session(self) -> None:
@@ -258,7 +282,8 @@ class Helium10Client:
         self._session_id = response.headers.get("mcp-session-id") or response.headers.get("Mcp-Session-Id")
         message = self._parse_rpc_response(response, request_id)
         if message.get("error"):
-            raise Helium10Error(f"initialize failed: {message['error']}")
+            self._session_id = None
+            raise Helium10Error("Helium 10 initialization failed")
         # Fire-and-forget per MCP spec; some servers require it before tools/call.
         try:
             self._post({"jsonrpc": "2.0", "method": "notifications/initialized"})
@@ -272,6 +297,8 @@ class Helium10Client:
         if not self.available:
             raise Helium10Error("Helium 10 temporarily disabled after auth failure")
         with self._lock:
+            if not self.available:
+                raise Helium10Error("Helium 10 temporarily disabled after auth failure")
             self._ensure_session()
             params = {"name": name, "arguments": arguments}
             try:
@@ -284,7 +311,9 @@ class Helium10Client:
                 self._ensure_session()
                 result = self._rpc("tools/call", params)
         if result.get("isError"):
-            raise Helium10Error(f"tool {name} returned error: {result}")
+            if re.search(r"quota|rate.?limit|limit exceeded", str(result), flags=re.I):
+                raise Helium10QuotaError("Helium 10 request limit reached")
+            raise Helium10Error(f"Helium 10 rejected the {name} request")
         if result.get("structuredContent") is not None:
             return result["structuredContent"]
         for block in result.get("content") or []:
@@ -296,13 +325,8 @@ class Helium10Client:
                     return text
         return result
 
-    def get_listing_details(self, asin: str, marketplace: str) -> Optional[Any]:
-        """Cached per-ASIN listing lookup. Returns None on any failure.
-
-        ``get_listing_details`` is confirmed present in Helium 10's published
-        tool reference (Listings toolset); only its argument and response
-        shapes are still unverified.
-        """
+    def get_listing_details(self, asin: str, marketplace: str, *, strict: bool = False) -> Optional[Any]:
+        """One cached listing. Explicit requests can opt into provider errors."""
         key = ("get_listing_details", asin.upper(), marketplace.upper())
         cached = self._cache.get(key)
         now = time.time()
@@ -313,8 +337,14 @@ class Helium10Client:
                 "get_listing_details",
                 {"asin": asin.upper(), "marketplace": marketplace.upper()},
             )
+            if isinstance(payload, dict) and payload.get("error"):
+                self._data(payload, "get_listing_details")
+            if strict and not isinstance(payload, dict):
+                raise Helium10Error("Invalid Helium 10 listing")
         except Exception as exc:
-            logger.warning("Helium 10 lookup failed for %s/%s: %s", asin, marketplace, exc)
+            if strict:
+                raise
+            logger.warning("Helium 10 listing lookup failed (%s)", type(exc).__name__)
             return None
         self._cache[key] = (now + CACHE_TTL_SECONDS, payload)
         return payload
@@ -331,14 +361,36 @@ class Helium10Client:
         if not isinstance(payload, dict):
             raise Helium10Error(f"{tool} returned an unexpected payload")
         if payload.get("error"):
-            raise Helium10Error(f"{tool} failed: {payload['error']}")
+            message = str(payload["error"])
+            if re.search(r"quota|rate.?limit|limit exceeded", message, flags=re.I):
+                raise Helium10QuotaError("Helium 10 request limit reached")
+            reason = "Wrong Params" if "Wrong Params" in message else "provider unavailable"
+            raise Helium10Error(f"{tool} failed: {reason}")
         return payload.get("data")
 
     def list_markets(self) -> List[dict]:
         """The account's MT360 markets (id, name, marketplace, type, products)."""
-        data = self._data(self.call_tool("list_user_markets", {"per_page": 100}), "list_user_markets")
-        rows = data.get("data") if isinstance(data, dict) else data
-        return [row for row in (rows or []) if isinstance(row, dict)]
+        markets = {}
+        for page in range(1, 11):
+            params = {"per_page": 100}
+            if page > 1:
+                params["page"] = page
+            data = self._data(self.call_tool("list_user_markets", params), "list_user_markets")
+            rows = data.get("data") if isinstance(data, dict) else data
+            if rows is None and data is None and page == 1:  # no MT360 markets
+                return []
+            if not isinstance(rows, list):
+                raise Helium10Error("Invalid Helium 10 market list")
+            before = len(markets)
+            for row in rows:
+                mid = _positive_id(row.get("id")) if isinstance(row, dict) else None
+                if mid:
+                    markets[mid] = {**row, "id": mid}
+            if (rows or page > 1) and len(markets) == before:
+                raise Helium10Error("Invalid or repeated Helium 10 market list")
+            if not isinstance(data, dict) or not _has_more(data, page):
+                return list(markets.values())
+        raise IncompleteMarketError("Helium 10 market list exceeds the pagination limit")
 
     def market_products(
         self,
@@ -356,7 +408,23 @@ class Helium10Client:
         revenue; ``has_more`` and ``last_page`` disagree on some ranges, so both
         are honoured and an empty page always stops.
         """
-        rows: List[dict] = []
+        key = (int(market_id), date_from, date_to, parent_data_mode)
+        with self._market_lock:
+            cached = self._market_cache.get(key)
+            if cached and time.monotonic() < cached[0]:
+                return cached[1]
+            rows = self._market_pages(*key, min(max_pages, MT360_MAX_PAGES))
+            if rows:
+                # Cache complete ranges only, per authorized client, for repeated
+                # views or analysis of multiple brands in the same market.
+                if len(self._market_cache) >= 4:
+                    self._market_cache.pop(next(iter(self._market_cache)))
+                self._market_cache[key] = (time.monotonic() + 1800, rows)
+            return rows
+
+    def _market_pages(self, market_id, date_from, date_to, parent_data_mode, max_pages):
+        rows = {}
+        expected = 0
         for page in range(1, max_pages + 1):
             data = self._data(
                 self.call_tool(
@@ -371,14 +439,22 @@ class Helium10Client:
                     },
                 ),
                 "get_market_products",
-            ) or {}
-            batch = [row for row in (data.get("data") or []) if isinstance(row, dict)]
-            rows.extend(batch)
-            last_page = data.get("last_page")
-            more = bool(data.get("has_more")) or (isinstance(last_page, int) and page < last_page)
-            if not batch or not more:
-                break
-        return rows
+            )
+            if not isinstance(data, dict) or not isinstance(data.get("data"), list):
+                raise IncompleteMarketError("Invalid Helium 10 product page")
+            batch = data["data"]
+            expected = max(expected, _positive_id(data.get("total")) or 0)
+            for item in batch:
+                asin = str(item.get("asin") or "").strip().upper() if isinstance(item, dict) else ""
+                if not re.fullmatch(r"[A-Z0-9]{10}", asin) or asin in rows:
+                    raise IncompleteMarketError("Missing or repeated ASIN in Helium 10 pages")
+                rows[asin] = item
+            more = _has_more(data, page) or len(rows) < expected
+            if not more:
+                return list(rows.values())
+            if not batch:
+                raise IncompleteMarketError("Helium 10 returned an incomplete market")
+        raise IncompleteMarketError("Helium 10 market exceeds the pagination limit")
 
 
 _client: Optional[Helium10Client] = None
@@ -433,10 +509,14 @@ def _normalize_key(key: str) -> str:
 
 
 def _coerce(field: str, value: Any) -> Optional[float]:
+    if isinstance(value, bool):
+        return None
     if isinstance(value, str):
         text = value.strip().lstrip("$€£").strip()
         # One comma and no dot = European decimal comma; otherwise thousands.
-        if text.count(",") == 1 and text.count(".") == 0:
+        if field in _INT_FIELDS and re.fullmatch(r"[0-9]{1,3}(?:[.,][0-9]{3})+", text):
+            text = text.replace(",", "").replace(".", "")
+        elif text.count(",") == 1 and text.count(".") == 0:
             text = text.replace(",", ".")
         else:
             text = text.replace(",", "")
@@ -445,14 +525,16 @@ def _coerce(field: str, value: Any) -> Optional[float]:
         number = float(value)
     except (TypeError, ValueError):
         return None
-    if number <= 0:
+    if not math.isfinite(number) or number <= 0:
+        return None
+    if field in _INT_FIELDS and (not number.is_integer() or number > 2_147_483_647):
         return None
     if field == "rating" and number > 5:
         return None
     return number
 
 
-def extract_metrics(payload: Any) -> Dict[str, float]:
+def extract_metrics(payload: Any, *, asin: str | None = None, country: str | None = None) -> Dict[str, float]:
     """Pull known metric fields out of an arbitrarily shaped H10 payload.
 
     Walks nested dicts/lists; the shallowest match per field wins. Returns
@@ -471,6 +553,10 @@ def extract_metrics(payload: Any) -> Dict[str, float]:
         for key, value in node.items():
             if not isinstance(value, (dict, list)):
                 scalars.setdefault(_normalize_key(key), value)
+        if asin and "asin" in scalars and str(scalars["asin"]).strip().upper() != asin.strip().upper():
+            return
+        if country and "marketplace" in scalars and str(scalars["marketplace"]).upper() != country.upper():
+            return
         for field, keys in _FIELD_KEYS.items():
             if field in found:
                 continue
@@ -480,11 +566,22 @@ def extract_metrics(payload: Any) -> Dict[str, float]:
                     if value is not None:
                         found[field] = value
                         break
-        for value in node.values():
+        for key, value in node.items():
+            if _normalize_key(key) in {"related", "competitors", "variations", "children", "reviews"}:
+                continue
             if isinstance(value, (dict, list)):
                 walk(value)
 
-    walk(payload)
+    if isinstance(payload, dict) and isinstance(payload.get("data"), dict) and "seed_data" in payload["data"]:
+        # Variation metrics and sales charts describe other ASINs or periods.
+        for node in (payload, payload["data"]):
+            if asin and node.get("asin") and str(node["asin"]).strip().upper() != asin.strip().upper():
+                return {}
+            if country and node.get("marketplace") and str(node["marketplace"]).upper() != country.upper():
+                return {}
+        walk(payload["data"]["seed_data"])
+    else:
+        walk(payload)
     return {
         field: int(value) if field in _INT_FIELDS else value
         for field, value in found.items()
@@ -500,7 +597,7 @@ def marketplace_code(marketplace: Any) -> str:
     ).upper()
 
 
-def fill_snapshot_gaps(snapshot: dict, marketplace: Any) -> bool:
+def fill_snapshot_gaps(snapshot: dict, marketplace: Any, *, organization_id=None, client=None) -> bool:
     """Fill missing snapshot fields from Helium 10. Mutates in place.
 
     Only fields currently ``None``/absent are touched; filled field names are
@@ -509,7 +606,8 @@ def fill_snapshot_gaps(snapshot: dict, marketplace: Any) -> bool:
     """
     if not settings.HELIUM10_MARKET_RESEARCH_FILL:
         return False
-    client = get_client()
+    if client is None:
+        client = get_brand_client(organization_id) if organization_id else get_client()
     asin = snapshot.get("asin")
     country = marketplace_code(marketplace)
     if client is None or not client.available or not asin or not country:
@@ -523,7 +621,7 @@ def fill_snapshot_gaps(snapshot: dict, marketplace: Any) -> bool:
     payload = client.get_listing_details(str(asin), country)
     if payload is None:
         return False
-    metrics = extract_metrics(payload)
+    metrics = extract_metrics(payload, asin=str(asin), country=country)
 
     filled = []
     for field in wanted:
@@ -537,7 +635,7 @@ def fill_snapshot_gaps(snapshot: dict, marketplace: Any) -> bool:
     return bool(filled)
 
 
-def fill_market_items(items: List[dict], marketplace: Any) -> int:
+def fill_market_items(items: List[dict], marketplace: Any, *, organization_id=None) -> int:
     """Fill gaps across market-search result rows. Returns rows changed.
 
     Caps uncached Helium 10 calls at MARKET_SEARCH_CALL_CAP per invocation
@@ -547,7 +645,7 @@ def fill_market_items(items: List[dict], marketplace: Any) -> int:
     # once its live schema is verified for amazon.it.
     if not settings.HELIUM10_MARKET_RESEARCH_FILL:
         return 0
-    client = get_client()
+    client = get_brand_client(organization_id) if organization_id else get_client()
     country = marketplace_code(marketplace)
     if client is None or not client.available or not country:
         return 0
@@ -562,6 +660,6 @@ def fill_market_items(items: List[dict], marketplace: Any) -> int:
             if fresh_calls >= MARKET_SEARCH_CALL_CAP:
                 continue
             fresh_calls += 1
-        if fill_snapshot_gaps(item, country):
+        if fill_snapshot_gaps(item, country, client=client):
             changed += 1
     return changed

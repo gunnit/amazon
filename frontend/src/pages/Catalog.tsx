@@ -77,12 +77,17 @@ function compareProducts(left: Product, right: Product, sortKey: SortKey, sortDi
 }
 
 export default function Catalog() {
-  const { t } = useTranslation()
+  const { t, language } = useTranslation()
   const { toast } = useToast()
   const queryClient = useQueryClient()
 
   const [search, setSearch] = useState('')
   const [activeOnly, setActiveOnly] = useState(true)
+  // Exact ASIN lookups should also find products Amazon has made inactive.
+  const searchTerm = search.trim()
+  const asinLookup = /^[A-Z0-9]{10}$/i.test(searchTerm)
+  const filterActive = activeOnly && !asinLookup
+  const lastRecorded = language === 'it' ? 'Ultimo prezzo registrato' : 'Last recorded price'
   const [activeAccountId, setActiveAccountId] = useState<string>('')
   const [page, setPage] = useState(0)
   const [sortKey, setSortKey] = useState<SortKey>('title')
@@ -102,11 +107,11 @@ export default function Catalog() {
   })
 
   const productsQuery = useQuery({
-    queryKey: ['catalog', 'products', search, activeOnly, activeAccountId, dateRange.start, dateRange.end],
+    queryKey: ['catalog', 'products', searchTerm, filterActive, activeAccountId, dateRange.start, dateRange.end],
     queryFn: ({ signal }) =>
       catalogApi.getProducts({
-        search: search || undefined,
-        active_only: activeOnly,
+        search: searchTerm || undefined,
+        active_only: filterActive,
         date_from: dateRange.start,
         date_to: dateRange.end,
         account_ids: activeAccountId ? [activeAccountId] : undefined,
@@ -297,10 +302,11 @@ export default function Catalog() {
                   </div>
                 </div>
                 <Button
-                  variant={activeOnly ? 'default' : 'outline'}
+                  variant={filterActive ? 'default' : 'outline'}
+                  disabled={asinLookup}
                   onClick={() => setActiveOnly((v) => !v)}
                 >
-                  {activeOnly
+                  {filterActive
                     ? t('catalog.products.showingActive')
                     : t('catalog.products.showingAll')}
                 </Button>
@@ -314,6 +320,13 @@ export default function Catalog() {
                 </Button>
               </div>
 
+              {asinLookup && (
+                <p className="text-sm text-muted-foreground" role="status">
+                  {language === 'it'
+                    ? 'La ricerca per ASIN include i prodotti inattivi con il loro ultimo prezzo registrato.'
+                    : 'ASIN searches include inactive products and their last recorded price.'}
+                </p>
+              )}
               {productsQuery.isError && <QueryError message={t('analytics.productsError')} retry={productsQuery.refetch} />}
               <div className="rounded-md border">
                 <Table>
@@ -383,6 +396,7 @@ export default function Catalog() {
                           {p.current_price != null ? <>
                             {formatPrice(p)}
                             <div className="text-xs text-muted-foreground">{priceKind(p)}</div>
+                            {!p.is_active && <div className="text-xs text-muted-foreground">{lastRecorded}</div>}
                           </> : '—'}
                         </TableCell>
                         <TableCell>{p.current_bsr ?? '—'}</TableCell>
@@ -532,7 +546,10 @@ export default function Catalog() {
                 <dd>{selectedProduct.title ?? '—'}</dd>
                 <dt className="text-muted-foreground">{t('catalog.products.col.brand')}</dt>
                 <dd>{selectedProduct.brand ?? '—'}</dd>
-                <dt className="text-muted-foreground">{priceKind(selectedProduct)}</dt>
+                <dt className="text-muted-foreground">
+                  {priceKind(selectedProduct)}
+                  {!selectedProduct.is_active && selectedProduct.current_price != null && <> · {lastRecorded}</>}
+                </dt>
                 <dd>
                   {selectedProduct.current_price != null
                     ? formatPrice(selectedProduct)

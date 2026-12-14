@@ -134,10 +134,6 @@ PULSE_ACOS_CRITICAL_PCT = 45.0
 PULSE_TACOS_HIGH_PCT = 25.0
 
 
-def _pulse_money(value: Optional[float]) -> str:
-    return f"€{float(value or 0):,.0f}"
-
-
 def _pulse_signed(value: Optional[float]) -> str:
     return f"{float(value or 0):+.0f}"
 
@@ -172,6 +168,11 @@ def build_pulse_recommendations(pulse: Dict[str, Any], *, language: str = "it") 
     ads = pulse.get("ads") or {}
     declining = pulse.get("declining_asins") or []
     period = pulse.get("period") or {}
+
+    def _pulse_money(value: Optional[float]) -> str:
+        currency = pulse.get("currency") or "EUR"
+        prefix = {"EUR": "€", "GBP": "£", "USD": "$"}.get(currency, currency + " ")
+        return f"{prefix}{float(value or 0):,.0f}"
 
     cur_rev = float(current.get("revenue") or 0.0)
     prev_rev = float(previous.get("revenue") or 0.0)
@@ -241,7 +242,7 @@ def build_pulse_recommendations(pulse: Dict[str, Any], *, language: str = "it") 
         ))
 
     # Advertising efficiency — only when ad data actually covers the window.
-    if ads.get("is_available"):
+    if ads.get("is_available") and ads.get("coverage", "full") == "full":
         acos = ads.get("acos")
         tacos = ads.get("tacos")
         if acos is not None and acos >= PULSE_ACOS_HIGH_PCT:

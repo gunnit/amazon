@@ -10,7 +10,10 @@ from app.models.advertising import (
     AdvertisingCampaign, AdvertisingKeywordMetrics, AdvertisingMetrics, AdvertisingMetricsByAsin,
 )
 from app.models.amazon_account import AccountType, AmazonAccount
-from app.schemas.analytics import CampaignDay, CampaignDetail, CampaignKeyword, CampaignMetrics, CampaignProduct
+from app.schemas.analytics import (
+    CampaignDay, CampaignDetail, CampaignKeyword, CampaignKeywordSelection,
+    CampaignMetrics, CampaignProduct, CampaignProductSelection,
+)
 from app.services.ads_attribution import complete_sum
 from app.services.catalog_service import _marketplace_currency
 
@@ -55,11 +58,8 @@ def _aggregate_query(model, campaign_id: UUID, start_date: date, end_date: date,
     ).group_by(*dimensions)
 
 
-async def load_campaign_detail(
-    db: AsyncSession, organization_id: UUID, account_id: UUID, campaign_id: str,
-    start_date: date, end_date: date,
-) -> CampaignDetail | None:
-    campaign_row = (await db.execute(
+async def _campaign(db: AsyncSession, organization_id: UUID, account_id: UUID, campaign_id: str):
+    return (await db.execute(
         select(AdvertisingCampaign, AmazonAccount.marketplace_country, AmazonAccount.account_type)
         .join(AmazonAccount, AmazonAccount.id == AdvertisingCampaign.account_id)
         .where(
@@ -68,6 +68,46 @@ async def load_campaign_detail(
             AdvertisingCampaign.campaign_id == campaign_id,
         )
     )).one_or_none()
+
+
+async def _daily(db, model, scope, *filters) -> list[CampaignDay]:
+    # Missing days are unobserved, never zero-filled.
+    query = _aggregate_query(model, *scope, model.date).where(*filters).order_by(model.date)
+    result = []
+    for row in (await db.execute(query)).mappings():
+        values = dict(row)
+        day = values.pop("date")
+        result.append(CampaignDay(date=day, **_metrics(**values).model_dump()))
+    return result
+
+
+async def load_campaign_history(
+    db: AsyncSession, organization_id: UUID, account_id: UUID, campaign_id: str,
+    start_date: date, end_date: date, selection: CampaignProductSelection | CampaignKeywordSelection,
+) -> list[CampaignDay] | None:
+    """Fetch one visible breakdown only. Each matching type is a separate keyword series."""
+    row = await _campaign(db, organization_id, account_id, campaign_id)
+    if row is None:
+        return None
+    campaign, _, account_type = row
+    key = "".join(c for c in (campaign.campaign_type or "").lower() if c.isalnum())
+    supported = _BREAKDOWNS.get(key, ())
+    vendor_sp = key in ("sp", "sponsoredproducts") and account_type == AccountType.VENDOR
+    scope = (campaign.id, start_date, end_date, vendor_sp)
+    if isinstance(selection, CampaignProductSelection) and "products" in supported:
+        product = AdvertisingMetricsByAsin
+        return await _daily(db, product, scope, product.account_id == account_id, product.asin == selection.asin)
+    if isinstance(selection, CampaignKeywordSelection) and "keywords" in supported:
+        target = AdvertisingKeywordMetrics
+        return await _daily(db, target, scope, target.keyword == selection.keyword, target.match_type == selection.match_type)
+    return None
+
+
+async def load_campaign_detail(
+    db: AsyncSession, organization_id: UUID, account_id: UUID, campaign_id: str,
+    start_date: date, end_date: date,
+) -> CampaignDetail | None:
+    campaign_row = await _campaign(db, organization_id, account_id, campaign_id)
     if campaign_row is None:
         return None
     campaign, country, account_type = campaign_row
@@ -75,12 +115,7 @@ async def load_campaign_detail(
     sp = format_key in ("sp", "sponsoredproducts")
     vendor_sp = sp and account_type == AccountType.VENDOR
     scope = (campaign.id, start_date, end_date, vendor_sp)
-    daily_query = _aggregate_query(AdvertisingMetrics, *scope, AdvertisingMetrics.date).order_by(AdvertisingMetrics.date)
-    daily = []
-    for row in (await db.execute(daily_query)).mappings():
-        values = dict(row)
-        day = values.pop("date")
-        daily.append(CampaignDay(date=day, **_metrics(**values).model_dump()))
+    daily = await _daily(db, AdvertisingMetrics, scope)
 
     totals = None
     if daily:

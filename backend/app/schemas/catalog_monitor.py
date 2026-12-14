@@ -69,6 +69,9 @@ class QualityResponse(BaseModel):
     page: int
     page_size: int
     last_scan_at: Optional[datetime] = None
+    checked_today: int = 0
+    active_products: int = 0
+    daily_utc: Optional[str] = None
 
 
 class RuleConfigOut(BaseModel):

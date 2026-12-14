@@ -878,12 +878,14 @@ def mt360_latest_end(today: date) -> date:
     return last_saturday if today.weekday() >= 5 else last_saturday - timedelta(days=7)
 
 
-def _positive(value: Any) -> Optional[float]:
+def _positive(value: Any, *, allow_zero: bool = False) -> Optional[float]:
+    if isinstance(value, bool):
+        return None
     try:
         number = float(value)
     except (TypeError, ValueError):
         return None
-    return number if number > 0 else None
+    return number if math.isfinite(number) and (number > 0 or allow_zero and number == 0) else None
 
 
 def _clean_text(value: Any) -> Optional[str]:
@@ -897,7 +899,7 @@ def mt360_row(item: dict) -> dict[str, Any]:
     for key in ("totalRevenue", "totalSales"):
         try:
             amount = float(item[key])
-            if not math.isfinite(amount) or amount < 0:
+            if isinstance(item[key], bool) or not math.isfinite(amount) or amount < 0:
                 raise ValueError
         except (KeyError, ValueError, TypeError) as exc:
             raise BrandAnalysisDataError(f"Helium 10 market product has missing or invalid {key}") from exc
@@ -915,7 +917,7 @@ def mt360_row(item: dict) -> dict[str, Any]:
             "units": float(item["totalSales"]),
             "price": _positive(item.get("price")),
             "rating": _positive(item.get("rating")),
-            "reviews": _positive(item.get("reviews")),
+            "reviews": _positive(item.get("reviews"), allow_zero=True),
             "images": _positive(item.get("numberOfImages")),
             "sellers": _positive(item.get("sellersQty")),
             "buy_box_owner": _clean_text(item.get("bbSeller")),
@@ -927,7 +929,17 @@ def mt360_row(item: dict) -> dict[str, Any]:
             "unit_count": _positive(item.get("packageQuantity")),
         }
     )
+    if row["rating"] and row["rating"] > 5:
+        row["rating"] = None
     return row
+
+
+def _mt360_rows(items: list[dict]) -> list[dict]:
+    rows = [mt360_row(item) for item in items]
+    asins = {row["asin"] for row in rows}
+    if "" in asins or len(asins) != len(rows):
+        raise BrandAnalysisDataError("Missing or repeated ASIN in the Helium 10 market")
+    return rows
 
 
 @dataclass
@@ -972,18 +984,41 @@ class Helium10MarketDataSource:
             self.market = match
         return self.market
 
-    def _fetch_rows(self, year: int) -> list[dict]:
+    def _range(self, start: date, end: date) -> list[dict]:
         market = self._load_market()
+        return _mt360_rows(self._client().market_products(
+            self.market_id,
+            start.isoformat(),
+            end.isoformat(),
+            parent_data_mode=str(market.get("parentDataMode")).lower() in {"1", "true"},
+        ))
+
+    def recent_market(self, days: int) -> dict:
+        """Complete, settled MT360 weeks, independent of Amazon account selections."""
+        if days not in (28, 91):
+            raise ValueError("Only 4 or 13 complete weeks are supported")
+        end = mt360_latest_end(self.today or date.today())
+        start = end - timedelta(days=days - 1)
+        rows = self._range(start, end)
+        rows.sort(key=lambda row: (-row["revenue"], row["asin"]))
+        fields = ("asin", "product_name", "brand", "category", "units", "revenue", "rating",
+                  "reviews", "sellers", "price", "images", "bsr", "buy_box_owner")
+        return {
+            **self.describe()["details"],
+            "source": self.source_name,
+            "start_date": start.isoformat(),
+            "end_date": end.isoformat(),
+            "total_units": math.fsum(row["units"] for row in rows) if rows else None,
+            "total_revenue": round(math.fsum(row["revenue"] for row in rows), 2) if rows else None,
+            "products": [{key: row[key] for key in fields} for row in rows],
+        }
+
+    def _fetch_rows(self, year: int) -> list[dict]:
         start = date(year, 1, 1)
         end = min(date(year, 12, 31), mt360_latest_end(self.today or date.today()))
         if (end - start).days + 1 < 28:
             raise BrandAnalysisDataError(f"Market Tracker 360 has fewer than 28 days of {year} so far")
-        return self._client().market_products(
-            self.market_id,
-            start.isoformat(),
-            end.isoformat(),
-            parent_data_mode=bool(market.get("parentDataMode")),
-        )
+        return self._range(start, end)
 
     async def fetch_year(self, year: int) -> ParsedBrandExport:
         import asyncio
@@ -991,15 +1026,13 @@ class Helium10MarketDataSource:
         from app.core.helium10 import Helium10Error
 
         try:
-            items = await asyncio.to_thread(self._fetch_rows, year)
+            rows = await asyncio.to_thread(self._fetch_rows, year)
         except Helium10Error as exc:
             raise BrandAnalysisDataError(f"Helium 10 request failed: {exc}") from exc
-        rows = [mt360_row(item) for item in items if item.get("asin")]
         if not any(row["revenue"] > 0 for row in rows):
             name = (self.market or {}).get("name") or self.market_id
             raise BrandAnalysisDataError(f"Market Tracker 360 has no {year} sales for market '{name}'")
         frame = pd.DataFrame(rows, columns=list(EXPORT_ROW_KEYS))
-        frame = frame.drop_duplicates(subset="asin", keep="first")
         return ParsedBrandExport(
             rows=frame,
             columns=MT360_COLUMNS,

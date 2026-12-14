@@ -15,11 +15,14 @@ from datetime import date, timedelta
 from typing import Any, Dict, List, Optional
 from uuid import UUID
 
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.models.advertising import AdvertisingCampaign, AdvertisingMetrics
+from app.models.amazon_account import AccountType, AmazonAccount
+from app.services.ads_attribution import complete_sum, console_sales
 from app.services.analytics_service import AnalyticsService
 from app.services.data_extraction import DAILY_TOTAL_ASIN
-from app.services.granularity import Granularity
 from app.services.strategic_recommendations_service import build_pulse_recommendations
 
 # Mirror AnalyticsService's trend thresholds so Pulse and the dashboards agree.
@@ -40,6 +43,7 @@ class BrandPulseService:
         *,
         end_date: date,
         window_days: int = 30,
+        currency: str | None = None,
         top_limit: int = 10,
         language: str = "en",
     ) -> Dict[str, Any]:
@@ -51,15 +55,22 @@ class BrandPulseService:
             account_ids, start_date, end_date
         )
 
-        # Monthly-cadence (vendor) accounts report one settled row per month and
-        # trail by weeks, so a rolling window with no posted data yet is a
-        # reporting-lag artifact, not a real collapse. Flag it so the UI and the
-        # recommendation rules don't raise a false "-100%" alarm.
-        granularity = await self.analytics._resolve_granularity(account_ids)
-        awaiting_data = (
-            granularity == Granularity.MONTHLY
-            and float(overview["current"]["revenue"]) == 0.0
+        retail_days, previous_days = await self.analytics.retail_period_day_counts(
+            account_ids, start_date, end_date, prev_start, by_asin=False,
         )
+        expected = len(set(account_ids)) * window_days
+        retail_complete = retail_days == expected > 0
+        previous_complete = previous_days == expected > 0
+        comparable = retail_complete and previous_complete
+        # A missing or zero denominator has no percent change.
+        overview["changes"] = {
+            key: change for key, change in overview["changes"].items()
+            if comparable and (overview["previous"].get(key) or 0) > 0
+        }
+        product_days = await self.analytics.retail_period_day_counts(
+            account_ids, start_date, end_date, prev_start, by_asin=True,
+        )
+        products_comparable = product_days == (expected, expected) and expected > 0
 
         current_map = await self.analytics.asin_sales_breakdown(
             account_ids, start_date, end_date
@@ -74,22 +85,27 @@ class BrandPulseService:
             start_date,
             end_date,
             total_revenue=float(overview["current"]["revenue"]),
+            retail_complete=retail_complete,
         )
         payload = {
+            "currency": currency,
             "period": {
                 "start": start_date,
                 "end": end_date,
                 "previous_start": prev_start,
                 "previous_end": prev_end,
                 "window_days": window_days,
-                "cadence": granularity.value,
-                "awaiting_data": awaiting_data,
+                "cadence": "daily" if retail_days else "unknown",
+                "awaiting_data": not retail_days,
+                "retail_complete": retail_complete,
+                "previous_retail_complete": previous_complete,
+                "products_comparable": products_comparable,
             },
             "overview": overview,
-            "top_asins": self._top_asins(current_map, previous_map, titles, top_limit),
+            "top_asins": self._top_asins(current_map, previous_map, titles, top_limit, comparable=products_comparable),
             "declining_asins": self._declining_asins(
                 current_map, previous_map, titles, top_limit
-            ),
+            ) if products_comparable else [],
             "ads": ads,
             "recommendations": [],
         }
@@ -110,6 +126,8 @@ class BrandPulseService:
         previous_map: Dict[str, float],
         titles: Dict[str, Optional[str]],
         limit: int,
+        *,
+        comparable: bool = True,
     ) -> List[Dict[str, Any]]:
         ranked = sorted(
             ((asin, sales) for asin, sales in current_map.items() if asin != DAILY_TOTAL_ASIN),
@@ -121,7 +139,7 @@ class BrandPulseService:
                 "title": titles.get(asin),
                 "revenue": round(sales, 2),
                 "previous_revenue": round(previous_map.get(asin, 0.0), 2),
-                "change_percent": self._change_percent(sales, previous_map.get(asin, 0.0)),
+                "change_percent": self._change_percent(sales, previous_map.get(asin, 0.0)) if comparable else None,
             }
             for asin, sales in ranked
         ]
@@ -167,30 +185,48 @@ class BrandPulseService:
         end_date: date,
         *,
         total_revenue: float,
+        retail_complete: bool,
     ) -> Dict[str, Any]:
-        ads = await self.analytics.compute_advertising_metrics(
-            account_ids, start_date, end_date
+        coverage, _ = await self.analytics._ads_period_coverage(
+            account_ids, start_date, end_date, start_date, by_asin=False,
         )
-        # Same coverage gate the dashboard uses: no impressions/clicks/spend in
-        # the window means advertising is not connected for this period.
-        available = bool(ads.get("impressions") or ads.get("clicks") or ads.get("cost"))
-        if not available:
-            return {"is_available": False, "unavailable_reason": "ads_not_connected"}
-
-        spend = float(ads.get("cost") or 0.0)
+        if coverage == "none":
+            return {"is_available": False, "coverage": coverage, "unavailable_reason": "no_reports"}
+        formats = (await self.db.execute(
+            select(AmazonAccount.account_type, AdvertisingCampaign.campaign_type,
+                   func.sum(AdvertisingMetrics.cost).label("spend"),
+                   complete_sum(console_sales(AdvertisingMetrics)).label("sales"))
+            .select_from(AdvertisingMetrics)
+            .join(AdvertisingCampaign, AdvertisingMetrics.campaign_id == AdvertisingCampaign.id)
+            .join(AmazonAccount, AdvertisingCampaign.account_id == AmazonAccount.id)
+            .where(AmazonAccount.id.in_(account_ids), AdvertisingMetrics.date.between(start_date, end_date))
+            .group_by(AmazonAccount.account_type, AdvertisingCampaign.campaign_type)
+        )).all()
+        windows = {
+            ("14d" if row.account_type == AccountType.VENDOR else "7d")
+            if (row.campaign_type or "").lower().replace("_", "") in {"sp", "sponsoredproducts"} else "native"
+            for row in formats
+        }
+        # A partial receipt set without rows cannot establish zero spend.
+        if not formats and coverage != "full":
+            return {"is_available": False, "coverage": coverage, "unavailable_reason": "incomplete_reports"}
+        spend = float(sum(row.spend for row in formats))
+        sales = float(sum(row.sales for row in formats)) if all(row.sales is not None for row in formats) else None
+        complete = coverage == "full"
         return {
             "is_available": True,
+            "coverage": coverage,
             "spend": round(spend, 2),
-            "ad_sales": round(float(ads.get("sales") or 0.0), 2),
-            "acos": round(float(ads.get("acos") or 0.0), 1),
-            "tacos": round(spend / total_revenue * 100, 1) if total_revenue > 0 else None,
-            "roas": round(float(ads.get("roas") or 0.0), 2),
-            # Ad sales use Amazon's 7-day attribution window (AdvertisingMetrics).
-            "attribution_window": "7d",
+            "ad_sales": round(sales, 2) if sales is not None else None,
+            "acos": round(spend / sales * 100, 1) if complete and sales and sales > 0 else None,
+            "tacos": round(spend / total_revenue * 100, 1)
+            if complete and retail_complete and total_revenue > 0 else None,
+            "roas": round(sales / spend, 2) if complete and spend > 0 and sales is not None else None,
+            "attribution_window": "mixed" if len(windows) > 1 else next(iter(windows), None),
         }
 
     @staticmethod
-    def _change_percent(current: float, previous: float) -> float:
+    def _change_percent(current: float, previous: float) -> float | None:
         if previous > 0:
             return round((current - previous) / previous * 100, 1)
-        return 100.0 if current > 0 else 0.0
+        return None

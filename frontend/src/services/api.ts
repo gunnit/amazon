@@ -438,7 +438,7 @@ export const reportsApi = {
     name: string
     report_types: string[]
     frequency: 'weekly' | 'monthly' | 'quarterly'
-    format: 'excel' | 'pdf'
+    format: 'excel' | 'pdf' | 'pptx'
     timezone: string
     account_ids: string[]
     recipients: string[]
@@ -459,7 +459,7 @@ export const reportsApi = {
     name: string
     report_types: string[]
     frequency: 'weekly' | 'monthly' | 'quarterly'
-    format: 'excel' | 'pdf'
+    format: 'excel' | 'pdf' | 'pptx'
     timezone: string
     account_ids: string[]
     recipients: string[]
@@ -769,6 +769,17 @@ export const analyticsApi = {
     account_ids?: string[]
   }): Promise<AdvertisingInsights> => {
     const response = await api.get('/analytics/advertising', { params })
+    return response.data
+  },
+
+  getCampaignHistory: async (
+    campaignId: string,
+    params: { account_id: string; start_date: string; end_date: string },
+    selection: { asin: string } | { keyword: string; match_type: string },
+  ): Promise<CampaignDetail['daily']> => {
+    const response = await api.post(
+      '/analytics/advertising/campaigns/' + encodeURIComponent(campaignId) + '/history', selection, { params },
+    )
     return response.data
   },
 
@@ -1467,6 +1478,9 @@ export const marketResearchApi = {
 
 // Competitor Tracking API
 export const competitorsApi = {
+  fillReviews: async (): Promise<{ checked: number; updated: number; error: string | null }> =>
+    (await api.post('/competitors/helium10/reviews', undefined, { timeout: LONG_TIMEOUT_MS })).data,
+
   list: async (): Promise<TrackedCompetitor[]> => {
     const response = await api.get('/competitors')
     return response.data
@@ -1501,6 +1515,35 @@ export interface Helium10MarketsResponse {
   error: string | null
 }
 
+export interface Helium10Product {
+  asin: string
+  product_name: string
+  brand: string | null
+  category: string | null
+  units: number
+  revenue: number
+  price: number | null
+  rating: number | null
+  reviews: number | null
+  sellers: number | null
+  images: number | null
+  bsr: number | null
+  buy_box_owner: string | null
+}
+
+export interface Helium10Snapshot {
+  source: 'helium10_mt360'
+  market_id: number
+  market_name: string
+  marketplace: string | null
+  currency: string | null
+  start_date: string
+  end_date: string
+  total_revenue: number | null
+  total_units: number | null
+  products: Helium10Product[]
+}
+
 export const brandAnalysisApi = {
   create: async (params: {
     brand_name: string
@@ -1517,8 +1560,18 @@ export const brandAnalysisApi = {
   },
 
   // Market Tracker 360 markets of the connected Helium 10 account.
-  helium10Markets: async (): Promise<Helium10MarketsResponse> => {
-    const response = await api.get('/brand-analysis/helium10/markets')
+  helium10Markets: async (refresh = false): Promise<Helium10MarketsResponse> => {
+    const response = await api.get('/brand-analysis/helium10/markets', {
+      params: refresh ? { refresh: true } : undefined,
+      timeout: 90000,
+    })
+    return response.data
+  },
+
+  helium10Snapshot: async (marketId: number, days: 28 | 91): Promise<Helium10Snapshot> => {
+    const response = await api.post('/brand-analysis/helium10/market-snapshot', {
+      market_id: marketId, days,
+    }, { timeout: LONG_TIMEOUT_MS })
     return response.data
   },
 

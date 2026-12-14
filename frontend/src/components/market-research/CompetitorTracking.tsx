@@ -131,7 +131,8 @@ function HistoryCharts({ history }: { history: CompetitorHistoryResponse }) {
 
 export default function CompetitorTracking({ selectedAccount, products }: CompetitorTrackingProps) {
   const marketplace = useContext(ResearchMarketplace)
-  const { t } = useTranslation()
+  const { t, language } = useTranslation()
+  const it = language === 'it'
   const { toast } = useToast()
   const queryClient = useQueryClient()
 
@@ -148,6 +149,28 @@ export default function CompetitorTracking({ selectedAccount, products }: Compet
     queryKey: ['competitors', historyCompetitorId, 'history'],
     queryFn: () => competitorsApi.history(historyCompetitorId!),
     enabled: !!historyCompetitorId,
+  })
+
+  const fillReviews = useMutation({
+    mutationFn: competitorsApi.fillReviews,
+    retry: false,
+    onSuccess: ({ checked, updated, error }) => {
+      if (updated) queryClient.invalidateQueries({ queryKey: ['competitors'] })
+      const progress = it
+        ? `${updated} prodotti aggiornati su ${checked} verificati.`
+        : `${updated} of ${checked} checked products updated.`
+      const detail = error === 'helium10_auth'
+        ? (it ? 'Collega Helium 10 da Analisi Brand.' : 'Connect Helium 10 in Brand Analysis.')
+        : error === 'helium10_quota'
+          ? (it ? 'Quota Helium 10 esaurita.' : 'Helium 10 request limit reached.')
+          : error ? (it ? 'Servizio non disponibile.' : 'Service unavailable.') : ''
+      toast({
+        variant: error ? 'destructive' : 'default',
+        title: 'Helium 10',
+        description: [progress, detail].filter(Boolean).join(' '),
+      })
+    },
+    onError: () => toast({ variant: 'destructive', title: it ? 'Aggiornamento non riuscito' : 'Review update failed' }),
   })
 
   const addMutation = useMutation({
@@ -240,8 +263,23 @@ export default function CompetitorTracking({ selectedAccount, products }: Compet
           {/* Honest data-source note */}
           <Alert>
             <Info className="h-4 w-4" />
-            <AlertDescription>{t('competitorTracking.dataNote')}</AlertDescription>
+            <AlertDescription>
+              {it
+                ? 'Il monitoraggio usa i dati Amazon. Helium 10 può integrare voti e conteggi delle recensioni mancanti per i prodotti monitorati in tutta l’organizzazione. I valori esistenti restano invariati.'
+                : 'Tracking uses Amazon data. Helium 10 can fill missing ratings and review counts for products tracked across the organization. Existing values are preserved.'}
+            </AlertDescription>
           </Alert>
+          {competitors?.some(row => row.rating == null || row.review_count == null) && (
+            <div className="flex flex-wrap items-center gap-2">
+              <Button variant="outline" disabled={fillReviews.isPending} onClick={() => fillReviews.mutate()}>
+                {fillReviews.isPending && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
+                {it ? 'Integra recensioni da Helium 10' : 'Fill reviews from Helium 10'}
+              </Button>
+              <span className="text-xs text-muted-foreground">
+                {it ? 'Usa fino a 10 richieste della quota Helium 10.' : 'Uses up to 10 Helium 10 requests.'}
+              </span>
+            </div>
+          )}
 
           {/* Tracked list */}
           {isLoading ? (

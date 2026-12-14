@@ -22,6 +22,7 @@ import {
   TableRow,
 } from '@/components/ui/table'
 import { cn } from '@/lib/utils'
+import { useTranslation } from '@/i18n'
 import { catalogMonitorApi } from '@/services/api'
 import { apiErrorDetail } from '@/lib/apiError'
 import { QUALITY_RULE_KEYS, QUALITY_STATES } from '@/types'
@@ -99,6 +100,7 @@ function RuleBar({
 }
 
 export function QualityPanel(props: TabProps) {
+  const { language } = useTranslation()
   const { t, toast, accountId } = props
   const [state, setState] = useState<QualityState | ''>('')
   const [rule, setRule] = useState<QualityRuleKey | ''>('')
@@ -214,6 +216,20 @@ export function QualityPanel(props: TabProps) {
           </div>
           <AccessCheck accountId={accountId} t={t} toast={toast} />
         </div>
+
+        {data?.active_products != null && data.checked_today != null && (
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 rounded-md border p-3 text-sm">
+            <span className="font-medium">
+              {language === 'it' ? 'ASIN attivi verificati oggi (UTC)' : 'Active ASINs checked today (UTC)'}
+              {' '}{data.checked_today} / {data.active_products}
+            </span>
+            <span className="text-muted-foreground">
+              {data.daily_utc
+                ? (language === 'it' ? 'Scansione giornaliera alle ' : 'Daily scan at ') + data.daily_utc + ' UTC'
+                : (language === 'it' ? 'Scansione manuale' : 'Manual scan')}
+            </span>
+          </div>
+        )}
 
         {/* Summary strip: four counts, click to filter */}
         <div

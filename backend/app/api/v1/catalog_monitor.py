@@ -113,7 +113,7 @@ from app.services.catalog_monitor.listing_health import health_needs_attention
 from app.services.catalog_monitor.ptd import ProductTypeDefinitionService
 from app.services.catalog_monitor.repository import CatalogMonitorRepository
 from app.services.catalog_monitor.rules import DEFAULT_RULES, RULE_KEYS
-from app.services.catalog_monitor.scanner import scan_state, start_account_scan
+from app.services.catalog_monitor.scanner import scan_account_allowlist, scan_state, start_account_scan
 
 logger = logging.getLogger(__name__)
 
@@ -273,11 +273,9 @@ def _as_datetime(value: Any) -> Optional[datetime]:
     return value
 
 
-def _last_scan_at(rows: list[dict], finished_at: Optional[str]) -> Optional[datetime]:
-    candidates = [_as_datetime(r.get("created_at")) for r in rows]
-    candidates.append(_as_datetime(finished_at))
-    present = [c for c in candidates if c is not None]
-    return max(present) if present else None
+def _last_scan_at(rows: list[dict]) -> Optional[datetime]:
+    candidates = (_as_datetime(r.get("created_at")) for r in rows)
+    return max((c for c in candidates if c is not None), default=None)
 
 
 # ---- data access ----
@@ -319,6 +317,7 @@ async def _load_quality_rows(
             Product.main_keyword_source,
             ListingQualitySnapshot.score,
             ListingQualitySnapshot.components,
+            ListingQualitySnapshot.snapshot_date,
             ListingQualitySnapshot.created_at,
         )
         .select_from(Product)
@@ -423,7 +422,7 @@ async def get_quality(
     page_size: int = Query(default=50, ge=1, le=200),
 ):
     """Latest quality per ASIN, worst first. The summary covers the search, not the filters."""
-    await _account_or_404(db, organization.id, account_id)
+    account = await _account_or_404(db, organization.id, account_id)
     rows = await _load_quality_rows(db, account_id, search=search)
     items, unscanned = split_scanned(rows)
     summary = summarize(items)
@@ -435,6 +434,10 @@ async def get_quality(
     images = await _main_images(db, account_id, [i["asin"] for i in page_items])
     for item in page_items:
         item["main_image_url"] = images.get(item["asin"])
+    today = datetime.now(timezone.utc).date()
+    allowed = scan_account_allowlist(settings.CATALOG_SCAN_ACCOUNT_IDS)
+    scheduled = (settings.CATALOG_SCAN_ENABLED and getattr(account, "is_active", True)
+                 and (allowed is None or account_id in allowed))
     return QualityResponse(
         summary=QualitySummary(**summary),
         items=[QualityItem(**i) for i in page_items],
@@ -442,7 +445,13 @@ async def get_quality(
         unscanned=unscanned,
         page=page,
         page_size=page_size,
-        last_scan_at=_last_scan_at(rows, scan_state(account_id).get("finished_at")),
+        last_scan_at=_last_scan_at(rows),
+        checked_today=sum(1 for row in rows if row.get("snapshot_date") == today
+                          and row.get("score") is not None and isinstance(row.get("components"), dict)
+                          and isinstance(row["components"].get("results"), list)),
+        active_products=len(rows),
+        daily_utc=(f"{settings.CATALOG_SCAN_HOUR_UTC:02}:{settings.CATALOG_SCAN_MINUTE_UTC:02}"
+                   if scheduled else None),
     )
 
 

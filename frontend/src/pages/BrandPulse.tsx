@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { Activity, ArrowDownRight, ArrowUpRight, Loader2, Minus } from 'lucide-react'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
@@ -12,7 +12,7 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 import { accountsApi, brandPulseApi } from '@/services/api'
-import { formatCurrency, formatNumber, formatChangePercent } from '@/lib/utils'
+import { formatCurrency, formatLocalizedDate, formatNumber, formatChangePercent } from '@/lib/utils'
 import { useTranslation } from '@/i18n'
 import type { PulseAsin, PulseMetricChange, PulseRecommendation } from '@/types'
 
@@ -77,7 +77,9 @@ function Metric({ label, value }: { label: string; value: string }) {
   )
 }
 
-function AsinTable({ items, t }: { items: PulseAsin[]; t: TFn }) {
+function AsinTable({ items, t, currency, comparable }: {
+  items: PulseAsin[]; t: TFn; currency: string; comparable: boolean
+}) {
   if (items.length === 0) {
     return <p className="text-sm text-muted-foreground">—</p>
   }
@@ -93,8 +95,8 @@ function AsinTable({ items, t }: { items: PulseAsin[]; t: TFn }) {
       </thead>
       <tbody>
         {items.map((item) => {
-          const trend =
-            item.change_percent > 5 ? 'up' : item.change_percent < -5 ? 'down' : 'stable'
+          const change = comparable ? item.change_percent : null
+          const trend = change == null ? 'stable' : change > 5 ? 'up' : change < -5 ? 'down' : 'stable'
           return (
             <tr key={item.asin} className="border-b last:border-0">
               <td className="py-2 pr-3">
@@ -103,9 +105,9 @@ function AsinTable({ items, t }: { items: PulseAsin[]; t: TFn }) {
                 </p>
                 <p className="text-xs text-muted-foreground">{item.asin}</p>
               </td>
-              <td className="px-3 py-2 text-right text-sm tabular-nums">{formatCurrency(item.revenue)}</td>
+              <td className="px-3 py-2 text-right text-sm tabular-nums">{formatCurrency(item.revenue, currency)}</td>
               <td className={`py-2 pl-3 text-right text-sm font-medium tabular-nums ${changeTone(trend)}`}>
-                {formatChangePercent(item.change_percent)}
+                {change == null ? '—' : formatChangePercent(change)}
               </td>
             </tr>
           )
@@ -138,25 +140,17 @@ function RecCard({ rec, t }: { rec: PulseRecommendation; t: TFn }) {
   )
 }
 
-export default function BrandPulse() {
+export default function BrandPulse({ initialAccountId = '' }: { initialAccountId?: string }) {
   const { t, language } = useTranslation()
-  const [accountId, setAccountId] = useState<string>('')
-  const [windowDays, setWindowDays] = useState<number>(30)
+  const [accountId, setAccountId] = useState(initialAccountId)
+  const [selectedWindow, setWindowDays] = useState<number>()
 
   const { data: accounts } = useQuery({ queryKey: ['accounts'], queryFn: () => accountsApi.list() })
-  const effectiveAccountId = accountId || accounts?.[0]?.id || ''
+  const effectiveAccountId = accounts?.find(a => a.id === accountId)?.id || accounts?.[0]?.id || ''
   const selectedAccount = accounts?.find((a) => a.id === effectiveAccountId)
   const isSeller = selectedAccount?.account_type === 'seller'
 
-  // Vendor accounts report monthly, so a rolling 30d window often has no posted
-  // data yet. Default each account to a sensible window the first time it loads.
-  const defaultedAccountRef = useRef<string>('')
-  useEffect(() => {
-    if (selectedAccount && defaultedAccountRef.current !== selectedAccount.id) {
-      defaultedAccountRef.current = selectedAccount.id
-      setWindowDays(selectedAccount.account_type === 'vendor' ? 90 : 30)
-    }
-  }, [selectedAccount])
+  const windowDays = selectedWindow ?? (selectedAccount?.account_type === 'vendor' ? 90 : 30)
 
   const { data, isLoading, isError } = useQuery({
     queryKey: ['brand-pulse', effectiveAccountId, windowDays, language],
@@ -174,6 +168,10 @@ export default function BrandPulse() {
   const cur = data?.overview.current
   const changes = data?.overview.changes
   const awaitingData = data?.period.awaiting_data ?? false
+  const currency = data?.currency ?? 'EUR'
+  const comparable = data?.period.products_comparable === true
+  const it = language === 'it'
+  const attribution = ads?.attribution_window
 
   return (
     <div className="space-y-6">
@@ -183,9 +181,12 @@ export default function BrandPulse() {
             <Activity className="h-6 w-6 text-primary" /> {t('brandPulse.title')}
           </h1>
           <p className="mt-1 text-sm text-muted-foreground">{t('brandPulse.subtitle', { n: windowDays })}</p>
+          {data && <p className="text-sm text-muted-foreground">
+            {formatLocalizedDate(data.period.start, language)} – {formatLocalizedDate(data.period.end, language)}
+          </p>}
         </div>
         <div className="flex items-center gap-2">
-          <Select value={effectiveAccountId} onValueChange={setAccountId}>
+          <Select value={effectiveAccountId} onValueChange={id => { setAccountId(id); setWindowDays(undefined) }}>
             <SelectTrigger className="w-[200px]">
               <SelectValue />
             </SelectTrigger>
@@ -233,15 +234,20 @@ export default function BrandPulse() {
           {awaitingData && (
             <Alert>
               <AlertTitle>{t('brandPulse.awaitingData')}</AlertTitle>
-              <AlertDescription>{t('brandPulse.awaitingDataHelp')}</AlertDescription>
+              <AlertDescription>{it ? 'Nessun totale Retail disponibile per queste date.' : 'No Retail totals are available for these dates.'}</AlertDescription>
             </Alert>
           )}
-          <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-            <KpiTile label={t('brandPulse.kpi.revenue')} value={formatCurrency(cur.revenue)} change={awaitingData ? undefined : changes?.revenue} vsPrev={vsPrev} />
-            <KpiTile label={t('brandPulse.kpi.units')} value={formatNumber(cur.units)} change={awaitingData ? undefined : changes?.units} vsPrev={vsPrev} />
-            <KpiTile label={t('brandPulse.kpi.orders')} value={formatNumber(cur.orders)} change={awaitingData ? undefined : changes?.orders} vsPrev={vsPrev} />
-            <KpiTile label={t('brandPulse.kpi.aov')} value={formatCurrency(cur.average_order_value)} change={awaitingData ? undefined : changes?.average_order_value} vsPrev={vsPrev} />
-          </div>
+          {!awaitingData && (!data.period.retail_complete || !data.period.previous_retail_complete) && (
+            <Alert><AlertDescription>{it
+              ? 'I dati Retail coprono solo parte del periodo corrente o precedente. Il confronto non è disponibile.'
+              : 'Retail coverage is incomplete for this or the previous period. Comparisons are unavailable.'}</AlertDescription></Alert>
+          )}
+          {!awaitingData && <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+            <KpiTile label={t('brandPulse.kpi.revenue')} value={formatCurrency(cur.revenue, currency)} change={changes?.revenue} vsPrev={vsPrev} />
+            <KpiTile label={t('brandPulse.kpi.units')} value={formatNumber(cur.units)} change={changes?.units} vsPrev={vsPrev} />
+            <KpiTile label={it ? 'Righe ordine' : 'Order items'} value={isSeller ? formatNumber(cur.orders) : '—'} change={isSeller ? changes?.orders : undefined} vsPrev={vsPrev} />
+            <KpiTile label={it ? 'Valore medio per riga' : 'Average item value'} value={isSeller && cur.orders ? formatCurrency(cur.average_order_value, currency) : '—'} change={isSeller && cur.orders ? changes?.average_order_value : undefined} vsPrev={vsPrev} />
+          </div>}
 
           <Card>
             <CardHeader className="pb-3">
@@ -250,18 +256,26 @@ export default function BrandPulse() {
             <CardContent>
               {ads?.is_available ? (
                 <>
-                  <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
-                    <Metric label={t('brandPulse.ads.spend')} value={formatCurrency(ads.spend ?? 0)} />
-                    <Metric label={t('brandPulse.ads.acos')} value={`${(ads.acos ?? 0).toFixed(1)}%`} />
+                  {ads.coverage === 'partial' && <p className="mb-3 text-sm text-muted-foreground">{t('analytics.adsCoverage.partial')}</p>}
+                  <div className="grid grid-cols-2 gap-4 sm:grid-cols-5">
+                    <Metric label={t('brandPulse.ads.spend')} value={ads.spend == null ? '—' : formatCurrency(ads.spend, currency)} />
+                    <Metric label={t('campaign.sales')} value={ads.ad_sales == null ? '—' : formatCurrency(ads.ad_sales, currency)} />
+                    <Metric label={t('brandPulse.ads.acos')} value={ads.acos == null ? '—' : `${ads.acos.toFixed(1)}%`} />
                     <Metric label={t('brandPulse.ads.tacos')} value={ads.tacos == null ? '—' : `${ads.tacos.toFixed(1)}%`} />
-                    <Metric label={t('brandPulse.ads.roas')} value={`${(ads.roas ?? 0).toFixed(2)}×`} />
+                    <Metric label={t('brandPulse.ads.roas')} value={ads.roas == null ? '—' : `${ads.roas.toFixed(2)}×`} />
                   </div>
                   {ads.attribution_window && (
                     <p className="mt-3 text-xs text-muted-foreground">
-                      {t('brandPulse.ads.attribution', { w: ads.attribution_window })}
+                      {attribution === 'mixed'
+                        ? (it ? 'Le finestre di attribuzione variano in base al formato e al profilo.' : 'Attribution windows vary by format and profile.')
+                        : attribution === '7d' || attribution === '14d'
+                          ? t('campaign.attributionSP', { days: parseInt(attribution, 10) })
+                          : t('campaign.attributionNative')}
                     </p>
                   )}
                 </>
+              ) : ads?.coverage ? (
+                <p className="text-sm text-muted-foreground">{t(ads.coverage === 'partial' ? 'analytics.adsCoverage.partial' : 'analytics.adsCoverage.none')}</p>
               ) : (
                 <div className="text-sm">
                   <p className="font-medium">{t('brandPulse.ads.notConnected')}</p>
@@ -277,10 +291,7 @@ export default function BrandPulse() {
                 <CardTitle className="text-base">{t('brandPulse.topAsins')}</CardTitle>
               </CardHeader>
               <CardContent>
-                <AsinTable items={data.top_asins} t={t} />
-                {isSeller && data.top_asins.length > 0 && (
-                  <p className="mt-3 text-xs text-muted-foreground">{t('brandPulse.snapshotNote')}</p>
-                )}
+                <AsinTable items={data.top_asins} t={t} currency={currency} comparable={comparable} />
               </CardContent>
             </Card>
             <Card className="min-w-0">
@@ -288,14 +299,15 @@ export default function BrandPulse() {
                 <CardTitle className="text-base">{t('brandPulse.decliningAsins')}</CardTitle>
               </CardHeader>
               <CardContent>
-                {data.declining_asins.length === 0 ? (
+                {!comparable ? (
+                  <p className="text-sm text-muted-foreground">{it
+                    ? 'Confronto non disponibile. Mancano report per ASIN in uno dei due periodi.'
+                    : 'Comparison unavailable. Product reports are incomplete for one or both periods.'}</p>
+                ) : data.declining_asins.length === 0 ? (
                   <p className="text-sm text-muted-foreground">{t('brandPulse.noDeclining')}</p>
                 ) : (
                   <>
-                    <AsinTable items={data.declining_asins} t={t} />
-                    {isSeller && (
-                      <p className="mt-3 text-xs text-muted-foreground">{t('brandPulse.snapshotNote')}</p>
-                    )}
+                    <AsinTable items={data.declining_asins} t={t} currency={currency} comparable={comparable} />
                   </>
                 )}
               </CardContent>
@@ -308,7 +320,7 @@ export default function BrandPulse() {
             </CardHeader>
             <CardContent className="space-y-3">
               {data.recommendations.length === 0 ? (
-                <p className="text-sm text-muted-foreground">{t('brandPulse.noRecommendations')}</p>
+                <p className="text-sm text-muted-foreground">{it ? 'Nessuna raccomandazione sulla base dei dati disponibili.' : 'No recommendations based on the available data.'}</p>
               ) : (
                 data.recommendations.map((rec, i) => <RecCard key={i} rec={rec} t={t} />)
               )}

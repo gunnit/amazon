@@ -14,14 +14,14 @@ import logging
 import threading
 import time
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 from weakref import WeakKeyDictionary
 
 import httpx
 from fastapi import APIRouter, File, HTTPException, UploadFile, status
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.api.deps import AdminOrganization, CurrentOrganization, CurrentUser, DbSession
 from app.schemas.brand_analysis import (
@@ -81,26 +81,42 @@ def complete_helium10_connection(payload: Helium10Approval, current_user: Curren
     return {"connected": True}
 
 
-@router.get("/helium10/markets")
-async def list_helium10_markets(current_user: CurrentUser, organization: CurrentOrganization):
-    """Market Tracker 360 markets of the connected Helium 10 account."""
+def _market_error(exc: Exception, client) -> str:
     from app.core import helium10
 
-    client = await asyncio.to_thread(helium10.get_brand_client, organization.id)
-    if client is None:
-        return {"connected": False, "markets": [], "error": None}
-    now = time.time()
+    if isinstance(exc, helium10.Helium10QuotaError):
+        return "helium10_quota"
+    if isinstance(exc, (helium10.IncompleteMarketError, BrandAnalysisDataError)):
+        return "helium10_incomplete"
+    if client is not None and not client.available:
+        return "helium10_auth"
+    return "helium10_unavailable"
+
+
+def _authorized_markets(client, refresh: bool = False):
+    now = time.monotonic()
     with _markets_lock:
         when, cached = _markets_cache.get(client, (0.0, None))
-        fresh = cached is not None and now - when < _MARKETS_CACHE_SECONDS
-    if not fresh:
-        try:
-            rows = await asyncio.to_thread(client.list_markets)
-        except Exception as exc:  # network, auth or tool error: show it, don't 500
-            logger.warning("Helium 10 market list failed: %s", exc)
-            error = "helium10_unavailable" if client.available else "helium10_auth"
-            return {"connected": True, "markets": [], "error": error}
-        cached = [
+        if not refresh and cached is not None and now - when < _MARKETS_CACHE_SECONDS:
+            return cached
+    rows = client.list_markets()
+    with _markets_lock:
+        _markets_cache[client] = (now, rows)
+    return rows
+
+
+@router.get("/helium10/markets")
+async def list_helium10_markets(current_user: CurrentUser, organization: CurrentOrganization, refresh: bool = False):
+    """Markets available via the organization's current provider grant."""
+    from app.core import helium10
+
+    client = None
+    try:
+        client = await asyncio.to_thread(helium10.get_brand_client, organization.id)
+        if client is None:
+            return {"connected": False, "markets": [], "error": None}
+        rows = await asyncio.to_thread(_authorized_markets, client, refresh)
+        markets = [
             {
                 "id": int(row["id"]),
                 "name": str(row.get("name") or row["id"]),
@@ -111,9 +127,40 @@ async def list_helium10_markets(current_user: CurrentUser, organization: Current
             for row in rows
             if row.get("id") is not None
         ]
-        with _markets_lock:
-            _markets_cache[client] = (now, cached)
-    return {"connected": True, "markets": cached, "error": None}
+    except Exception as exc:
+        logger.warning("Helium 10 market list failed (%s)", type(exc).__name__)
+        return {"connected": client is not None, "markets": [], "error": _market_error(exc, client)}
+    return {"connected": True, "markets": markets, "error": None}
+
+
+class MarketSnapshotRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    market_id: int = Field(gt=0, strict=True)
+    days: Literal[28, 91] = 28
+
+
+@router.post("/helium10/market-snapshot")
+def helium10_market_snapshot(payload: MarketSnapshotRequest, current_user: CurrentUser, organization: CurrentOrganization):
+    """Read an MT360 market only on request, without any Amazon account context."""
+    from app.core import helium10
+    from app.services.brand_analysis_sources import Helium10MarketDataSource
+
+    client = None
+    try:
+        client = helium10.get_brand_client(organization.id)
+        if client is None:
+            raise HTTPException(409, "helium10_auth")
+        market = next((m for m in _authorized_markets(client) if m["id"] == payload.market_id), None)
+        if market is None:
+            raise HTTPException(404, "helium10_market_missing")
+        source = Helium10MarketDataSource(market_id=payload.market_id, client=client, market=market)
+        return source.recent_market(payload.days)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        code = _market_error(exc, client)
+        logger.warning("Helium 10 market snapshot failed (%s)", type(exc).__name__)
+        raise HTTPException(429 if code == "helium10_quota" else 502, code) from None
 
 
 def _source_to_response(source) -> BrandAnalysisSourceFileResponse:

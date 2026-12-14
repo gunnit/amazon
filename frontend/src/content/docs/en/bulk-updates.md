@@ -10,7 +10,7 @@ In **Catalog > Bulk update**:
 2. Edit **only the cells to change**. An **empty cell keeps the current value**: there is no way to clear a field with the file. So a file that fills only `bullet_2` leaves the other bullets alone.
 3. **Upload file** (.xlsx or .csv, 10 MB maximum) and choose how to use it. A file may hold at most **300 changed rows**: one with more is refused as a whole (no request created, no keyword saved) and must be split into several files.
 
-Limits per row: title 200 characters, bullets 500, description 2000, item highlights 125, backend keywords 250 bytes; image URLs must start with `https://`. Rows over the limits are not used and are listed with the problem. Images are replaced position by position and none is deleted.
+Each row allows 200 characters for the title, 500 per bullet, 2000 for the description, 125 for item highlights and 249 UTF-8 bytes for backend keywords. Image URLs must start with `https://`. Rows over the limits are not used and are listed with the problem. Images are replaced position by position and none is deleted.
 
 ## Two ways to use a file
 

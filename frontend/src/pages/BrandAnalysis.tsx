@@ -49,6 +49,8 @@ import { useAuthStore } from '@/store/authStore'
 import { ReportTable, type ReportColumn } from '@/components/shared/ReportTable'
 import { SectionMark } from '@/components/shared/SectionMark'
 import { BrandOverviewCharts } from '@/components/brand-analysis/BrandOverviewCharts'
+import HeliumResearch from '@/components/brand-analysis/HeliumResearch'
+import { Helium10MarketSnapshot, marketError } from '@/components/brand-analysis/Helium10MarketSnapshot'
 import { accountsApi, brandAnalysisApi, type Helium10Market } from '@/services/api'
 import type {
   AmazonAccount,
@@ -379,13 +381,25 @@ export default function BrandAnalysis() {
   const [helium10MarketId, setHelium10MarketId] = useState<string>('')
   const [completingApproval, setCompletingApproval] = useState(false)
 
+  const marketListKey = ['brand-analysis', 'helium10-markets', organization?.id]
   const helium10MarketsQuery = useQuery({
-    queryKey: ['brand-analysis', 'helium10-markets', organization?.id],
+    queryKey: marketListKey,
     queryFn: () => brandAnalysisApi.helium10Markets(),
-    enabled: showHelium10 && !completingApproval,
+    enabled: showHelium10 && !completingApproval && !!organization?.id,
+    retry: false,
+    refetchOnWindowFocus: false,
     staleTime: 10 * 60 * 1000,
   })
+  const refreshMarkets = useMutation({
+    mutationFn: async () => ({ key: marketListKey, data: await brandAnalysisApi.helium10Markets(true) }),
+    onSuccess: ({ key, data }) => {
+      queryClient.setQueryData(key, data)
+      setHelium10MarketId('')
+    },
+    onError: () => toast({ variant: 'destructive', title: marketError(null, uiLanguage === 'it') }),
+  })
   const helium10Markets = helium10MarketsQuery.data?.markets ?? []
+  const selectedMarket = helium10Markets.find((item) => String(item.id) === helium10MarketId)
 
   const { data: accounts } = useQuery<AmazonAccount[]>({
     queryKey: ['accounts'],
@@ -1215,7 +1229,10 @@ export default function BrandAnalysis() {
                 variant="outline"
                 size="lg"
                 className={cn(ghostButton, showHelium10 && 'border-foreground')}
-                onClick={() => setShowHelium10((open) => !open)}
+                onClick={() => {
+                  if (!showHelium10) setAccountChoice('none')
+                  setShowHelium10((open) => !open)
+                }}
                 aria-expanded={showHelium10}
               >
                 <BarChart3 className="mr-2 h-4 w-4" />
@@ -1225,9 +1242,20 @@ export default function BrandAnalysis() {
 
             {showHelium10 ? (
               <div className="border-l-2 border-foreground/40 pl-5">
-                <p className={eyebrow}>{t('brandAnalysis.helium10.title')}</p>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className={eyebrow}>{t('brandAnalysis.helium10.title')}</p>
+                  {helium10MarketsQuery.data?.connected && !helium10MarketsQuery.data.error && (
+                    <Button size="sm" variant="ghost" onClick={() => refreshMarkets.mutate()}
+                      disabled={helium10MarketsQuery.isFetching || refreshMarkets.isPending}>
+                      <RefreshCw className={cn('mr-2 h-4 w-4', refreshMarkets.isPending && 'animate-spin')} />
+                      {uiLanguage === 'it' ? 'Aggiorna mercati' : 'Refresh markets'}
+                    </Button>
+                  )}
+                </div>
                 <p className="mt-1.5 max-w-2xl text-sm leading-6 text-muted-foreground">
-                  {t('brandAnalysis.helium10.hint')}
+                  {uiLanguage === 'it'
+                    ? 'Seleziona un mercato Helium 10 per analizzare le stime recenti, anche senza un account Amazon. La presentazione storica usa il marchio indicato sopra o, se vuoto, il nome del mercato.'
+                    : 'Select a Helium 10 market for recent estimates. No Amazon account is required. The historical deck uses the brand above or, if blank, the market name.'}
                 </p>
                 {completingApproval || helium10MarketsQuery.isLoading ? (
                   <p className="mt-4 flex items-center gap-2 text-sm text-muted-foreground">
@@ -1236,7 +1264,9 @@ export default function BrandAnalysis() {
                   </p>
                 ) : helium10MarketsQuery.isError || helium10MarketsQuery.data?.error ? (
                   <div className="mt-4 space-y-2">
-                    <p className="text-sm text-destructive">{t(helium10MarketsQuery.data?.error === 'helium10_auth' ? 'brandAnalysis.helium10.reconnect' : 'brandAnalysis.helium10.unavailable')}</p>
+                    <p className="text-sm text-destructive">{helium10MarketsQuery.data?.error === 'helium10_auth'
+                      ? t('brandAnalysis.helium10.reconnect')
+                      : marketError(helium10MarketsQuery.data?.error, uiLanguage === 'it')}</p>
                     <Button variant="outline" disabled={helium10MarketsQuery.isFetching} onClick={() => helium10MarketsQuery.refetch()}>{t('brandIntelligence.action.retry')}</Button>
                   </div>
                 ) : helium10MarketsQuery.data && !helium10MarketsQuery.data.connected ? (
@@ -1273,7 +1303,7 @@ export default function BrandAnalysis() {
                     </div>
                     <Button
                       onClick={handleHelium10}
-                      disabled={!helium10MarketId || helium10Mutation.isPending}
+                      disabled={!selectedMarket || helium10Mutation.isPending}
                       size="lg"
                       className={inkButton}
                     >
@@ -1282,8 +1312,14 @@ export default function BrandAnalysis() {
                       ) : (
                         <Play className="mr-2 h-4 w-4" />
                       )}
-                      {t('brandAnalysis.helium10.create')}
+                      {t('brandAnalysis.helium10.create')} 2024–2025
                     </Button>
+                    {selectedMarket && (
+                      <Helium10MarketSnapshot
+                        key={`${organization?.id}-${selectedMarket.id}`}
+                        marketId={selectedMarket.id}
+                      />
+                    )}
                   </div>
                 )}
                 {organization?.my_role === 'admin' && !completingApproval &&
@@ -1292,6 +1328,8 @@ export default function BrandAnalysis() {
                       {t('brandAnalysis.helium10.authorize')}
                     </Button>
                   ) : null}
+                {helium10MarketsQuery.data?.connected && !helium10MarketsQuery.data.error &&
+                  <HeliumResearch key={organization?.id} />}
               </div>
             ) : null}
           </div>

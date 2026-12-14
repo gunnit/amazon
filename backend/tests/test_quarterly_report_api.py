@@ -194,6 +194,21 @@ def test_quarterly_schedule_accepts_hour_and_minute_only():
     assert _schedule().frequency == "quarterly"
 
 
+def test_quarterly_review_supports_download_only_and_preserves_email_recipients():
+    assert _schedule(recipients=[], format="pptx").recipients == []
+    assert _schedule(format="excel").format == "pptx"
+    assert _schedule().recipients == ["team@example.com"]
+    with pytest.raises(ValueError):
+        _schedule(recipients=["invalid"])
+
+
+@pytest.mark.parametrize("changes", [{"recipients": []}, {"format": "pptx"}])
+def test_operational_reports_require_email_and_operational_formats(changes):
+    with pytest.raises(ValueError):
+        _schedule(report_types=["sales"], frequency="weekly", **changes,
+                  schedule_config={"weekday": 0, "hour": 8, "minute": 0})
+
+
 @pytest.mark.parametrize(
     "overrides",
     [

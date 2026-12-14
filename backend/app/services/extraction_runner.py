@@ -379,7 +379,8 @@ async def _backfill_ads_history(account_id: UUID, session_factory) -> List[str]:
 
 
 async def _run_sales_backfill(
-    account_id: UUID, session_factory, start_date: date, end_date: date
+    account_id: UUID, session_factory, start_date: date, end_date: date,
+    *, vendor_gaps: Optional[List[Tuple[date, date]]] = None,
 ) -> None:
     """Run the historical sales backfill over [start_date, end_date] and record
     its outcome in the last_backfill_* fields; sellers then get the best-effort
@@ -395,14 +396,23 @@ async def _run_sales_backfill(
         try:
             organization = await service._load_organization(account)
             if is_vendor:
-                count = await service.backfill_vendor_sales_data(
-                    account, organization, start_date=start_date, end_date=end_date
-                )
+                # Restart only missing spans. A four-year recovery should not
+                # spend the quota reloading recent complete months after a deploy.
+                spans = vendor_gaps if vendor_gaps is not None else [(start_date, end_date)]
+                count = skipped = 0
+                for index, (first, last) in enumerate(spans):
+                    count += await service.backfill_vendor_sales_data(
+                        account, organization, start_date=first, end_date=last
+                    )
+                    skipped += service.backfill_windows_skipped
+                    if getattr(service, 'vendor_sales_marketplace_mismatch', False):
+                        skipped += len(spans) - index - 1
+                        break
             else:
                 count = await service.backfill_sales_data(
                     account, organization, start_date=start_date, end_date=end_date
                 )
-            skipped = service.backfill_windows_skipped
+                skipped = service.backfill_windows_skipped
             account.last_backfill_status = (
                 BackfillStatus.PARTIAL.value if skipped else BackfillStatus.SUCCESS.value
             )
@@ -730,11 +740,7 @@ async def _claim_resumable_backfills(session_factory) -> List[UUID]:
 
 
 async def _resume_backfill_one(account_id: UUID, session_factory) -> None:
-    """Resume a claimed backfill from its earliest missing daily-total date.
-
-    Re-runs the sales backfill (plus the seller history extras) over
-    [first hole, original range end]; when the recorded range has no holes the
-    backfill is marked successful without calling Amazon."""
+    """Resume missing Vendor shipment spans or the Seller range from the first gap."""
     from app.models.sales_data import SalesData
     from app.services.data_extraction import DAILY_TOTAL_ASIN, VENDOR_REPORT_LAG_DAYS
 
@@ -757,15 +763,17 @@ async def _resume_backfill_one(account_id: UUID, session_factory) -> None:
         detect_end = min(range_end, date.today() - timedelta(days=lag_days))
 
         missing: List[Tuple[date, date]] = []
+        vendor = account.account_type == AccountType.VENDOR
         if range_start <= detect_end:
-            rows = await db.execute(
-                select(SalesData.date).where(
-                    SalesData.account_id == account.id,
-                    SalesData.asin == DAILY_TOTAL_ASIN,
-                    SalesData.date >= range_start,
-                    SalesData.date <= detect_end,
-                )
+            query = select(SalesData.date).where(
+                SalesData.account_id == account.id,
+                SalesData.asin == DAILY_TOTAL_ASIN,
+                SalesData.date >= range_start,
+                SalesData.date <= detect_end,
             )
+            if vendor:
+                query = query.where(SalesData.shipped_units.is_not(None), SalesData.shipped_revenue.is_not(None))
+            rows = await db.execute(query)
             existing = {row[0] for row in rows.all()}
             missing = _missing_date_windows(existing, range_start, detect_end)
 
@@ -794,7 +802,8 @@ async def _resume_backfill_one(account_id: UUID, session_factory) -> None:
         "Resuming backfill for %s from %s (recorded range %s..%s)",
         account_name, resume_start, range_start, range_end,
     )
-    await _run_sales_backfill(account_id, session_factory, resume_start, range_end)
+    await _run_sales_backfill(account_id, session_factory, resume_start, range_end,
+                              vendor_gaps=missing if vendor else None)
 
 
 def _run_backfill_resume(account_ids: List[UUID]) -> None:
@@ -1324,20 +1333,22 @@ def run_pending_advertising_reports() -> dict:
 
 async def list_pending_vendor_inventory_account_ids(db: AsyncSession, *, limit: int = 10) -> List[UUID]:
     from app.models.vendor_inventory_report import VendorInventoryReportRequest as Receipt
+    from app.services.vendor_inventory_receipts import due_inventory_requests
 
+    due = func.coalesce(Receipt.poll_after, Receipt.requested_at)
     return list(await db.scalars(
         select(AmazonAccount.id).join(Receipt, Receipt.account_id == AmazonAccount.id).where(
             AmazonAccount.is_active.is_(True),
             AmazonAccount.account_type == AccountType.VENDOR,
             AmazonAccount.sp_api_refresh_token_encrypted != "",
             Receipt.marketplace_id == AmazonAccount.marketplace_id,
-            Receipt.status == "pending", Receipt.poll_after <= func.now(),
-        ).group_by(AmazonAccount.id).order_by(func.min(Receipt.poll_after), AmazonAccount.id).limit(limit)
+            due_inventory_requests(),
+        ).group_by(AmazonAccount.id).order_by(func.min(due), AmazonAccount.id).limit(limit)
     ))
 
 
 def run_pending_vendor_inventory_reports() -> dict:
-    """Check at most one stored weekly request per account without waiting for report generation."""
+    """Poll one stored ID or retry one unpublished week per account without awaiting generation."""
     from app.services.vendor_inventory_receipts import VendorInventoryReceipts
 
     async def resume(db, account):

@@ -656,7 +656,7 @@ def process_report_background(
                         await _set_progress("Fetching product data...", 15)
                         reference_asin = selected_reference_asin or search_query.upper()
                         product_snapshot = _fetch_product_data(
-                            client, reference_asin
+                            client, reference_asin, organization_id=report.organization_id
                         )
                         report.product_snapshot = product_snapshot
                         report.source_asin = reference_asin
@@ -684,7 +684,7 @@ def process_report_background(
                             await _set_progress("Fetching reference product...", 20)
                             reference_asin = selected_reference_asin
                             product_snapshot = _fetch_product_data(
-                                client, reference_asin
+                                client, reference_asin, organization_id=report.organization_id
                             )
                             sample_size = len(seeded_competitor_asins) + 1
                             comp_asins = [
@@ -711,7 +711,7 @@ def process_report_background(
 
                             await _set_progress("Fetching reference product...", 20)
                             product_snapshot = _fetch_product_data(
-                                client, reference_asin
+                                client, reference_asin, organization_id=report.organization_id
                             )
                             sample_size = len(raw)
                             comp_asins = [
@@ -737,7 +737,7 @@ def process_report_background(
                         await _set_progress(
                             f"Analyzing competitor {i + 1}/{total_comps}...", pct
                         )
-                        comp_data.append(_fetch_product_data(client, asin))
+                        comp_data.append(_fetch_product_data(client, asin, organization_id=report.organization_id))
                         time.sleep(0.5)
                     report.competitor_data = comp_data
                     if discovery_errors and isinstance(report.product_snapshot, dict):
@@ -752,7 +752,7 @@ def process_report_background(
                     # Step 1: Fetch source product
                     await _set_progress("Fetching product data...", 10)
                     product_snapshot = _fetch_product_data(
-                        client, report.source_asin
+                        client, report.source_asin, organization_id=report.organization_id
                     )
                     report.product_snapshot = product_snapshot
 
@@ -811,7 +811,7 @@ def process_report_background(
                             f"Analyzing competitor {i + 1}/{total_comps}...", pct
                         )
                         comp_data.append(
-                            _fetch_product_data(client, comp_asin)
+                            _fetch_product_data(client, comp_asin, organization_id=report.organization_id)
                         )
                         time.sleep(0.5)
                     report.competitor_data = comp_data
@@ -1188,7 +1188,7 @@ def _extract_offers_metadata(payload: Any) -> tuple[Optional[int], Optional[str]
     return sellers_count, buy_box_owner
 
 
-def _fetch_product_data(client, asin: str, *, enrich_third_party: bool = True) -> dict:
+def _fetch_product_data(client, asin: str, *, enrich_third_party: bool = True, organization_id=None) -> dict:
     """Fetch product catalog details and competitive pricing for an ASIN.
 
     ``enrich_third_party=False`` for ASINs the connected account owns: Helium 10
@@ -1347,7 +1347,7 @@ def _fetch_product_data(client, asin: str, *, enrich_third_party: bool = True) -
     # Runs after status so an estimated price never fakes an "active" listing.
     if enrich_third_party:
         try:
-            helium10.fill_snapshot_gaps(snapshot, client.marketplace)
+            helium10.fill_snapshot_gaps(snapshot, client.marketplace, organization_id=organization_id)
         except Exception as exc:
             logger.warning("Helium 10 enrichment failed for %s: %s", asin, exc)
 

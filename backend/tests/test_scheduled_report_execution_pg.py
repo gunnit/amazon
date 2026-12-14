@@ -2,8 +2,10 @@
 import asyncio
 import os
 from datetime import datetime, timedelta, timezone
+from io import BytesIO
 from unittest.mock import AsyncMock, Mock
 from uuid import UUID, uuid4
+from zipfile import ZipFile
 
 import pytest
 import pytest_asyncio
@@ -14,8 +16,10 @@ from app.db import session
 from app.models.amazon_account import AccountType, AmazonAccount
 from app.models.scheduled_report import ScheduledReport, ScheduledReportRun
 from app.models.user import Organization
+from app.schemas.report import ScheduledReportCreate, ScheduledReportUpdate
 from app.services import scheduled_report_service as reports
 from app.services.notification_service import NotificationService
+from app.services.quarterly_report import service as quarterly
 from workers.tasks import scheduled_reports as tasks
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.skipif(not os.getenv("TEST_DATABASE_URL"), reason="requires PostgreSQL")]
@@ -103,6 +107,54 @@ async def test_run_now_preserves_automatic_schedule_and_disabled_schedules(setup
         await service.toggle_schedule(schedule, False)
         await service.create_run(schedule)
         assert schedule.next_run_at is None
+
+
+@pytest.mark.parametrize("email", [False, True])
+async def test_quarterly_download_uses_original_account_and_delivery_mode(setup, monkeypatch, email):
+    sessions, config, send = setup
+    # Render a real deck without contacting the external insight provider.
+    monkeypatch.setattr(quarterly, "build_insights", lambda _: [])
+    deck = AsyncMock(wraps=reports.generate_quarterly_deck)
+    monkeypatch.setattr(reports, "generate_quarterly_deck", deck)
+    if not email:
+        monkeypatch.setattr(reports.settings, "SENDGRID_API_KEY", "")
+        monkeypatch.setattr(reports.settings, "ENABLE_INPROCESS_SCHEDULER", False)
+        monkeypatch.setattr(reports.settings, "EXECUTE_TASKS_INLINE", False)
+    addresses = ["quarter@example.org"]
+    account_id = UUID(config.account_ids[0])
+    async with sessions() as db:
+        org = await db.get(Organization, config.organization_id)
+        service = reports.ScheduledReportService(db)
+        schedule = await service.create_schedule(org, None, ScheduledReportCreate(
+            name="Quarter", report_types=["quarterly_review"], frequency="quarterly", format="pptx",
+            timezone="Europe/Rome", account_ids=[account_id], recipients=addresses if email else [],
+            schedule_config={"hour": 9, "minute": 0}, parameters={"language": "it"},
+        ))
+        assert schedule.next_run_at and schedule.format == "pptx"
+        run = await service.create_run(schedule, datetime(2026, 10, 1, 8, tzinfo=timezone.utc))
+        await service.update_schedule(schedule, org, ScheduledReportUpdate(
+            recipients=[] if email else addresses, account_ids=[], parameters={"language": "en"},
+        ))
+        await db.commit()
+    await asyncio.to_thread(reports.process_scheduled_report_run_job, str(run.id))
+    await asyncio.to_thread(reports.deliver_scheduled_report_run_job, str(run.id))
+    scope = deck.await_args.args[1]
+    assert (scope.account_ids, scope.year, scope.quarter, scope.language) == ([account_id], 2026, 3, "it")
+    async with sessions() as db:
+        stored = await db.get(ScheduledReportRun, run.id)
+        assert stored.artifact_filename == "report-trimestrale-2026-Q3.pptx"
+        with ZipFile(BytesIO(stored.artifact_data)) as presentation:
+            assert "ppt/slides/slide1.xml" in presentation.namelist()
+        assert stored.completed_at and not stored.error_message
+        assert reports.scheduled_report_run_to_response(stored).download_ready
+        if email:
+            assert (stored.status, stored.delivery_status) == ("delivered", "sent")
+            assert send.await_args.kwargs["to_emails"] == addresses
+            send.assert_awaited_once()
+        else:
+            assert (stored.status, stored.delivery_status) == ("generated", "download_only")
+            tasks.deliver_scheduled_report_run_task.delay.assert_not_called()
+            send.assert_not_awaited()
 
 
 async def test_generation_database_error_records_failure(setup, monkeypatch):

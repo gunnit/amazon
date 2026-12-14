@@ -66,6 +66,53 @@ test('campaign presentation mode carries over when opening quarterly export', as
   await expect(page.getByRole('switch', { name: 'Modalità presentazione' })).toBeChecked()
 })
 
+test('quarterly schedules default to a downloadable per-account deck without email', async ({ page }) => {
+  await page.route('**/reports/email-status', route => route.fulfill({ json: {
+    email_configured: false, sender_verified: false, worker_available: true,
+  } }))
+  const saved: Record<string, unknown>[] = []
+  await page.route('**/reports/schedules', route => {
+    if (route.request().method() === 'GET') return route.fulfill({ json: saved })
+    const schedule = { id: 'schedule', ...route.request().postDataJSON() }
+    saved.push(schedule)
+    return route.fulfill({ json: schedule })
+  })
+  await page.goto('/performance?tab=export')
+  await page.getByRole('button', { name: 'Nuova schedulazione' }).click()
+  const dialog = page.getByRole('dialog')
+  await dialog.getByLabel('Nome schedulazione').fill('Review QA')
+  await dialog.getByRole('combobox').first().click()
+  await page.getByRole('option', { name: 'Trimestrale' }).click()
+  await dialog.getByRole('checkbox', { name: 'Vendor QA' }).check()
+  const send = dialog.getByRole('switch', { name: 'Invia la presentazione anche via email' })
+  await expect(send).not.toBeChecked()
+  const create = dialog.getByRole('button', { name: 'Crea schedulazione' })
+  await send.check()
+  await expect(create).toBeDisabled()
+  await dialog.getByLabel('Destinatari').fill('qa@example.org')
+  await expect(create).toBeEnabled()
+  await send.uncheck()
+  await create.click()
+  await expect(page.getByText(/Solo download/)).toBeVisible()
+  expect(saved).toHaveLength(1)
+  expect(saved[0]).toMatchObject({
+    name: 'Review QA', frequency: 'quarterly', format: 'pptx', recipients: [],
+    account_ids: [accountId], report_types: ['quarterly_review'],
+  })
+  await page.route('**/reports/schedules/schedule/runs?**', route => route.fulfill({ json: [{
+    id: 'run', scheduled_report_id: 'schedule', status: 'generated', delivery_status: 'download_only',
+    triggered_at: '2026-10-01T10:00:00Z', period_start: '2026-07-01', period_end: '2026-09-30',
+    download_ready: true, artifact_filename: ordinaryName, recipients: [],
+  }] }))
+  await page.route('**/reports/schedules/runs/run/download', route =>
+    route.fulfill({ contentType: pptx, body: 'fixture report' }))
+  await page.getByRole('button', { name: 'Storico', exact: true }).click()
+  await expect(dialog.getByText(/Solo download/)).toBeVisible()
+  const download = page.waitForEvent('download')
+  await dialog.getByRole('button', { name: 'Scarica', exact: true }).click()
+  expect((await download).suggestedFilename()).toBe(ordinaryName)
+})
+
 for (const [scenario, headers] of [
   ['ordinary report', { 'Content-Disposition': `attachment; filename="${ordinaryName}"` }],
   ['missing filename', {}],

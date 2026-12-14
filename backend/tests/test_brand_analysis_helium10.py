@@ -250,3 +250,79 @@ def test_amazon_held_buy_box_counts_with_the_brand_on_every_slide():
     # Testbrand rows: Amazon holds the Buy Box on 3 ASINs, a pharmacy on 1.
     assert "Buy Box del marchio o di Amazon su 3 ASIN" in text
     assert "Buy Box del marchio su 0 ASIN" not in text
+
+
+@pytest.mark.parametrize("days,start", [(28, "2026-11-08"), (91, "2026-09-06")])
+def test_market_snapshot_uses_complete_weeks_and_all_brands(days, start):
+    rows = [
+        {**_item(1, 150.25, 30), "reviews": 0, "rating": 6, "unrelated": "private"},
+        {**_item(2, 650, 200, brand="Other"), "reviews": None},
+    ]
+    client = FakeClient(years={2026: rows}, markets=[{**MARKET, "parentDataMode": "false"}])
+    result = _source(client, today=date(2026, 12, 14)).recent_market(days)
+    assert result["total_revenue"] == 800.25
+    assert result["total_units"] == 230
+    assert result["currency"] == "EUR"
+    assert result["source"] == "helium10_mt360"
+    assert result["start_date"] == start and result["end_date"] == "2026-12-05"
+    assert client.calls[-1] == ("market_products", 42, start, "2026-12-05", False)
+    first, second = result["products"]
+    assert first["brand"] == "Other" and first["reviews"] is None
+    assert second["reviews"] == 0 and second["rating"] is None and "unrelated" not in second
+
+
+def test_market_snapshot_empty_is_unknown_and_duplicates_do_not_inflate_totals():
+    assert _source(FakeClient(years={})).recent_market(28)["total_revenue"] is None
+    row = _item(3, 10.25, 5)
+    with pytest.raises(BrandAnalysisDataError, match="repeated ASIN"):
+        _source(FakeClient(years={2026: [row, row]})).recent_market(28)
+    with pytest.raises(BrandAnalysisDataError, match="totalSales"):
+        _source(FakeClient(years={2026: [{**row, "totalSales": False}]})).recent_market(28)
+
+
+def test_mt360_excludes_similar_brand_names_even_when_present_both_years():
+    from app.services.brand_analysis_service import mt360_brand_scope
+    rows = [_item(1, 12, 2, brand="  TestBRAND "), _item(2, 50, 7, brand="Testbrand Plus")]
+    source = _source(FakeClient(years={2024: rows, 2025: rows}))
+    a, b = [asyncio.run(source.fetch_year(year)) for year in (2024, 2025)]
+    before, after, scope = mt360_brand_scope(a, b, "Testbrand", "Mixed market")
+    assert scope == "brand" and len(before) == len(after) == 1
+    metrics = calculate_brand_metrics(a, b, brand_name="Testbrand", language="it")
+    assert metrics["total_revenue_2025"] == 12
+
+
+def test_market_snapshot_authorized_scope_uses_same_grant_cache_and_safe_errors(monkeypatch):
+    from app.api.v1 import brand_analysis as api
+    from app.core import helium10
+    from fastapi import HTTPException
+
+    org = SimpleNamespace(id=uuid4())
+    client = FakeClient()
+    client.available = True
+    monkeypatch.setattr(helium10, "get_brand_client", lambda oid: client if oid == org.id else None)
+    monkeypatch.setattr(api, "_markets_cache", {})
+    asyncio.run(api.list_helium10_markets(None, org))
+    request = api.MarketSnapshotRequest(market_id=42)
+    api.helium10_market_snapshot(request, None, org)
+    assert client.calls.count(("list_markets",)) == 1
+    asyncio.run(api.list_helium10_markets(None, org, refresh=True))
+    assert client.calls.count(("list_markets",)) == 2
+    with pytest.raises(ValueError):
+        api.MarketSnapshotRequest(market_id=42, days=40)
+    with pytest.raises(ValueError):
+        api.MarketSnapshotRequest(market_id=42, account_id="unknown")
+    with pytest.raises(HTTPException) as err:
+        api.helium10_market_snapshot(api.MarketSnapshotRequest(market_id=78), None, org)
+    assert err.value.status_code == 404
+    with pytest.raises(HTTPException) as err:
+        api.helium10_market_snapshot(request, None, SimpleNamespace(id=uuid4()))
+    assert err.value.status_code == 409
+    assert sum(c[0] == "market_products" for c in client.calls) == 1
+
+    def over_quota(*args, **kwargs):
+        raise helium10.Helium10QuotaError("untrusted response body")
+
+    monkeypatch.setattr(client, "market_products", over_quota)
+    with pytest.raises(HTTPException) as err:
+        api.helium10_market_snapshot(request, None, org)
+    assert err.value.status_code == 429 and err.value.detail == "helium10_quota"

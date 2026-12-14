@@ -3,8 +3,8 @@
 Uses the same per-ASIN fetch as market research reports (Catalog + Product
 Pricing APIs). Data lands in ``competitors`` (current state) and
 ``competitor_history`` (one row per competitor per day) so price/BSR trends
-survive across days. Reviews/rating stay NULL when Amazon does not expose
-them — the UI renders that honestly instead of inventing values.
+survive across days. On explicit request Helium 10 can fill missing review
+metrics for tracked products, without changing price, BSR, or prior values.
 """
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ import logging
 from typing import Optional
 from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -103,7 +103,9 @@ class CompetitorTrackingService:
         """
         from app.services.market_research_service import _fetch_product_data
 
-        snapshot = await asyncio.to_thread(_fetch_product_data, client, competitor.asin)
+        snapshot = await asyncio.to_thread(
+            _fetch_product_data, client, competitor.asin, organization_id=competitor.organization_id,
+        )
         fields = snapshot_to_fields(snapshot)
         previous_price = competitor.current_price
 
@@ -218,6 +220,74 @@ class CompetitorTrackingService:
             )
         )
         rule.last_triggered_at = now
+
+    async def fill_missing_reviews(self, organization_id: UUID) -> dict:
+        """Explicit, quota-limited lookup of missing review metrics for tracked ASINs."""
+        from app.core import helium10
+
+        result = await self.db.execute(
+            select(Competitor)
+            .where(
+                Competitor.organization_id == organization_id,
+                Competitor.is_tracking.is_(True),
+                or_(Competitor.rating.is_(None), Competitor.review_count.is_(None)),
+            )
+            .order_by(Competitor.created_at, Competitor.id)
+            .limit(helium10.MARKET_SEARCH_CALL_CAP)
+        )
+        competitors = result.scalars().all()
+        summary = {"checked": 0, "updated": 0, "error": None}
+        if not competitors:
+            return summary
+        client = await asyncio.to_thread(helium10.get_brand_client, organization_id)
+        if client is None or not client.available:
+            return {**summary, "error": "helium10_auth"}
+
+        # Complete network reads before acquiring write locks. Coalesce on
+        # conflict so a concurrent SP-API snapshot and today's history win.
+        observations = []
+        for competitor in competitors:
+            try:
+                raw = await asyncio.to_thread(
+                    client.get_listing_details, competitor.asin, competitor.marketplace, strict=True,
+                )
+                metrics = helium10.extract_metrics(raw, asin=competitor.asin, country=competitor.marketplace)
+                summary["checked"] += 1
+            except helium10.Helium10QuotaError:
+                summary["error"] = "helium10_quota"
+                break
+            except Exception as exc:
+                logger.warning("Helium 10 competitor lookup failed (%s)", type(exc).__name__)
+                summary["error"] = "helium10_unavailable" if client.available else "helium10_auth"
+                break
+            fields = {
+                key: metrics[key] for key in ("rating", "review_count")
+                if key in metrics and getattr(competitor, key) is None
+            }
+            if fields:
+                observations.append((competitor.id, fields))
+
+        for competitor_id, fields in observations:
+            changed = await self.db.execute(
+                update(Competitor)
+                .where(
+                    Competitor.id == competitor_id,
+                    Competitor.organization_id == organization_id,
+                    Competitor.is_tracking.is_(True),
+                    or_(*(getattr(Competitor, key).is_(None) for key in fields)),
+                )
+                .values({key: func.coalesce(getattr(Competitor, key), value) for key, value in fields.items()})
+                .returning(Competitor.id)
+            )
+            if changed.scalar_one_or_none() is None:
+                continue
+            insert = pg_insert(CompetitorHistory).values(competitor_id=competitor_id, date=date.today(), **fields)
+            await self.db.execute(insert.on_conflict_do_update(
+                constraint="uq_competitor_history_competitor_date",
+                set_={key: func.coalesce(getattr(CompetitorHistory, key), insert.excluded[key]) for key in fields},
+            ))
+            summary["updated"] += 1
+        return summary
 
     async def sync_organization(self, organization_id: UUID) -> int:
         """Snapshot every tracked competitor of an organization once."""
