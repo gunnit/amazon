@@ -55,7 +55,7 @@ DEFAULT_RULES: dict[str, RuleConfig] = {
         _cfg("main_image", True, min_fill=0.85),
         _cfg("video", False),
         _cfg("aplus", False, min_modules=4),
-        _cfg("backend_keywords", False, max_bytes=250, min_bytes=100),
+        _cfg("backend_keywords", False, max_bytes=249, min_bytes=100),
         _cfg(
             "attributes",
             True,
@@ -151,11 +151,13 @@ def _item_highlights(c: ListingContent, ctx: RuleContext, cfg: RuleConfig):
     limit = _param(cfg, "max_length")
     if len(text) > limit:
         return _res("yellow", "too_long", length=len(text), limit=limit)
+    if " ".join(text.casefold().split()) == " ".join((c.title or "").casefold().split()):
+        return _res("yellow", "repeats_title", length=len(text), limit=limit)
     return _res("green", "ok", length=len(text), limit=limit)
 
 
 def _bullets(c: ListingContent, ctx: RuleContext, cfg: RuleConfig):
-    bullets = [b for b in c.bullets if b and b.strip()]
+    bullets = {" ".join(b.casefold().split()) for b in c.bullets if b and b.strip()}
     target, minimum = _param(cfg, "target_count"), _param(cfg, "min_count")
     keyword_checked = ctx.main_keyword is not None
     details: dict = {"count": len(bullets), "target": target, "keyword_checked": keyword_checked}
@@ -183,7 +185,7 @@ def _description(c: ListingContent, ctx: RuleContext, cfg: RuleConfig):
 
 
 def _images(c: ListingContent, ctx: RuleContext, cfg: RuleConfig):
-    count = len(c.images)
+    count = len({image.url for image in c.images if image.url})
     target, minimum = _param(cfg, "target_count"), _param(cfg, "min_count")
     details = {"count": count, "target": target}
     if count >= target:
@@ -211,6 +213,10 @@ def _main_image(c: ListingContent, ctx: RuleContext, cfg: RuleConfig):
 
 
 def _video(c: ListingContent, ctx: RuleContext, cfg: RuleConfig):
+    if c.has_video is True:
+        return _res("green", "ok")
+    if c.has_video is False:
+        return _res("red", "missing")
     return _res("grey", "not_exposed")
 
 
@@ -226,6 +232,8 @@ def _aplus(c: ListingContent, ctx: RuleContext, cfg: RuleConfig):
         return _res("red", "missing", modules=0, target=minimum, **details)
     if count < minimum:
         return _res("yellow", "too_few", modules=count, target=minimum, **details)
+    if details.get("text_module_count") == 0 or details.get("image_module_count") == 0:
+        return _res("yellow", "incomplete", modules=count, target=minimum, **details)
     return _res("green", "ok", modules=count, target=minimum, **details)
 
 
@@ -267,7 +275,10 @@ def _attributes(c: ListingContent, ctx: RuleContext, cfg: RuleConfig):
         return _res("grey", "unavailable")
 
     def present(name: str) -> bool:
-        return any(_filled(item) for item in c.attributes.get(name) or [])
+        return any(
+            _filled(item) for item in c.attributes.get(name) or []
+            if not isinstance(item, dict) or item.get("marketplace_id") in (None, c.marketplace_id)
+        )
 
     missing_required = [a for a in ctx.required_attributes if not present(a)]
     if missing_required:

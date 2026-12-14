@@ -1,6 +1,6 @@
 from types import SimpleNamespace
 
-from app.services.catalog_monitor.content import ImageRef, ListingContent
+from app.services.catalog_monitor.content import ImageRef, ListingContent, content_from_catalog, merge_listing
 from app.services.catalog_monitor.images import ImageAnalysis
 from app.services.catalog_monitor.rule_config import resolve_rule_configs
 from app.services.catalog_monitor.rules import (
@@ -148,9 +148,23 @@ def test_main_image_fill_and_details():
     assert res(good(), ctx(main_image=ImageAnalysis(True, 0.85, 10, 10)), "main_image").state == "green"
 
 
-def test_video_always_grey():
-    assert res(good(has_video=True), ctx(), "video").state == "grey"
+def test_video_requires_marketplace_evidence():
+    video = {"media_location": "https://example.test/video.m4v", "marketplace_id": MP}
+    payload = {"attributes": {"product_video_locator": [video]}}
+    assert res(content_from_catalog(payload, MP), ctx(), "video").state == "green"
+    assert res(merge_listing(good(), payload), ctx(), "video").state == "green"
+    assert res(content_from_catalog(payload, "other"), ctx(), "video").state == "grey"
+    assert res(good(has_video=False), ctx(), "video").state == "red"
     assert res(good(has_video=None), ctx(), "video").state == "grey"
+
+
+def test_duplicate_assets_and_cross_market_attributes_do_not_pass():
+    assert res(good(item_highlights=" testbrand  WIDGET blu "), ctx(), "item_highlights").code == "repeats_title"
+    assert res(good(bullets=["Widget", "WIDGET  "] * 3), ctx(), "bullets").details["count"] == 1
+    assert res(good(images=imgs(1) * 8), ctx(), "images").details["count"] == 1
+    foreign = good(attributes={"color": [{"marketplace_id": "other", "value": "Blue"}]})
+    assert res(foreign, ctx(), "attributes").code == "required_missing"
+    assert res(good(), ctx(aplus_breakdown={"image_module_count": 0}), "aplus").code == "incomplete"
 
 
 def test_aplus_grey_when_api_unavailable():
@@ -165,7 +179,8 @@ def test_backend_keywords_251_bytes_red_counts_utf8_bytes():
     r = res(good(backend_keywords="è" * 126), ctx(), "backend_keywords")  # 252 bytes
     assert (r.state, r.code) == ("red", "over_limit")
     assert r.details["bytes"] == 252
-    assert res(good(backend_keywords="è" * 125), ctx(), "backend_keywords").state == "green"
+    assert res(good(backend_keywords="è" * 125), ctx(), "backend_keywords").state == "red"
+    assert res(good(backend_keywords="è" * 124 + "k"), ctx(), "backend_keywords").state == "green"
     assert res(good(backend_keywords="k" * 251), ctx(), "backend_keywords").state == "red"
     assert res(good(backend_keywords="k" * 99), ctx(), "backend_keywords").state == "yellow"
     assert res(good(backend_keywords=None), ctx(), "backend_keywords").code == "missing"

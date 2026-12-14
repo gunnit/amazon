@@ -28,6 +28,9 @@ export type SyncStatus = 'pending' | 'syncing' | 'success' | 'error'
 
 // Brand Pulse
 export interface PulsePeriod {
+  retail_complete?: boolean
+  previous_retail_complete?: boolean
+  products_comparable?: boolean
   start: string
   end: string
   previous_start: string
@@ -58,12 +61,13 @@ export interface PulseAsin {
   title: string | null
   revenue: number
   previous_revenue: number
-  change_percent: number
+  change_percent: number | null
 }
 export interface PulseDecliningAsin extends PulseAsin {
   trend_class: 'declining' | 'declining_fast'
 }
 export interface PulseAds {
+  coverage?: 'full' | 'partial' | 'none'
   is_available: boolean
   unavailable_reason?: string | null
   spend?: number | null
@@ -82,6 +86,7 @@ export interface PulseRecommendation {
   rationale?: string | null
 }
 export interface BrandPulseResponse {
+  currency?: string | null
   period: PulsePeriod
   overview: PulseOverview
   top_asins: PulseAsin[]
@@ -788,7 +793,7 @@ export interface AdvertisingInsights {
 
 export type ScheduledReportType = 'sales' | 'inventory' | 'advertising' | 'quarterly_review'
 export type ScheduledReportFrequency = 'weekly' | 'monthly' | 'quarterly'
-export type ScheduledReportFormat = 'excel' | 'pdf'
+export type ScheduledReportFormat = 'excel' | 'pdf' | 'pptx'
 export type ScheduledReportRunStatus = 'pending' | 'processing' | 'generated' | 'delivered' | 'failed'
 
 export interface ScheduledReportParameters {
@@ -1395,6 +1400,9 @@ export interface QualityResponse {
   page: number
   page_size: number
   last_scan_at: string | null
+  active_products?: number
+  checked_today?: number
+  daily_utc?: string | null
 }
 
 export interface QualityQueryParams {
@@ -1438,6 +1446,9 @@ export interface ScanState {
   finished_at: string | null
   summary: {
     scanned?: number
+    total?: number
+    listings_read?: number
+    aplus_read?: number
     failed?: number
     new_versions?: number
     anomalies_opened?: number

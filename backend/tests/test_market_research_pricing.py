@@ -501,7 +501,7 @@ def test_fetch_product_data_skips_helium10_for_owned_asins(monkeypatch):
 
     calls = []
     monkeypatch.setattr(
-        helium10, "fill_snapshot_gaps", lambda snapshot, mp: calls.append(snapshot["asin"])
+        helium10, "fill_snapshot_gaps", lambda snapshot, mp, **kwargs: calls.append(snapshot["asin"])
     )
 
     class FakeClient:

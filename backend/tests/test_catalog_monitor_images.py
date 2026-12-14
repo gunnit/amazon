@@ -123,3 +123,17 @@ async def test_error_row_reused_within_a_day_but_retried_after():
     r = await get_image_analysis(db, URL, fetch=fetch)
     assert fetch.calls == [URL] and r.error is None
     assert db.added == [] and row.error is None and row.width == 100  # upserted in place
+
+
+def test_reject_large_images_before_decoding(monkeypatch):
+    monkeypatch.setattr(images, "MAX_IMAGE_PIXELS", 100)
+    result = analyze_main_image(_png((11, 10), None))
+    assert result.error == "image_too_large"
+
+
+def test_jpeg_downsampling_preserves_measurements(monkeypatch):
+    monkeypatch.setattr(images, "MAX_ANALYSIS_SIDE", 100)
+    buffer = io.BytesIO()
+    Image.new("RGB", (800, 600), "white").save(buffer, "JPEG")
+    result = analyze_main_image(buffer.getvalue())
+    assert (result.width, result.height, result.error) == (800, 600, None)

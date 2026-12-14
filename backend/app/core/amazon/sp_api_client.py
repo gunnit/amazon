@@ -1169,7 +1169,7 @@ class SPAPIClient:
         return response.payload
 
     @with_throttle_retry(max_retries=3, base_delay=2.0)
-    def get_catalog_metrics_batch(self, asins: list[str]) -> dict[str, dict]:
+    def get_catalog_metrics_batch(self, asins: list[str], *, full: bool = False) -> dict[str, dict]:
         """Amazon Catalog Items accepts up to 20 comma-separated ASINs per request."""
         if not asins:
             return {}
@@ -1181,7 +1181,8 @@ class SPAPIClient:
         response = self._catalog_api().search_catalog_items(
             identifiers=",".join(sorted(requested)), identifiersType="ASIN",
             marketplaceIds=self.marketplace.marketplace_id, pageSize=20,
-            includedData="summaries,attributes,salesRanks,classifications",
+            includedData=("summaries,attributes,salesRanks,classifications,images,relationships,productTypes,identifiers"
+                          if full else "summaries,attributes,salesRanks,classifications"),
         )
         return {row["asin"]: row for row in (response.payload or {}).get("items", [])
                 if isinstance(row, dict) and row.get("asin") in requested}

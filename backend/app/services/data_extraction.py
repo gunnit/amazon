@@ -886,24 +886,44 @@ class DataExtractionService:
             except (TypeError, KeyError, ValueError, InvalidOperation):
                 logger.warning("Incomplete seller ASIN period for %s %s..%s", account_id, start_date, end_date)
                 return False
-        if not metrics:
-            # A settled no-sales period can legitimately contain zero child
-            # rows. Require an explicit zero for each day to distinguish a
-            # complete empty snapshot from an unpublished or partial report.
-            span = (end_date - start_date).days + 1
-            expected_dates = {(start_date + timedelta(days=n)).isoformat() for n in range(span)}
+        # Compare completed periods with Amazon's own daily totals. The CHILD
+        # section can arrive ahead of the last day(s), but partial data must
+        # never understate the days Amazon has already published.
+        try:
             days = report.get("by_date") or []
-            if not expected_dates or len(days) != len(expected_dates):
+            span = (end_date - start_date).days + 1
+            if span < 1 or not days or len(days) > span:
                 return False
-            try:
-                for day in days:
-                    summary = day["salesByDate"]
-                    if (summary["unitsOrdered"] != 0 or summary["totalOrderItems"] != 0
-                            or Decimal(str(summary["orderedProductSales"]["amount"])) != 0):
-                        return False
-                    expected_dates.remove(day["date"])
-            except (TypeError, KeyError, ValueError, InvalidOperation):
+            seen = set()
+            currencies = {row["currency"] for row in metrics.values()}
+            units = orders = 0
+            amount = Decimal(0)
+            for entry in days:
+                day = date.fromisoformat(entry["date"])
+                if not start_date <= day <= end_date or day in seen:
+                    return False
+                seen.add(day)
+                daily = entry["salesByDate"]
+                money = daily["orderedProductSales"]
+                currencies.add(money["currencyCode"])
+                if type(daily["unitsOrdered"]) is not int or type(daily["totalOrderItems"]) is not int:
+                    return False
+                units += daily["unitsOrdered"]
+                orders += daily["totalOrderItems"]
+                amount += Decimal(str(money["amount"]))
+            if (len(currencies) != 1 or not next(iter(currencies)) or not amount.is_finite()
+                    or (not metrics and len(days) != span)):
                 return False
+            totals = (sum(r["units"] for r in metrics.values()),
+                      sum(r["orders"] for r in metrics.values()),
+                      sum(Decimal(r["revenue"]) for r in metrics.values()))
+            if len(days) == span:
+                if totals != (units, orders, amount):
+                    return False
+            elif any(total < published for total, published in zip(totals, (units, orders, amount))):
+                return False
+        except (TypeError, KeyError, ValueError, InvalidOperation):
+            return False
         stmt = pg_insert(SellerAsinPeriod).values(account_id=account_id, start_date=start_date,
                     end_date=end_date, captured_at=captured_at, metrics=metrics)
         await self.db.execute(stmt.on_conflict_do_update(
@@ -1276,7 +1296,8 @@ class DataExtractionService:
         end_date = min(end_date, date.today() - timedelta(days=VENDOR_REPORT_LAG_DAYS))
         if start_date > end_date:
             return 0
-        windows = _day_windows(start_date, end_date)
+        # Keep recent dates useful even if a long account import is interrupted.
+        windows = list(reversed(_day_windows(start_date, end_date)))
         total = 0
         for index, (window_start, window_end) in enumerate(windows):
             counted_rows = set()  # windows never overlap, retain only the current 15 days

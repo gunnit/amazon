@@ -15,6 +15,7 @@ from app.api.v1 import (
     exports,
     forecasts,
     google_sheets,
+    helium_research,
     market_research,
     recommendations,
     reports,
@@ -36,6 +37,7 @@ api_router.include_router(google_sheets.router, prefix="/google-sheets", tags=["
 api_router.include_router(alerts.router, prefix="/alerts", tags=["Alerts"])
 api_router.include_router(market_research.router, prefix="/market-research", tags=["Market Research"])
 api_router.include_router(competitors.router, prefix="/competitors", tags=["Competitor Tracking"])
+api_router.include_router(helium_research.router, prefix="/brand-analysis", tags=["Brand Analysis"])
 api_router.include_router(brand_analysis.router, prefix="/brand-analysis", tags=["Brand Analysis"])
 api_router.include_router(brand_pulse.router, prefix="/brand-pulse", tags=["Brand Pulse"])
 api_router.include_router(

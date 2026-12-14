@@ -552,16 +552,23 @@ def brand_matches(candidate: Any, target: Any) -> bool:
     return SequenceMatcher(None, candidate_norm, target_norm).ratio() >= 0.88
 
 
-def brand_rows(rows: pd.DataFrame, brand_name: str) -> pd.DataFrame:
+def brand_rows(rows: pd.DataFrame, brand_name: str, *, exact: bool = False) -> pd.DataFrame:
     """Only rows attributed by the source to the requested brand."""
     if rows.empty or "brand" not in rows.columns:
         return rows.iloc[0:0].copy()
-    mask = rows["brand"].apply(lambda value: brand_matches(value, brand_name))
+    if exact:
+        target = " ".join(brand_name.casefold().split())
+        mask = rows["brand"].apply(
+            lambda value: isinstance(value, str) and bool(target) and " ".join(value.casefold().split()) == target
+        )
+    else:
+        mask = rows["brand"].apply(lambda value: brand_matches(value, brand_name))
     return rows[mask].copy()
 
 
 def mt360_brand_scope(before, after, brand_name, market_name):
-    matched_before, matched_after = brand_rows(before.rows, brand_name), brand_rows(after.rows, brand_name)
+    matched_before = brand_rows(before.rows, brand_name, exact=True)
+    matched_after = brand_rows(after.rows, brand_name, exact=True)
     if not matched_before.empty or not matched_after.empty:
         return matched_before, matched_after, "brand"
     if market_name and brand_name.strip().casefold() == market_name.strip().casefold():
@@ -1539,27 +1546,21 @@ def calculate_brand_metrics(
         text = str(value).strip().lower()
         return text in {"1", "true", "yes", "y", "present", "available", "has_aplus", "has a+ content"}
 
-    def _brand_mask(df: pd.DataFrame) -> Optional[pd.Series]:
-        if not _text_present_any(df, "brand"):
-            return None
-        mask = df["brand"].apply(lambda value: brand_matches(value, brand_name))
-        return mask if bool(mask.any()) else None
-
     # Generic external yearly market exports often contain the target brand
     # plus competitors. In that case brand metrics are calculated on the
     # target-brand rows and market size/share on the full export. Internal
     # Inthezon source rows are already scoped to the job's brand/ASIN set.
-    mask24 = _brand_mask(market_df24)
-    mask25 = _brand_mask(market_df25)
+    filtered24 = brand_rows(market_df24, brand_name, exact=export_2024.source_name == HELIUM10_MODE)
+    filtered25 = brand_rows(market_df25, brand_name, exact=export_2025.source_name == HELIUM10_MODE)
     can_filter_external_market = (
         (
             export_2024.source_name in EXTERNAL_ESTIMATE_SOURCES
             or export_2025.source_name in EXTERNAL_ESTIMATE_SOURCES
         )
-        and (mask24 is not None or mask25 is not None)
+        and (not filtered24.empty or not filtered25.empty)
     )
-    df24 = brand_rows(market_df24, brand_name) if can_filter_external_market else market_df24.copy()
-    df25 = brand_rows(market_df25, brand_name) if can_filter_external_market else market_df25.copy()
+    df24 = filtered24 if can_filter_external_market else market_df24.copy()
+    df25 = filtered25 if can_filter_external_market else market_df25.copy()
 
     previous_by_asin = {
         row.asin: float(row.revenue or 0)
@@ -2851,7 +2852,8 @@ class BrandAnalysisService:
         self.db = db
 
     async def create_job(self, *, org_id: UUID, user_id: UUID, data) -> BrandAnalysisJob:
-        account_id = UUID(data.account_id) if data.account_id else None
+        mode = _canonical_mode(data.mode)
+        account_id = UUID(data.account_id) if data.account_id and mode != HELIUM10_MODE else None
         if account_id is not None:
             result = await self.db.execute(
                 select(AmazonAccount.id).where(
@@ -2862,7 +2864,6 @@ class BrandAnalysisService:
             if not result.scalar_one_or_none():
                 raise ValueError("Account not found or does not belong to organization")
 
-        mode = _canonical_mode(data.mode)
         market_query = (data.market_query or data.brand_name).strip()
         if mode == HELIUM10_MODE:
             if not getattr(data, "helium10_market_id", None):

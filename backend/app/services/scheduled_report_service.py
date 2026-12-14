@@ -39,6 +39,11 @@ logger = logging.getLogger(__name__)
 STUCK_RUN_THRESHOLD = timedelta(minutes=30)
 
 
+def _download_only(run: ScheduledReportRun) -> bool:
+    """The queued run owns the delivery choice, even after the schedule is edited."""
+    return not run.recipients_snapshot and run.report_types_snapshot == ["quarterly_review"]
+
+
 def _filename_slug(name: str) -> str:
     return "".join(ch.lower() if ch.isalnum() else "_" for ch in name).strip("_")[:48] or "report"
 
@@ -269,6 +274,8 @@ class ScheduledReportService:
             parameters_snapshot={**(schedule.parameters or {}), "account_ids": account_ids},
             report_types_snapshot=list(schedule.report_types or []),
         )
+        if _download_only(run):
+            run.delivery_status = "download_only"
         self.db.add(run)
         schedule.last_run_at = run.triggered_at
         schedule.last_run_status = "pending"
@@ -455,7 +462,7 @@ def run_scheduled_report_scan() -> None:
 
 
 def process_scheduled_report_run_job(run_id: str) -> None:
-    """Generate the scheduled report artifact and enqueue delivery."""
+    """Generate the artifact and enqueue email only when requested."""
     from app.db.session import db_url as _db_url
 
     engine = create_async_engine(
@@ -509,6 +516,10 @@ def process_scheduled_report_run_job(run_id: str) -> None:
                     run.status = "generated"
                     run.progress_step = "Report generated"
                     schedule.last_run_status = "generated"
+                    if _download_only(run):
+                        run.delivery_status = "download_only"
+                        run.completed_at = utcnow()
+                        schedule.last_run_at = run.completed_at
             except Exception as exc:
                 logger.exception("Scheduled report generation failed for run %s", run_id)
                 run.status = "failed"
@@ -523,7 +534,7 @@ def process_scheduled_report_run_job(run_id: str) -> None:
                 await db.commit()
                 return False
             await db.commit()
-            return True
+            return not _download_only(run)
 
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
@@ -594,6 +605,15 @@ def deliver_scheduled_report_run_job(run_id: str) -> None:
                 run.progress_step = "Generation failed"
                 run.completed_at = utcnow()
                 schedule.last_run_status = "failed"
+                await db.commit()
+                return
+
+            # Handle any pending job created by a worker on the previous release.
+            if _download_only(run):
+                run.delivery_status = "download_only"
+                run.completed_at = utcnow()
+                schedule.last_run_at = run.completed_at
+                schedule.last_run_status = "generated"
                 await db.commit()
                 return
 

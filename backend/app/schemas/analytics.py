@@ -383,6 +383,15 @@ class CampaignDay(CampaignMetrics):
     date: date
 
 
+class CampaignProductSelection(BaseModel, extra="forbid"):
+    asin: str = Field(pattern=r"^[A-Za-z0-9]{1,20}$")
+
+
+class CampaignKeywordSelection(BaseModel, extra="forbid"):
+    keyword: str = Field(min_length=1, max_length=1024, pattern=r"^[^\x00]+$")
+    match_type: Literal["BROAD", "EXACT", "PHRASE"]
+
+
 class CampaignProduct(CampaignMetrics):
     asin: str
     observed_days: int

@@ -20,6 +20,7 @@ from app.models.catalog_monitor import ImageCheck
 
 MAX_DOWNLOAD_BYTES = 10 * 1024 * 1024
 MAX_ANALYSIS_SIDE = 1000
+MAX_IMAGE_PIXELS = 24_000_000
 ERROR_RETRY_AFTER = timedelta(days=1)
 _WHITE_BORDER_SHARE = 0.95
 
@@ -42,18 +43,23 @@ def analyze_main_image(
 ) -> ImageAnalysis:
     try:
         img = Image.open(io.BytesIO(data))
+        if img.width * img.height > MAX_IMAGE_PIXELS:
+            return ImageAnalysis(False, 0.0, img.width, img.height, error="image_too_large")
+        # Downsample JPEGs during decoding on memory-constrained workers.
+        original_size = img.size
+        img.draft("RGB", (MAX_ANALYSIS_SIDE, MAX_ANALYSIS_SIDE))
         img.load()
         rgb = img.convert("RGB")
     except (UnidentifiedImageError, OSError, ValueError, Image.DecompressionBombError):
         return ImageAnalysis(False, 0.0, 0, 0, error="unreadable")
 
-    width, height = rgb.size
+    width, height = original_size
     if width == 0 or height == 0:
         return ImageAnalysis(False, 0.0, 0, 0, error="unreadable")
-    if max(width, height) > MAX_ANALYSIS_SIDE:
-        scale = MAX_ANALYSIS_SIDE / max(width, height)
+    if max(rgb.size) > MAX_ANALYSIS_SIDE:
+        scale = MAX_ANALYSIS_SIDE / max(rgb.size)
         rgb = rgb.resize(
-            (max(1, round(width * scale)), max(1, round(height * scale))),
+            (max(1, round(rgb.width * scale)), max(1, round(rgb.height * scale))),
             Image.BILINEAR,
         )
     w, h = rgb.size
@@ -83,12 +89,14 @@ def _count(mask: Image.Image) -> int:
 
 async def _default_fetch(url: str) -> bytes:
     async with httpx.AsyncClient(timeout=20, follow_redirects=True) as client:
-        resp = await client.get(url)
-        resp.raise_for_status()
-        data = resp.content
-    if len(data) > MAX_DOWNLOAD_BYTES:
-        raise ValueError("image too large")
-    return data
+        async with client.stream("GET", url) as resp:
+            resp.raise_for_status()
+            data = bytearray()
+            async for chunk in resp.aiter_bytes(chunk_size=65536):
+                if len(data) + len(chunk) > MAX_DOWNLOAD_BYTES:
+                    raise ValueError("image too large")
+                data.extend(chunk)
+            return bytes(data)
 
 
 def _from_row(row: ImageCheck) -> ImageAnalysis:

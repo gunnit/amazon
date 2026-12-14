@@ -12,7 +12,9 @@ from app.models.advertising import (
     AdvertisingCampaign, AdvertisingKeywordMetrics, AdvertisingMetrics, AdvertisingMetricsByAsin, AdvertisingReportRequest,
 )
 from app.models.amazon_account import AccountType, AmazonAccount
-from app.services.campaign_detail import load_campaign_detail
+from app.schemas.analytics import CampaignKeywordSelection, CampaignProductSelection
+from app.services.brand_pulse_service import BrandPulseService
+from app.services.campaign_detail import load_campaign_detail, load_campaign_history
 from app.services.data_extraction import DataExtractionService
 
 
@@ -83,22 +85,105 @@ async def test_drilldown_respects_account_format_period_and_missing_order_counts
         assert detail.currency == "EUR"
         assert [day.date for day in detail.daily] == [day_one, day_two]
         assert detail.supported_breakdowns == supported
+        product = CampaignProductSelection(asin="B0EXAMPLE01")
+        keyword = CampaignKeywordSelection(keyword="folding stroller", match_type="EXACT")
+        product_days = await load_campaign_history(*scope, day_one, day_two, product)
+        keyword_days = await load_campaign_history(*scope, day_one, day_two, keyword)
+        assert await load_campaign_history(db, other_org, accounts[0].id, "123", day_one, day_two, keyword) is None
         if "products" in supported:
+            assert [(r.date, r.spend, r.roas) for r in product_days] == [(day_one, 5, 5)]
+            assert await load_campaign_history(*scope, day_two, day_two, product) == []
             item, = detail.products
             assert (item.asin, item.observed_days, item.roas, item.conversion_rate) == ("B0EXAMPLE01", 1, 5, 50)
         else:
             assert detail.products == []
+            assert product_days is None
         if "keywords" in supported:
+            assert [(r.date, r.orders, r.sales) for r in keyword_days] == [(day_one, 0, 0), (day_two, 1, 50)]
+            other_match = CampaignKeywordSelection(keyword="folding stroller", match_type="PHRASE")
+            assert await load_campaign_history(*scope, day_one, day_two, other_match) == []
             term, = detail.keywords
             assert (term.keyword, term.match_type, term.observed_days) == ("folding stroller", "EXACT", 2)
             assert (term.impressions, term.orders, term.units, term.roas) == (30, 1, 2, 10)
         else:
             assert detail.keywords == []
+            assert keyword_days is None
         detail = await load_campaign_detail(*scope, day_one, day_one)
         assert detail.totals.orders == 2 and detail.totals.conversion_rate == 20
         empty = await load_campaign_detail(*scope, date(2026, 10, 1), date(2026, 10, 3))
         assert empty.totals is None and empty.daily == empty.products == empty.keywords == []
         assert await load_campaign_detail(db, other_org, accounts[0].id, "123", day_one, day_two) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("account_type", "format_name", "window", "sales"), [
+    (AccountType.VENDOR, "SPONSORED_PRODUCTS", "14d", 80),
+    (AccountType.SELLER, "SP", "7d", 20),
+    (AccountType.VENDOR, "sponsoredDisplay", "native", 20),
+    (AccountType.SELLER, "sponsoredBrands", "native", 20),
+])
+async def test_pulse_attribution_and_partial_report_gates(account_type, format_name, window, sales):
+    day = date(2026, 11, 1)
+    with Session(campaign_engine()) as session:
+        db = SimpleNamespace(execute=AsyncMock(side_effect=session.execute))
+        account = AmazonAccount(organization_id=uuid4(), account_name="UK", account_type=account_type,
+                                marketplace_id="UK", marketplace_country="UK")
+        session.add(account)
+        session.flush()
+        campaign = AdvertisingCampaign(account_id=account.id, campaign_id="123", campaign_type=format_name)
+        session.add(campaign)
+        session.flush()
+        service = BrandPulseService(db)
+        scope = ([account.id], day, day)
+        service.analytics._ads_period_coverage = AsyncMock(return_value=("full", "none"))
+        empty = await service._ads_block(*scope, total_revenue=100, retail_complete=True)
+        assert empty["spend"] == 0 and empty["roas"] is None and empty["tacos"] == 0
+        metric = AdvertisingMetrics(id=1, campaign_id=campaign.id, date=day, cost=10,
+                                    attributed_sales_7d=20, attributed_sales_14d=80)
+        session.add(metric)
+        session.flush()
+        result = await service._ads_block(*scope, total_revenue=100, retail_complete=True)
+        assert result["attribution_window"] == window and result["ad_sales"] == sales
+        assert result["tacos"] == 10 and result["roas"] == sales / 10
+        result = await service._ads_block(*scope, total_revenue=100, retail_complete=False)
+        assert result["tacos"] is None and result["roas"] == sales / 10
+        if window == "14d":
+            other = AdvertisingCampaign(account_id=account.id, campaign_id="124", campaign_type="sponsoredBrands")
+            session.add(other)
+            session.flush()
+            session.add(AdvertisingMetrics(id=2, campaign_id=other.id, date=day, cost=0, attributed_sales_7d=3))
+            session.flush()
+            result = await service._ads_block(*scope, total_revenue=100, retail_complete=True)
+            assert result["attribution_window"] == "mixed" and result["ad_sales"] == 83
+        service.analytics._ads_period_coverage = AsyncMock(return_value=("partial", "none"))
+        result = await service._ads_block(*scope, total_revenue=100, retail_complete=True)
+        assert result["spend"] == 10 and result["roas"] is result["tacos"] is result["acos"] is None
+
+
+@pytest.mark.asyncio
+async def test_brand_pulse_checks_retail_and_product_coverage_independently():
+    from app.schemas.brand_pulse import PulseResponse
+
+    service = BrandPulseService(SimpleNamespace())
+    current = {"revenue": 10, "orders": 1, "units": 1, "average_order_value": 10, "active_asins": 1}
+    previous = {**current, "revenue": 1000}
+    service.analytics.compute_dashboard_kpis = AsyncMock(return_value={
+        "current": current, "previous": previous, "changes": {"revenue": {"percent": -99}},
+    })
+    service.analytics.retail_period_day_counts = AsyncMock(side_effect=[(2, 7), (0, 7)])
+    service.analytics.asin_sales_breakdown = AsyncMock(side_effect=[{}, {"B0STROLLER": 1000}])
+    service.analytics._asin_titles = AsyncMock(return_value={})
+    service._ads_block = AsyncMock(return_value={
+        "coverage": "full", "is_available": True, "spend": 100, "ad_sales": 25, "acos": 400,
+    })
+    payload = await service.build_pulse([uuid4()], end_date=date(2026, 11, 1), window_days=7, currency="GBP")
+    pulse = PulseResponse.model_validate(payload)
+    assert pulse.period.retail_complete is False and pulse.period.previous_retail_complete is True
+    assert pulse.period.products_comparable is False and pulse.period.awaiting_data is False
+    assert pulse.overview.changes == {} and pulse.declining_asins == []
+    assert len(pulse.recommendations) == 1 and "£100" in pulse.recommendations[0].evidence
+    assert service._ads_block.await_args.kwargs["retail_complete"] is False
+    assert service._top_asins({"NEW": 50}, {}, {}, 1)[0]["change_percent"] is None
 
 
 @pytest.mark.asyncio
@@ -149,6 +234,8 @@ async def test_vendor_sponsored_products_uses_14_day_conversions_without_substit
         assert detail.products[0].spend == 20
         assert detail.products[0].sales is None and detail.products[0].units is None
         assert detail.products[0].roas is None and detail.products[0].orders is None
+        row, = await load_campaign_history(db, org, account.id, "123", day, day, CampaignProductSelection(asin="A"))
+        assert row.sales is row.roas is row.orders is None
         session.get(AdvertisingMetrics, (1, day)).attributed_orders_14d = 6
         session.flush()
         detail = await load_campaign_detail(db, org, account.id, "123", day, day)
@@ -200,6 +287,11 @@ async def test_mixed_currency_insights_and_exports_keep_each_campaign_in_native_
             session.flush()
         read = await get_advertising_insights(None, SimpleNamespace(id=org), db, day, day, None)
         assert read.total_spend is None and read.total_sales is None and read.overall_acos is None
+        from app.api.v1.brand_pulse import get_brand_pulse
+        from fastapi import HTTPException
+        with pytest.raises(HTTPException) as exc:
+            await get_brand_pulse(None, SimpleNamespace(id=org), db, accounts, 7, day, "it")
+        assert exc.value.status_code == 422
         assert read.total_clicks == 2 and {row["currency"] for row in read.campaigns} == {"EUR", "GBP"}
         one = await get_advertising_insights(None, SimpleNamespace(id=org), db, day, day, [accounts[0]])
         assert one.total_spend == 10 and one.currency == "GBP"
@@ -254,6 +346,11 @@ async def test_pending_report_cannot_certify_format_coverage_from_another_campai
         session.flush()
         service = AnalyticsService(db)
         assert (await service._ads_period_coverage([a.id],day,day,day-timedelta(days=1), by_asin=False))[0] == "partial"
+        session.delete(session.query(AdvertisingMetrics).one())
+        session.flush()
+        from app.api.v1.analytics import get_advertising_insights
+        unconfirmed = await get_advertising_insights(None, SimpleNamespace(id=a.organization_id), db, day, day, None)
+        assert unconfirmed.coverage == "partial" and unconfirmed.total_spend is unconfirmed.total_sales is None
         # A newer completed revision and a real empty SB report prove this day.
         for kind in ["sd_campaigns", "sb_campaigns"]:
             session.add(AdvertisingReportRequest(account_id=a.id, profile_id="p", report_id=kind+"-next",
@@ -261,9 +358,6 @@ async def test_pending_report_cannot_certify_format_coverage_from_another_campai
                                                  status="completed", requested_at=stamp+timedelta(days=1)))
         session.flush()
         assert (await service._ads_period_coverage([a.id], day, day, day-timedelta(days=1), by_asin=False))[0] == "full"
-        session.delete(session.query(AdvertisingMetrics).one())
-        session.flush()
-        from app.api.v1.analytics import get_advertising_insights
         empty = await get_advertising_insights(None, SimpleNamespace(id=a.organization_id), db, day, day, None)
         assert empty.coverage == "full" and empty.total_spend == 0 and empty.currency == "EUR"
         assert empty.overall_ctr is None and empty.overall_roas is None

@@ -305,6 +305,8 @@ class CatalogMonitorRepository:
         components = evaluation_to_dict(evaluation)
         if listing_health is not None and checked_at is not None:
             components["listing_health"] = listing_health_snapshot(listing_health, checked_at, previous_health)
+            # Repeated successful reads on the same UTC day share one row.
+            row.created_at = checked_at
         row.components = components
         await self.db.flush()
 

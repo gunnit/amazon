@@ -144,6 +144,19 @@ def _classification(payload: dict, marketplace_id: str) -> tuple[list[str], Opti
     return names, str(node_id) if node_id is not None else None
 
 
+def _video_present(attributes: dict, marketplace_id: str) -> Optional[bool]:
+    """Only explicit video URLs are evidence. Missing fields mean unknown."""
+    for key in ("product_video", "product_video_url", "product_video_locator"):
+        for item in attributes.get(key) or []:
+            if not isinstance(item, dict) or item.get("marketplace_id") not in (None, marketplace_id):
+                continue
+            for name in ("media_location", "url", "value"):
+                value = item.get(name)
+                if isinstance(value, str) and re.fullmatch(r"https://[^/\s]+/\S+", value.strip()):
+                    return True
+    return None
+
+
 def content_from_catalog(payload: dict, marketplace_id: str) -> ListingContent:
     """Build content from a Catalog Items v2022-04-01 ``getCatalogItem`` payload."""
     attrs = payload.get("attributes") or {}
@@ -181,6 +194,7 @@ def content_from_catalog(payload: dict, marketplace_id: str) -> ListingContent:
         description=_first_text(attrs, "product_description", marketplace_id),
         item_highlights=highlights,
         images=_images(payload, marketplace_id),
+        has_video=_video_present(attrs, marketplace_id),
         attributes=_strip_volatile(attrs),
         product_type=product_type,
         classification_path=path,
@@ -205,6 +219,7 @@ def merge_listing(content: ListingContent, listing_payload: dict) -> ListingCont
     return replace(
         content,
         sku=listing_payload.get("sku") or content.sku,
+        has_video=_video_present(lattrs, mp) or content.has_video,
         backend_keywords=" ".join(keywords) if keywords else None,
         backend_keywords_readable=True,
         listing_status=list(status) if status is not None else [],

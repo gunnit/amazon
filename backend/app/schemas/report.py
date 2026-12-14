@@ -189,7 +189,7 @@ class ReportScheduleResponse(BaseModel):
 
 ScheduledReportType = Literal["sales", "inventory", "advertising", "quarterly_review"]
 ScheduledReportFrequency = Literal["weekly", "monthly", "quarterly"]
-ScheduledReportFormat = Literal["excel", "pdf"]
+ScheduledReportFormat = Literal["excel", "pdf", "pptx"]
 ScheduledReportRunStatus = Literal["pending", "processing", "generated", "delivered", "failed"]
 
 
@@ -234,7 +234,7 @@ class ScheduledReportCreate(BaseModel):
     format: ScheduledReportFormat
     timezone: str = Field(default="UTC", min_length=1, max_length=64)
     account_ids: List[UUID] = Field(default_factory=list)
-    recipients: List[EmailStr]
+    recipients: List[EmailStr] = Field(default_factory=list)
     parameters: ScheduledReportParameters = Field(default_factory=ScheduledReportParameters)
     schedule_config: dict
     is_enabled: bool = True
@@ -245,13 +245,6 @@ class ScheduledReportCreate(BaseModel):
         if not value:
             raise ValueError("At least one report type is required")
         return list(dict.fromkeys(value))
-
-    @field_validator("recipients")
-    @classmethod
-    def validate_recipients(cls, value: List[EmailStr]) -> List[EmailStr]:
-        if not value:
-            raise ValueError("At least one recipient is required")
-        return value
 
     @model_validator(mode="after")
     def validate_schedule_config(self) -> "ScheduledReportCreate":
@@ -269,8 +262,14 @@ class ScheduledReportCreate(BaseModel):
                 raise ValueError("quarterly_review cannot be combined with other report types")
             if self.frequency != "quarterly":
                 raise ValueError("quarterly_review requires the quarterly frequency")
+            # Older clients submit their last operational format for decks.
+            self.format = "pptx"
         elif self.frequency == "quarterly":
             raise ValueError("The quarterly frequency only applies to the quarterly_review report")
+        elif self.format == "pptx":
+            raise ValueError("PPTX is only available for quarterly reviews")
+        elif not self.recipients:
+            raise ValueError("At least one recipient is required")
 
         if "inventory" not in self.report_types and self.parameters.low_stock_only:
             raise ValueError("low_stock_only requires the inventory report")

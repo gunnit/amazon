@@ -5,6 +5,7 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { cn } from '@/lib/utils'
+import { useTranslation } from '@/i18n'
 import { catalogMonitorApi } from '@/services/api'
 import { apiErrorDetail } from '@/lib/apiError'
 import type {
@@ -63,10 +64,16 @@ function childrenToRestore(family: VariationFamily): string[] {
 export function VariationsPanel(props: Props) {
   const { t, toast, accountId, onOpenApprovals } = props
   const queryClient = useQueryClient()
-  const [result, setResult] = useState<ChangeBatchResponse | null>(null)
+  const { language } = useTranslation()
+  const [outcome, setOutcome] = useState<{
+    account: string
+    result: ChangeBatchResponse
+    failed: string[]
+  } | null>(null)
+  const result = outcome?.account === accountId ? outcome.result : null
 
   useEffect(() => {
-    setResult(null)
+    setOutcome(null)
   }, [accountId])
 
   const query = useQuery({
@@ -93,13 +100,35 @@ export function VariationsPanel(props: Props) {
     [changesQuery.data],
   )
 
+  const eligible = families.filter((family) =>
+    !restoringParents.has(family.parent_asin) && childrenToRestore(family).length > 0,
+  )
   const restore = useMutation({
-    mutationFn: (family: VariationFamily) =>
-      catalogMonitorApi.restoreVariation(accountId, family.parent_asin, childrenToRestore(family)),
-    onSuccess: (res) => {
-      setResult(res)
+    mutationFn: async (selected: VariationFamily[]) => {
+      // Keep every family in its own approval batch. Never submit to Amazon here.
+      const combined: ChangeBatchResponse = { batch_id: null, requests: [], not_restorable: [], skipped: [] }
+      const failed: string[] = []
+      for (const family of selected) {
+        try {
+          const batch = await catalogMonitorApi.restoreVariation(
+            accountId, family.parent_asin, childrenToRestore(family),
+          )
+          if (selected.length === 1) combined.batch_id = batch.batch_id
+          combined.requests.push(...batch.requests)
+          combined.not_restorable.push(...batch.not_restorable)
+          combined.skipped.push(...batch.skipped)
+        } catch (error) {
+          if (selected.length === 1) throw error
+          failed.push(family.parent_asin)
+        }
+      }
+      return { result: combined, failed, account: accountId }
+    },
+    onMutate: () => setOutcome(null),
+    onSuccess: setOutcome,
+    onSettled: async () => {
       for (const key of ['variations', 'changes', 'anomalies']) {
-        void queryClient.invalidateQueries({ queryKey: ['catalog-monitor', key] })
+        await queryClient.invalidateQueries({ queryKey: ['catalog-monitor', key] })
       }
     },
     onError: (error) =>
@@ -145,11 +174,29 @@ export function VariationsPanel(props: Props) {
           </ul>
         </div>
 
+        {eligible.length > 1 && changesQuery.isSuccess && (
+          <Button
+            variant="outline"
+            disabled={restore.isPending || changesQuery.isFetching || !query.isSuccess}
+            onClick={() => restore.mutate(eligible)}
+          >
+            <RotateCcw className="mr-2 h-4 w-4" />
+            {language === 'it'
+              ? `Prepara per approvazione il ripristino di ${eligible.length} famiglie`
+              : `Prepare ${eligible.length} family restores for approval`}
+          </Button>
+        )}
+        {changesQuery.isError && <p role="alert" className="text-sm text-destructive">{t('cm.variations.loadError')}</p>}
+        {result && outcome && outcome.failed.length > 0 && (
+          <p role="alert" className="text-sm text-destructive">
+            {t('cm.restore.error')} · {outcome.failed.join(', ')}
+          </p>
+        )}
         {result && (
           <RestoreResult
             result={result}
             onOpenApprovals={onOpenApprovals}
-            onDismiss={() => setResult(null)}
+            onDismiss={() => setOutcome(null)}
             t={t}
           />
         )}
@@ -165,7 +212,7 @@ export function VariationsPanel(props: Props) {
         <div className="grid gap-3 lg:grid-cols-2">
           {families.map((family) => {
             const toRestore = childrenToRestore(family)
-            const restoring = restore.isPending && restore.variables?.parent_asin === family.parent_asin
+            const restoring = restore.isPending && restore.variables?.includes(family)
             const inQueue = restoringParents.has(family.parent_asin)
             return (
               <section key={family.parent_asin} className="space-y-3 rounded-lg border p-4">
@@ -224,8 +271,8 @@ export function VariationsPanel(props: Props) {
                     )}
                     <Button
                       size="sm"
-                      onClick={() => restore.mutate(family)}
-                      disabled={restore.isPending || inQueue || changesQuery.isLoading}
+                      onClick={() => restore.mutate([family])}
+                      disabled={restore.isPending || inQueue || !changesQuery.isSuccess || changesQuery.isFetching || !query.isSuccess}
                     >
                       {restoring ? (
                         <Loader2 className="mr-2 h-4 w-4 animate-spin" />

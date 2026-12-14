@@ -289,3 +289,68 @@ def test_market_tool_error_is_raised(monkeypatch):
     monkeypatch.setattr(client, "call_tool", lambda name, arguments: {"data": None, "error": "Wrong Params"})
     with pytest.raises(helium10.Helium10Error, match="Wrong Params"):
         client.list_markets()
+
+
+def test_listing_uses_seed_reviews_and_matches_scope(monkeypatch, market_research_fill):
+    client = helium10.Helium10Client(helium10.DEFAULT_MCP_URL, api_key="local")
+    calls = []
+
+    def fixture_call(name, args):
+        calls.append((name, args))
+        return {"data": {
+            "variations": [{"rating": 1.0, "price": 99}],
+            "seed_data": {"asin": "B0TEST0001", "reviews_rating": 4.7, "review_count": "1.230",
+                          "price": 12, "child_monthly_sales": 127, "monthly_sales": None},
+            "sales_units_chart": [{"monthly_sales": 125}],
+        }}
+
+    monkeypatch.setattr(client, "call_tool", fixture_call)
+    monkeypatch.setattr(helium10, "get_brand_client", lambda oid: client if oid == "org" else None)
+    monkeypatch.setattr(helium10, "get_client", lambda: pytest.fail("unscoped lookup"))
+    listing = {"asin": "B0TEST0001", "price": 15}
+    assert helium10.fill_market_items([listing], "IT", organization_id="org") == 1
+    assert listing["rating"] == 4.7 and listing["review_count"] == 1230 and listing["price"] == 15
+    assert "estimated_monthly_sales" not in listing
+    assert calls == [("get_listing_details", {"asin": "B0TEST0001", "marketplace": "IT"})]
+    assert not helium10.fill_snapshot_gaps({"asin": "B0TEST0002"}, "IT", organization_id="org")
+    assert not helium10.extract_metrics({"marketplace": "FR", "rating": 4}, country="IT")
+    assert not helium10.extract_metrics({"data": {"marketplace": "FR", "seed_data": {"rating": 4}}}, country="IT")
+    assert not helium10.extract_metrics({"rating": True, "monthly_sales": 1.2, "price": "inf"})
+
+
+def test_market_product_cache_is_scoped_and_incomplete_pages_are_never_cached(monkeypatch):
+    client = helium10.Helium10Client(helium10.DEFAULT_MCP_URL, api_key="local")
+    calls = []
+
+    def fixture_call(name, args):
+        page = args["page"]
+        calls.append(page)
+        return {"data": {"data": [{"asin": f"B0TEST{page:04d}"}], "last_page": "11", "has_more": "false"}}
+
+    monkeypatch.setattr(client, "call_tool", fixture_call)
+    params = (42, "2026-11-08", "2026-12-05")
+    with pytest.raises(helium10.IncompleteMarketError):
+        client.market_products(*params, max_pages=2)
+    assert len(client.market_products(*params)) == 11
+    assert len(client.market_products(*params)) == 11
+    assert calls == [1, 2, *range(1, 12)]
+    assert len(client.market_products(*params, parent_data_mode=True)) == 11
+    assert len(calls) == 24
+
+
+@pytest.mark.parametrize("row", [{"asin": "B0TEST0001"}, {"asin": ""}, {}])
+def test_market_rejects_repeated_pages_or_missing_asins(monkeypatch, row):
+    client = helium10.Helium10Client(helium10.DEFAULT_MCP_URL, api_key="local")
+    monkeypatch.setattr(client, "call_tool", lambda *args: {"data": {"data": [row], "total": 2}})
+    with pytest.raises(helium10.IncompleteMarketError):
+        client.market_products(42, "2026-11-08", "2026-12-05")
+
+
+def test_listing_quota_does_not_disable_oauth_or_leak_provider_text(monkeypatch):
+    client = helium10.Helium10Client(helium10.DEFAULT_MCP_URL, api_key="local")
+    monkeypatch.setattr(client, "call_tool", lambda *args: {"error": "quota exceeded with private details"})
+    with pytest.raises(helium10.Helium10QuotaError) as err:
+        client.get_listing_details("B0TEST0001", "IT", strict=True)
+    assert "private" not in str(err.value)
+    assert client.available
+    assert not client.has_cached("B0TEST0001", "IT")

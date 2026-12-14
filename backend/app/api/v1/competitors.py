@@ -154,6 +154,14 @@ async def add_competitor(
     return _to_response(competitor, last_snapshot_date)
 
 
+@router.post("/helium10/reviews")
+async def fill_competitor_reviews(current_user: CurrentUser, organization: CurrentOrganization, db: DbSession):
+    """Request missing reviews from Helium 10 for this organization's tracked products."""
+    summary = await CompetitorTrackingService(db).fill_missing_reviews(organization.id)
+    await db.commit()
+    return summary
+
+
 @router.delete("/{competitor_id}")
 async def delete_competitor(
     competitor_id: UUID,

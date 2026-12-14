@@ -31,6 +31,7 @@ from app.schemas.analytics import (
     ComparisonDailyPoint, ComparisonMetric, ComparisonPeriod, ComparisonResponse,
     PaginatedProductPerformance, ProductPerformance, TopPerformers,
     AdvertisingInsights, AdvertisingRecommendation, CampaignDetail, HourlyOrdersData, ProductTrendsResponse,
+    CampaignDay, CampaignKeywordSelection, CampaignProductSelection,
     ProductTrendInsightsResponse,
     ReturnAsinMetric, ReturnReasonBreakdown, ReturnsAnalyticsResponse, ReturnsSummary,
     ReturnsTrendPoint,
@@ -246,9 +247,26 @@ async def _get_sales_period_metrics(
     end_date: date,
     category: Optional[str] = None,
     brand: Optional[str] = None,
+    *,
+    dashboard_account_types: Optional[List[str]] = None,
 ) -> dict:
     """Aggregate revenue, units, orders, and AOV for a period."""
     query = _sales_period_query(accounts_query, start_date, end_date, category, brand)
+    if dashboard_account_types is not None:
+        # Count account-days at the same grain as the selected sales rows.
+        # Multiple products on one day cannot fill a gap on another day.
+        account_day = tuple_(SalesData.account_id, SalesData.date)
+        traffic = SalesData.browser_sessions + SalesData.mobile_sessions
+        query = query.add_columns(
+            func.count(func.distinct(account_day)).label("reported_days"),
+            func.bool_and(display_revenue_expr().is_not(None)).label("has_revenue"),
+            func.bool_and(display_units_expr().is_not(None)).label("has_units"),
+            func.count(func.distinct(SalesData.account_id)).filter(traffic > 0).label("traffic_accounts"),
+            func.bool_and(and_(
+                traffic.is_not(None), traffic >= 0,
+                (SalesData.units_ordered == 0) | (traffic > 0),
+            )).label("traffic_matches_units"),
+        )
 
     row = (await db.execute(query)).one()
     currencies = {c for c in row.currencies or [] if c}
@@ -257,15 +275,33 @@ async def _get_sales_period_metrics(
     orders = int(row.orders) if row.orders is not None else None
     sessions = int(row.sessions or 0)
 
-    return {
+    result = {
         "revenue": revenue,
         "units": units,
         "orders": orders,
         "currencies": currencies,
         "average_order_value": revenue / orders if orders and revenue is not None else None,
         "sessions": sessions,
-        "conversion_rate": (units / sessions * 100) if sessions > 0 and units is not None else None,
     }
+    if dashboard_account_types is not None:
+        expected = len(dashboard_account_types) * ((end_date - start_date).days + 1)
+        complete = row.reported_days == expected > 0
+        result["revenue_complete"] = complete and row.has_revenue
+        result["units_complete"] = complete and row.has_units
+        # Vendor shipments have no corresponding Seller traffic. Selecting
+        # only accounts with sessions would silently change the KPI scope.
+        if "vendor" in dashboard_account_types:
+            reason = "mixed_seller_vendor_traffic" if "seller" in dashboard_account_types else "vendor_traffic_unsupported"
+        elif sessions <= 0:
+            reason = "missing_traffic_data"
+        elif (not result["units_complete"] or row.traffic_accounts != len(dashboard_account_types)
+              or not row.traffic_matches_units or units is None):
+            reason = "incomplete_traffic_data"
+        else:
+            reason = None
+        result["conversion_rate"] = units / sessions * 100 if reason is None else None
+        result["conversion_reason"] = reason
+    return result
 
 
 def _sales_daily_revenue_query(
@@ -622,8 +658,17 @@ async def get_dashboard_kpis(
     prev_start, prev_end = _previous_period(start_date, end_date)
     accounts_query = _accounts_query(organization.id, account_ids)
     scoped = has_product_scope(brand, category)
-    sales_current = await _get_sales_period_metrics(db, accounts_query, start_date, end_date, category, brand)
-    sales_previous = await _get_sales_period_metrics(db, accounts_query, prev_start, prev_end, category, brand)
+    dashboard_accounts = (await db.execute(
+        select(AmazonAccount.account_type, AmazonAccount.marketplace_country, AmazonAccount.sync_error_code)
+        .where(AmazonAccount.id.in_(accounts_query))
+    )).all()
+    account_types = [a.account_type for a in dashboard_accounts]
+    sales_current = await _get_sales_period_metrics(
+        db, accounts_query, start_date, end_date, category, brand, dashboard_account_types=account_types,
+    )
+    sales_previous = await _get_sales_period_metrics(
+        db, accounts_query, prev_start, prev_end, category, brand, dashboard_account_types=account_types,
+    )
     from app.services.return_metrics import return_period_metrics
 
     returns_current = await return_period_metrics(
@@ -700,21 +745,34 @@ async def get_dashboard_kpis(
         is_available=ads_available,
         unavailable_reason=ads_reason,
     )
-    conversion_available = sales_current.get("sessions", 0) > 0
+    # Keep reported totals, but do not present partial periods as changes
+    # against complete ones (e.g. Vendor shipment reports still pending).
+    for metric, field in (
+        (revenue_metric, "revenue_complete"), (units_metric, "units_complete"),
+        (orders_metric, "units_complete"), (aov_metric, "revenue_complete"),
+    ):
+        if not sales_current[field] or not sales_previous[field] or metric.previous_value == 0:
+            metric.change_percent = None
+            metric.trend = "stable"
+            if not sales_previous[field]:
+                metric.previous_value = None
     conversion_metric = _build_comparison_metric(
         "conversion_rate",
         "Conversion Rate",
         "percent",
-        sales_current.get("conversion_rate", 0.0),
-        sales_previous.get("conversion_rate", 0.0),
-        is_available=conversion_available,
-        unavailable_reason=None if conversion_available else "Traffic data not yet synced",
+        sales_current["conversion_rate"],
+        sales_previous["conversion_rate"],
+        unavailable_reason=sales_current["conversion_reason"],
     )
+    if conversion_metric.previous_value == 0:
+        conversion_metric.change_percent = None
+        conversion_metric.trend = "stable"
 
     # Count active ASINs and synced accounts (exclude sentinel)
     asin_count_query = select(func.count(func.distinct(SalesData.asin))).where(
         SalesData.account_id.in_(accounts_query),
         SalesData.asin != DAILY_TOTAL_ASIN,
+        has_display_sale(),
         SalesData.date.between(start_date, end_date),
     )
     if scoped:
@@ -734,13 +792,9 @@ async def get_dashboard_kpis(
     )
     accounts_synced = account_count.scalar() or 0
 
-    missing_marketplaces = (await db.scalars(
-        select(AmazonAccount.marketplace_country).distinct()
-        .where(
-            AmazonAccount.id.in_(accounts_query),
-            AmazonAccount.sync_error_code == "VENDOR_MARKETPLACE_MISMATCH",
-        )
-    )).all()
+    missing_marketplaces = {
+        a.marketplace_country for a in dashboard_accounts if a.sync_error_code == "VENDOR_MARKETPLACE_MISMATCH"
+    }
 
     return DashboardKPIs(
         total_revenue=_metric_value_from_comparison(revenue_metric),
@@ -1915,12 +1969,13 @@ async def get_advertising_insights(
             message="Advertising performance is stable in the selected period.",
         ))
 
+    amounts_available = not mixed_currency and (coverage == "full" or bool(campaign_metrics))
     return AdvertisingInsights(
         coverage=coverage,
         currency=currencies[0] if len(currencies) == 1 else None,
         currencies=currencies,
-        total_spend=None if mixed_currency or coverage == "none" else total_spend,
-        total_sales=None if mixed_currency or coverage == "none" else total_sales,
+        total_spend=total_spend if amounts_available else None,
+        total_sales=total_sales if amounts_available else None,
         total_impressions=total_impressions,
         total_clicks=total_clicks,
         overall_roas=None if mixed_currency or not total_spend else overall_roas,
@@ -1955,6 +2010,28 @@ async def get_campaign_detail(
     if detail is None:
         raise HTTPException(status_code=404, detail="Campaign not found")
     return detail
+
+
+@router.post("/advertising/campaigns/{campaign_id}/history", response_model=list[CampaignDay])
+async def get_campaign_history(
+    campaign_id: str,
+    organization: CurrentOrganization,
+    db: DbSession,
+    account_id: UUID,
+    start_date: date,
+    end_date: date,
+    selection: CampaignProductSelection | CampaignKeywordSelection,
+) -> list[CampaignDay]:
+    """Read the selected row's daily report. Keep product and keyword text out of URLs."""
+    from app.services.campaign_detail import load_campaign_history
+
+    _validate_period(start_date, end_date, "campaign period")
+    history = await load_campaign_history(
+        db, organization.id, account_id, campaign_id, start_date, end_date, selection,
+    )
+    if history is None:
+        raise HTTPException(status_code=404, detail="Campaign breakdown not found")
+    return history
 
 
 @router.get("/admin/data-health")

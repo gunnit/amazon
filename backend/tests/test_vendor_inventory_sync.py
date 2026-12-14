@@ -407,3 +407,162 @@ def test_unregistered_fba_warning_survives_without_explicit_merchant_quantities(
     with pytest.raises(DATA_EXTRACTION_MODULE.AmazonAPIError) as failure:
         service._inventory_summary_fallback(client, SimpleNamespace(marketplace_id="IT-MP"))
     assert failure.value is rejected
+
+
+async def _unpublished(scope, monkeypatch, *, view="SOURCING", legacy=False):
+    db, account, _, client, service = scope
+    now = datetime(2026, 12, 14, 2, 0, tzinfo=timezone.utc)
+    clock = [now]
+    monkeypatch.setattr(journal, "_now", lambda: clock[0])
+    _, end = DATA_EXTRACTION_MODULE.vendor_inventory_week(now.date())
+    recovery = journal.VendorInventoryReceipts(service)
+    account.last_sync_started_at = now - timedelta(minutes=1)
+    original = await recovery.request(account, client, end, view)
+    client.check_vendor_inventory_report.side_effect = AmazonAPIError(
+        "Report data for the requested date range is not yet available", error_code="REPORT_FATAL",
+    )
+    assert await recovery.resume(account, receipt_id=original.id) == 0
+    assert original.status == "failed" and original.last_error_code == journal.PENDING
+    assert original.poll_after == now + journal.PUBLICATION_RETRY
+    if legacy:
+        original.poll_after = None
+    account.sync_status = SyncStatus.SUCCESS
+    account.last_sync_succeeded_at = account.last_sync_at = now + timedelta(minutes=1)
+    account.sync_error_kind, account.sync_error_code = "warning", journal.PENDING
+    account.sync_error_message = (
+        f"Inventory sync warning for {account.account_name}: {journal.VENDOR_INVENTORY_PENDING_MESSAGE}"
+    )
+    await db.commit()
+    client.check_vendor_inventory_report.side_effect = None
+    client.request_vendor_inventory_report.side_effect = None
+    client.request_vendor_inventory_report.return_value = "fresh-id"
+    client.reset_mock()
+    return recovery, original, clock
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("view,legacy", [("SOURCING", True), ("MANUFACTURING", False)])
+async def test_unpublished_reissues_after_six_hours_then_verifies_new_id(scope, monkeypatch, view, legacy):
+    db, account, _, client, _ = scope
+    recovery, original, clock = await _unpublished(scope, monkeypatch, view=view, legacy=legacy)
+    clock[0] += journal.PUBLICATION_RETRY - timedelta(seconds=1)
+    assert account.id not in await list_pending_vendor_inventory_account_ids(db)
+    assert await recovery.request(account, client, original.week_end) == original
+    assert await recovery.resume(account) == 0
+    client.request_vendor_inventory_report.assert_not_called()
+    clock[0] += timedelta(seconds=1)
+    assert account.id in await list_pending_vendor_inventory_account_ids(db)
+    assert await recovery.resume(account) == 0
+    start, end = DATA_EXTRACTION_MODULE.vendor_inventory_week(clock[0].date())
+    client.request_vendor_inventory_report.assert_called_once_with(start, end, view)
+    client.check_vendor_inventory_report.assert_not_called()
+    assert account.id in await list_pending_vendor_inventory_account_ids(db)
+    client.check_vendor_inventory_report.return_value = _document(start, end), clock[0]
+    assert await recovery.resume(account) == 3
+    client.check_vendor_inventory_report.assert_called_once_with("fresh-id", start, end, view)
+    assert account.sync_error_code is None and account.sync_error_message is None
+    clock[0] += journal.PUBLICATION_RETRY
+    assert account.id not in await list_pending_vendor_inventory_account_ids(db)
+    assert await recovery.resume(account) == 0
+    client.request_vendor_inventory_report.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", [
+    "replaced_grant", "sync_running", "newer_receipt", "other_market", "wrong_view", "older_week",
+    "failed_sync", "auth_warning", "inactive", "cleared_warning", "old_sync", "terminal_error",
+])
+async def test_unpublished_retry_requires_latest_authorized_scope(scope, monkeypatch, case):
+    db, account, _, client, _ = scope
+    recovery, original, clock = await _unpublished(scope, monkeypatch)
+    clock[0] += journal.PUBLICATION_RETRY
+    if case == "replaced_grant":
+        account.sp_api_refresh_token_encrypted = "different"
+    elif case == "sync_running":
+        account.sync_status = SyncStatus.SYNCING
+    elif case == "newer_receipt":
+        db.add(Receipt(account_id=account.id, marketplace_id=account.marketplace_id, report_id="newer-failure",
+                       distributor_view="SOURCING", week_end=original.week_end, requested_at=clock[0],
+                       status="failed", last_error_code="AUTH_FAILED", grant_fingerprint=original.grant_fingerprint))
+    elif case == "other_market":
+        original.marketplace_id = "other"
+    elif case == "wrong_view":
+        original.distributor_view = "UNEXPECTED"
+    elif case == "older_week":
+        original.week_end -= timedelta(days=7)
+    elif case == "failed_sync":
+        account.last_sync_failed_at = clock[0]
+    elif case == "auth_warning":
+        account.sync_error_code = "AUTH_FAILED"
+    elif case == "inactive":
+        account.is_active = False
+    elif case == "cleared_warning":
+        account.sync_error_message = "Independent warning"
+    elif case == "old_sync":
+        clock[0] += timedelta(days=1)
+    elif case == "terminal_error":
+        original.last_error_code = "REPORT_FATAL"
+    await db.commit()
+    assert account.id not in await list_pending_vendor_inventory_account_ids(db)
+    assert await recovery.resume(account) == 0
+    client.request_vendor_inventory_report.assert_not_called()
+    client.check_vendor_inventory_report.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["timeout", "rejected", "same_id"])
+async def test_unpublished_retry_does_not_loop_on_rejection_or_unknown_post_result(scope, monkeypatch, case):
+    db, account, _, client, _ = scope
+    recovery, original, clock = await _unpublished(scope, monkeypatch)
+    clock[0] += journal.PUBLICATION_RETRY
+    if case == "timeout":
+        client.request_vendor_inventory_report.side_effect = TimeoutError()
+    elif case == "rejected":
+        client.request_vendor_inventory_report.side_effect = AmazonAPIError("Denied", error_code="403")
+    else:
+        client.request_vendor_inventory_report.return_value = original.report_id
+    assert await recovery.resume(account) == 0
+    clock[0] += timedelta(minutes=10)
+    assert account.id not in await list_pending_vendor_inventory_account_ids(db)
+    assert await recovery.resume(account) == 0
+    client.request_vendor_inventory_report.assert_called_once()
+    clock[0] += journal.PUBLICATION_RETRY
+    assert (account.id in await list_pending_vendor_inventory_account_ids(db)) == (case == "timeout")
+    if case != "timeout":
+        assert account.sync_error_code == ("403" if case == "rejected" else "REPORT_SCOPE_MISMATCH")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("race", ["concurrent_worker", "grant_changed", "newer_request", "warning_resolved"])
+async def test_unpublished_reservation_is_durable_and_revalidated_before_post(scope, monkeypatch, race):
+    db, account, factory, client, _ = scope
+    recovery, original, clock = await _unpublished(scope, monkeypatch)
+    clock[0] += journal.PUBLICATION_RETRY
+    request = recovery.request
+
+    async def after_reservation(*args, **kwargs):
+        async with factory() as concurrent:
+            assert account.id not in await list_pending_vendor_inventory_account_ids(concurrent)
+            current = await concurrent.get(AmazonAccount, account.id)
+            if race == "concurrent_worker":
+                restarted = DATA_EXTRACTION_MODULE.DataExtractionService(concurrent)
+                restarted._create_sp_api_client = lambda *_: client
+                await journal.VendorInventoryReceipts(restarted).resume(current)
+                client.request_vendor_inventory_report.assert_not_called()
+            elif race == "grant_changed":
+                current.sp_api_refresh_token_encrypted = "different"
+            elif race == "warning_resolved":
+                current.sync_error_kind = current.sync_error_message = current.sync_error_code = None
+            else:
+                concurrent.add(Receipt(
+                    account_id=current.id, marketplace_id=current.marketplace_id, report_id="concurrent-id",
+                    distributor_view="SOURCING", week_end=original.week_end, requested_at=clock[0],
+                    status="pending", poll_after=clock[0], grant_fingerprint=original.grant_fingerprint,
+                ))
+            await concurrent.commit()
+        return await request(*args, **kwargs)
+
+    monkeypatch.setattr(recovery, "request", after_reservation)
+    assert await recovery.resume(account) == 0
+    assert client.request_vendor_inventory_report.call_count == int(race == "concurrent_worker")
+    assert await db.scalar(select(Receipt.status).where(Receipt.id == original.id)) == "failed"

@@ -156,12 +156,17 @@ def known_account(monkeypatch):
 
 
 def test_quality_endpoint_summary_filter_and_pagination(monkeypatch, known_account):
+    monkeypatch.setattr(api.settings, "CATALOG_SCAN_ENABLED", True)
+    monkeypatch.setattr(api.settings, "CATALOG_SCAN_ACCOUNT_IDS", str(ACCOUNT_ID))
+    monkeypatch.setattr(api.settings, "CATALOG_SCAN_HOUR_UTC", 5)
+    monkeypatch.setattr(api.settings, "CATALOG_SCAN_MINUTE_UTC", 10)
     rows = [
         {"asin": it["asin"], "sku": it["sku"], "title": it["title"], "score": it["score"],
          "components": {"state": it["state"], "score": it["score"], "results": it["results"]},
          "created_at": datetime(2026, 11, 20, 5, tzinfo=timezone.utc)}
         for it in _rows()
     ]
+    rows[0]["snapshot_date"] = datetime.now(timezone.utc).date()
     rows.append({"asin": "B0TEST0006", "sku": None, "title": "t", "score": None, "components": None,
                  "created_at": None})
 
@@ -178,13 +183,16 @@ def test_quality_endpoint_summary_filter_and_pagination(monkeypatch, known_accou
     body = r.json()
     assert r.status_code == 200
     assert body["total"] == 5 and body["unscanned"] == 1
+    assert (body["checked_today"], body["active_products"], body["daily_utc"]) == (1, 6, "05:10")
     assert body["summary"]["red"] == 2
     assert [i["asin"] for i in body["items"]] == ["B0TEST0004", "B0TEST0002"]
     assert body["items"][0]["main_image_url"] == "https://img/B0TEST0004.jpg"
     assert body["last_scan_at"].startswith("2026-11-20")
+    monkeypatch.setattr(api.settings, "CATALOG_SCAN_ACCOUNT_IDS", str(uuid4()))
     r = client.get("/catalog-monitor/quality",
                    params={"account_id": str(ACCOUNT_ID), "state": "red", "rule": "bullets"})
     assert [i["asin"] for i in r.json()["items"]] == ["B0TEST0004", "B0TEST0003"]
+    assert r.json()["daily_utc"] is None
 
 
 def test_account_from_other_org_is_404():

@@ -59,6 +59,7 @@ type FormState = {
   timezone: string
   account_ids: string[]
   recipientsText: string
+  sendDeckByEmail: boolean
   parameters: ScheduledReportParameters
   schedule_config: ScheduleConfig
   is_enabled: boolean
@@ -90,6 +91,7 @@ function buildDefaultForm(timezone: string): FormState {
     timezone,
     account_ids: [],
     recipientsText: '',
+    sendDeckByEmail: false,
     parameters: { ...DEFAULT_PARAMETERS },
     schedule_config: { weekday: 0, day_of_month: 1, hour: 9, minute: 0 },
     is_enabled: true,
@@ -106,6 +108,7 @@ function buildFormFromSchedule(schedule: ScheduledReport): FormState {
     timezone: schedule.timezone,
     account_ids: schedule.account_ids,
     recipientsText: schedule.recipients.join(', '),
+    sendDeckByEmail: schedule.frequency === 'quarterly' && schedule.recipients.length > 0,
     parameters: { ...DEFAULT_PARAMETERS, ...schedule.parameters },
     schedule_config: {
       weekday: typeof config.weekday === 'number' ? config.weekday : 0,
@@ -133,7 +136,7 @@ function getTimezoneOptions(currentTimezone: string) {
     typeof Intl !== 'undefined' && 'supportedValuesOf' in Intl
       ? intlWithSupportedValuesOf.supportedValuesOf?.('timeZone') || fallback
       : fallback
-  return Array.from(new Set([currentTimezone, ...supported])).slice(0, 200)
+  return Array.from(new Set([currentTimezone, ...fallback, ...supported]))
 }
 
 const DISPLAY_TIMEZONE = 'Europe/Rome'
@@ -176,6 +179,7 @@ export function ScheduledReportsPanel() {
   const [historySchedule, setHistorySchedule] = useState<ScheduledReport | null>(null)
   const [scheduleToDelete, setScheduleToDelete] = useState<ScheduledReport | null>(null)
   const [formState, setFormState] = useState<FormState>(() => buildDefaultForm(defaultTimezone))
+  const downloadOnly = formState.frequency === 'quarterly' && !formState.sendDeckByEmail
 
   useEffect(() => {
     if (!dialogOpen) {
@@ -184,7 +188,7 @@ export function ScheduledReportsPanel() {
     }
   }, [dialogOpen, defaultTimezone])
 
-  const timezoneOptions = useMemo(() => getTimezoneOptions(defaultTimezone), [defaultTimezone])
+  const timezoneOptions = useMemo(() => getTimezoneOptions(formState.timezone), [formState.timezone])
 
   const { data: schedules = [], isLoading } = useQuery<ScheduledReport[]>({
     queryKey: ['scheduled-reports'],
@@ -197,7 +201,9 @@ export function ScheduledReportsPanel() {
   })
   const schedulerActive = emailStatusError ? undefined : emailStatus?.worker_available
   const warnings: string[] = []
-  if (emailStatus && (!emailStatus.email_configured || emailStatus.sender_verified !== true || emailStatus.email_issue)) {
+  const usesEmail = dialogOpen ? !downloadOnly : schedules.length === 0 ||
+    schedules.some((schedule) => schedule.frequency !== 'quarterly' || schedule.recipients.length > 0)
+  if (usesEmail && emailStatus && (!emailStatus.email_configured || emailStatus.sender_verified !== true || emailStatus.email_issue)) {
     warnings.push(...emailIssueDescriptions(t, emailStatus, emailStatus.email_status_message, !emailStatus.email_configured))
   }
   if (schedulerActive === false) warnings.push(t('scheduledReports.workerNotAvailable'))
@@ -211,6 +217,10 @@ export function ScheduledReportsPanel() {
     queryKey: ['scheduled-report-runs', historySchedule?.id],
     queryFn: () => reportsApi.listScheduleRuns(historySchedule!.id),
     enabled: historyOpen && !!historySchedule?.id,
+    refetchInterval: (query) => query.state.data?.some((run) =>
+      run.status === 'pending' || run.status === 'processing' ||
+      (run.status === 'generated' && ['pending', 'processing'].includes(run.delivery_status)),
+    ) ? 5000 : false,
   })
 
   const invalidate = async () => {
@@ -220,7 +230,7 @@ export function ScheduledReportsPanel() {
 
   const saveMutation = useMutation({
     mutationFn: async () => {
-      const recipients = parseRecipients(formState.recipientsText)
+      const recipients = downloadOnly ? [] : parseRecipients(formState.recipientsText)
       const payload = {
         name: formState.name.trim(),
         report_types: formState.report_types,
@@ -229,7 +239,9 @@ export function ScheduledReportsPanel() {
         timezone: formState.timezone,
         account_ids: formState.account_ids,
         recipients,
-        parameters: formState.parameters,
+        parameters: formState.frequency === 'quarterly'
+          ? { ...DEFAULT_PARAMETERS, language: formState.parameters.language }
+          : formState.parameters,
         schedule_config:
           formState.frequency === 'weekly'
             ? {
@@ -325,7 +337,12 @@ export function ScheduledReportsPanel() {
           : wasQuarterly
             ? ['sales', 'inventory']
             : current.report_types
-      return { ...current, frequency, report_types }
+      return {
+        ...current, frequency, report_types,
+        format: frequency === 'quarterly' ? 'pptx' : wasQuarterly ? 'excel' : current.format,
+        recipientsText: wasQuarterly && !current.sendDeckByEmail ? '' : current.recipientsText,
+        sendDeckByEmail: frequency === 'quarterly' && current.recipientsText.trim().length > 0,
+      }
     })
   }
 
@@ -397,7 +414,9 @@ export function ScheduledReportsPanel() {
                         {schedule.report_types
                           .map((rt) => t(`googleSheets.dataType.${rt}`))
                           .join(', ')}{' '}
-                        · {schedule.recipients.length} {t('scheduledReports.recipients')}
+                        · {schedule.frequency === 'quarterly' && schedule.recipients.length === 0
+                          ? t('scheduledReports.delivery.download_only')
+                          : `${schedule.recipients.length} ${t('scheduledReports.recipients')}`}
                       </p>
                       <div className="grid gap-1 text-sm text-muted-foreground sm:grid-cols-2">
                         <span>
@@ -668,13 +687,30 @@ export function ScheduledReportsPanel() {
             </div>
 
             <div className="grid gap-2">
-              <Label htmlFor="scheduled-report-recipients">{t('scheduledReports.recipientsLabel')}</Label>
-              <Input
-                id="scheduled-report-recipients"
-                value={formState.recipientsText}
-                onChange={(event) => setFormState((current) => ({ ...current, recipientsText: event.target.value }))}
-                placeholder="alice@example.com, bob@example.com"
-              />
+              {formState.frequency === 'quarterly' && (
+                <div className="flex items-center justify-between gap-3 rounded-md border p-3">
+                  <div className="space-y-1">
+                    <Label htmlFor="send-quarterly-email">{t('scheduledReports.emailDeck')}</Label>
+                    <p className="text-sm text-muted-foreground">{t('scheduledReports.downloadHint')}</p>
+                  </div>
+                  <Switch
+                    id="send-quarterly-email"
+                    checked={formState.sendDeckByEmail}
+                    onCheckedChange={(checked) => setFormState((current) => ({ ...current, sendDeckByEmail: checked }))}
+                  />
+                </div>
+              )}
+              {!downloadOnly && (
+                <>
+                  <Label htmlFor="scheduled-report-recipients">{t('scheduledReports.recipientsLabel')}</Label>
+                  <Input
+                    id="scheduled-report-recipients"
+                    value={formState.recipientsText}
+                    onChange={(event) => setFormState((current) => ({ ...current, recipientsText: event.target.value }))}
+                    placeholder="alice@example.com, bob@example.com"
+                  />
+                </>
+              )}
             </div>
 
             <div className="grid gap-3 rounded-lg border p-4">
@@ -771,7 +807,8 @@ export function ScheduledReportsPanel() {
             </Button>
             <Button
               onClick={() => saveMutation.mutate()}
-              disabled={saveMutation.isPending || !formState.name.trim() || formState.report_types.length === 0}
+              disabled={saveMutation.isPending || !formState.name.trim() || formState.report_types.length === 0 ||
+                (!downloadOnly && parseRecipients(formState.recipientsText).length === 0)}
             >
               {saveMutation.isPending ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null}
               {editingSchedule ? t('common.save') : t('scheduledReports.create')}
@@ -814,10 +851,12 @@ export function ScheduledReportsPanel() {
                       <p className="text-sm text-muted-foreground">
                         {formatDate(run.period_start)} - {formatDate(run.period_end)}
                       </p>
-                      <p className="text-sm text-muted-foreground">
-                        <Mail className="mr-1 inline h-4 w-4" />
-                        {run.recipients.join(', ')}
-                      </p>
+                      {run.recipients.length > 0 && (
+                        <p className="text-sm text-muted-foreground">
+                          <Mail className="mr-1 inline h-4 w-4" />
+                          {run.recipients.join(', ')}
+                        </p>
+                      )}
                       {run.error_message ? (
                         <p
                           className={

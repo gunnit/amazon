@@ -47,7 +47,7 @@ LIMITS = {
     "bullet": 500,
     "description": 2000,
     "item_highlights": 125,
-    "backend_keywords_bytes": 250,
+    "backend_keywords_bytes": 249,
 }
 ATTR_PREFIX = "attr:"
 SHEET = "Catalogo"

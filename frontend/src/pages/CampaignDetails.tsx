@@ -9,12 +9,14 @@ import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
+import { Dialog, DialogContent, DialogDescription, DialogTitle, DialogTrigger } from '@/components/ui/dialog'
+import { CampaignPlan } from '@/components/CampaignPlan'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { useTranslation } from '@/i18n'
 import { formatCurrency, formatDecimal, formatLocalizedDate, formatNumber } from '@/lib/utils'
 import { analyticsApi } from '@/services/api'
 import { getFilterDateRange, useFilterStore } from '@/store/filterStore'
-import type { CampaignMetrics } from '@/types'
+import type { CampaignDetail, CampaignMetrics } from '@/types'
 
 const metrics = [
   ['spend', 'reports.spend'], ['sales', 'campaign.sales'], ['orders', 'campaign.orders'],
@@ -119,6 +121,43 @@ function DetailTable<Row extends CampaignMetrics>({ rows, currency, title, rowLa
   )
 }
 
+function RowHistory({ detail, selection, label }: {
+  detail: CampaignDetail
+  selection: { asin: string } | { keyword: string; match_type: string }
+  label: string
+}) {
+  const { t, language } = useTranslation()
+  const [open, setOpen] = useState(false)
+  const { account_id, campaign_id, start_date, end_date } = detail
+  const { data, isLoading, error, refetch } = useQuery({
+    queryKey: ['campaign-row-history', account_id, campaign_id, start_date, end_date, selection],
+    queryFn: () => analyticsApi.getCampaignHistory(campaign_id, { account_id, start_date, end_date }, selection),
+    enabled: open,
+    retry: false,
+  })
+  return (
+    <Dialog open={open} onOpenChange={setOpen}>
+      <DialogTrigger className="mt-1 block text-xs text-primary underline underline-offset-2">
+        {language === 'it' ? 'Storico' : 'History'}
+      </DialogTrigger>
+      <DialogContent className="max-h-[85vh] w-[95vw] max-w-6xl grid-cols-1 overflow-y-auto">
+        <DialogTitle className="break-words pr-8">{label}</DialogTitle>
+        <DialogDescription>
+          {formatLocalizedDate(start_date, language)} – {formatLocalizedDate(end_date, language)} ·{' '}
+          {language === 'it' ? 'Solo i giorni con dati nel report.' : 'Only days with reported data.'}
+        </DialogDescription>
+        {isLoading && <p role="status">{t('common.loading')}</p>}
+        {error && <Alert variant="destructive">
+          <AlertDescription>{t('advertising.loadError')}</AlertDescription>
+          <Button size="sm" variant="outline" className="mt-3" onClick={() => refetch()}>{t('brandIntelligence.action.retry')}</Button>
+        </Alert>}
+        {data && <DetailTable rows={data} currency={detail.currency} title={t('reports.date')}
+          rowId={r => r.date} rowLabel={r => formatLocalizedDate(r.date, language)} empty={t('campaign.noDaily')} />}
+      </DialogContent>
+    </Dialog>
+  )
+}
+
 const adTypes: Record<string, string> = {
   sponsoredproducts: 'Sponsored Products', sponsoredbrands: 'Sponsored Brands', sponsoreddisplay: 'Sponsored Display',
   sp: 'Sponsored Products', sb: 'Sponsored Brands', sd: 'Sponsored Display', dsp: 'Amazon DSP',
@@ -201,6 +240,10 @@ export default function CampaignDetails() {
           {data.totals
             ? <MetricSummary totals={data.totals} currency={data.currency} />
             : <Alert><AlertDescription>{t('campaign.noDaily')}</AlertDescription></Alert>}
+          {data.totals && data.daily.length > 0 && (
+            <CampaignPlan key={accountId + '/' + campaignId} totals={data.totals} currency={data.currency}
+              observedDays={data.daily.length} periodDays={periodDays} />
+          )}
           <Tabs key={`${accountId}/${campaignId}/${start}/${end}`} defaultValue={supported[0] ?? 'daily'} className="space-y-3">
             <TabsList className="h-auto max-w-full flex-wrap">
               <TabsTrigger value="products">{t('campaign.products')}</TabsTrigger>
@@ -216,7 +259,13 @@ export default function CampaignDetails() {
                 <DetailTable
                   rows={data.products} currency={data.currency} title={masked ? t('reports.product') : 'ASIN'}
                   rowId={r => r.asin}
-                  rowLabel={(r, index) => <>{masked ? t('campaign.productAlias', { n: index + 1 }) : r.asin}{reportDays(r.observed_days)}</>}
+                  rowLabel={(r, index) => {
+                    const label = masked ? t('campaign.productAlias', { n: index + 1 }) : r.asin
+                    return <>
+                      <span>{label}</span>{reportDays(r.observed_days)}
+                      <RowHistory detail={data} selection={{ asin: r.asin }} label={label} />
+                    </>
+                  }}
                   empty={t(supported.includes('products') ? 'campaign.noProducts' : 'campaign.productsUnsupported')}
                 />
               </Card>
@@ -227,13 +276,16 @@ export default function CampaignDetails() {
                 <DetailTable
                   rows={data.keywords} currency={data.currency} title={t('marketTracker.keyword')}
                   rowId={r => JSON.stringify([r.keyword, r.match_type])}
-                  rowLabel={(r, index) => (
-                    <>
-                      {masked ? t('campaign.keywordAlias', { n: index + 1 }) : r.keyword}
+                  rowLabel={(r, index) => {
+                    const label = masked ? t('campaign.keywordAlias', { n: index + 1 }) : r.keyword
+                    return <>
+                      <span>{label}</span>
                       {r.match_type && <span className="block text-xs font-normal text-muted-foreground">{r.match_type}</span>}
                       {reportDays(r.observed_days)}
+                      {r.match_type && <RowHistory detail={data}
+                        selection={{ keyword: r.keyword, match_type: r.match_type }} label={label + ' · ' + r.match_type} />}
                     </>
-                  )}
+                  }}
                   empty={t(supported.includes('keywords')
                     ? sb ? 'campaign.noBrandKeywords' : 'campaign.noKeywords'
                     : 'campaign.keywordsUnsupported')}

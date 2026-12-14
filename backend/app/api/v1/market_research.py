@@ -333,7 +333,7 @@ async def refresh_report(
             current_snapshot["fetch_errors"] = list(dict.fromkeys(fetch_errors))
             refreshed_competitors.append(current_snapshot)
         else:
-            fresh_snapshot = _fetch_product_data(client, str(asin).upper())
+            fresh_snapshot = _fetch_product_data(client, str(asin).upper(), organization_id=organization.id)
             merged_snapshot = dict(current_snapshot)
             merged_snapshot.update(fresh_snapshot)
             if fresh_snapshot.get("fetch_errors"):
@@ -564,6 +564,7 @@ async def market_search(
                 helium10.fill_market_items,
                 enriched_items,
                 account.marketplace_country,
+                organization_id=organization.id,
             )
         except Exception as exc:
             logger.warning("Helium 10 market-search enrichment failed: %s", exc)
@@ -590,7 +591,8 @@ async def market_search(
         if data.search_type == "asin":
             # For ASIN search: get the specific product + discover competitors
             from app.services.market_research_service import _fetch_product_data
-            product = _fetch_product_data(client, data.query.upper())
+            # The batch below applies optional organization-scoped enrichment once.
+            product = _fetch_product_data(client, data.query.upper(), enrich_third_party=False)
             results = await _priced_results([product], limit=1)
 
             # Also discover related products using the product title

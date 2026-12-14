@@ -73,3 +73,88 @@ test('administrator returns from provider consent to the same prospect and its a
   await expect(page.getByRole('option', { name: /Prospect Brand/ })).toBeVisible()
   await expect(page).toHaveURL(/\/brand-analysis$/)
 })
+
+test('current MT360 estimates ignore the active Amazon account and filter without spending more quota', async ({ page }) => {
+  const requests: unknown[] = []
+  let refreshed = false
+  await page.addInitScript(() => {
+    localStorage.setItem('access_token', 'local-test-token')
+    sessionStorage.setItem('inthezon-filters', JSON.stringify({ state: { accountIds: ['amazon'] }, version: 0 }))
+  })
+  await page.route('**/api/v1/**', async (route) => {
+    const url = new URL(route.request().url())
+    const path = url.pathname
+    if (path.endsWith('/auth/me')) return route.fulfill({ json: { id: 'user', email: 'qa@example.test' } })
+    if (path.endsWith('/auth/organization')) return route.fulfill({ json: { id: 'org', my_role: 'admin' } })
+    if (path.endsWith('/accounts')) return route.fulfill({ json: [{ id: 'amazon', account_name: 'VIGNOLA', is_active: true }] })
+    if (path.endsWith('/helium10/markets')) {
+      refreshed ||= url.searchParams.get('refresh') === 'true'
+      return route.fulfill({ json: {
+        connected: true, error: null, markets: [{ id: 8, name: 'Pasta', type: 'brands', marketplace: 'IT' }],
+      } })
+    }
+    if (path.endsWith('/helium10/market-snapshot')) {
+      requests.push(route.request().postDataJSON())
+      if (requests.length > 1) return route.fulfill({ status: 429, json: { detail: 'helium10_quota' } })
+      return route.fulfill({ json: {
+        market_name: 'Pasta', market_id: 8, marketplace: 'IT', currency: 'EUR',
+        start_date: '2026-11-08', end_date: '2026-12-05', total_revenue: 400, total_units: 150,
+        products: [
+          { asin: 'B0TEST0001', product_name: 'Spaghetti', brand: 'Pasta', units: 50, revenue: 100, reviews: 0 },
+          { asin: 'B0TEST0002', product_name: 'Penne', brand: 'Pasta Plus', units: 100, revenue: 300, reviews: null },
+        ],
+      } })
+    }
+    return route.fulfill({ json: [] })
+  })
+  await page.goto('/brand-analysis')
+  await expect(page.locator('#brand-account')).toContainText('VIGNOLA')
+  await page.getByRole('button', { name: 'Crea da Helium 10' }).click()
+  await expect(page.locator('#brand-account')).not.toContainText('VIGNOLA')
+  await page.getByRole('combobox').filter({ hasText: /Scegli.*mercato/i }).click()
+  await page.getByRole('option', { name: /Pasta/ }).click()
+  expect(requests).toEqual([])
+  await page.getByRole('button', { name: 'Analizza mercato' }).click()
+  await expect(page.getByText('100%')).toBeVisible()
+  await page.getByLabel('Filtra per marchio').selectOption({ label: 'Pasta' })
+  await expect(page.getByText('25%')).toBeVisible()
+  await expect(page.getByText('Penne')).toHaveCount(0)
+  expect(requests).toEqual([{ market_id: 8, days: 28 }])
+  await page.getByLabel('Periodo Helium 10').selectOption('91')
+  await expect(page.getByText('25%')).toHaveCount(0)
+  await page.getByRole('button', { name: 'Analizza mercato' }).click()
+  await expect(page.getByText(/Limite di richieste Helium 10/)).toBeVisible()
+  expect(requests[1]).toEqual({ market_id: 8, days: 91 })
+  await page.getByRole('button', { name: 'Aggiorna mercati' }).click()
+  await expect(page.getByRole('button', { name: 'Analizza mercato' })).toHaveCount(0)
+  expect(refreshed).toBe(true)
+})
+
+test('tracked competitors request missing reviews on demand without selecting an Amazon account', async ({ page }) => {
+  let fills = 0
+  await page.addInitScript(() => { localStorage.setItem('access_token', 'local-test-token') })
+  await page.route('**/api/v1/**', async (route) => {
+    const path = new URL(route.request().url()).pathname
+    if (path.endsWith('/auth/me')) return route.fulfill({ json: { id: 'user', email: 'qa@example.test' } })
+    if (path.endsWith('/auth/organization')) return route.fulfill({ json: { id: 'org', my_role: 'admin' } })
+    if (path.endsWith('/competitors/helium10/reviews')) {
+      expect(route.request().method()).toBe('POST')
+      fills++
+      return route.fulfill({ json: { checked: 1, updated: 1, error: null } })
+    }
+    if (path.endsWith('/competitors')) return route.fulfill({ json: [{
+      id: 'comp1', asin: 'B0TEST0001', marketplace: 'IT', title: 'Pasta', current_price: 22,
+      review_count: fills ? 235 : null, rating: 4.8, is_tracking: true,
+    }] })
+    return route.fulfill({ json: [] })
+  })
+  await page.goto('/market-research')
+  await page.getByRole('tab', { name: 'Monitoraggio Competitor' }).click({ timeout: 8000 })
+  const fill = page.getByRole('button', { name: 'Integra recensioni da Helium 10' })
+  await expect(fill).toBeVisible()
+  expect(fills).toBe(0)
+  await fill.click()
+  await expect(page.getByRole('cell', { name: '235' })).toBeVisible()
+  await expect(fill).toHaveCount(0)
+  expect(fills).toBe(1)
+})

@@ -511,7 +511,9 @@ async def test_failed_listing_or_aplus_call_creates_no_new_version():
     assert len(repo.versions_by_asin["B0TEST0001"]) == 1
     assert second.anomalies_opened == 0 and repo.open_rows() == []
     rules = repo.rules("B0TEST0001")
-    assert rules["backend_keywords"]["state"] != "grey"
+    # History retains the last observation, but today's score must reflect the failed read.
+    assert rules["backend_keywords"]["state"] == "grey"
+    assert second.listings_read == second.aplus_read == 0
     assert rules["aplus"]["state"] == "grey"
 
 
@@ -576,7 +578,7 @@ async def test_empty_listing_payload_counts_as_not_fetched():
     assert (second.scanned, second.new_versions) == (1, 0)
     [version] = repo.versions_by_asin["B0TEST0001"]
     assert version.content["backend_keywords"] == "parola uno parola due"
-    assert repo.rules("B0TEST0001")["backend_keywords"]["state"] != "grey"
+    assert repo.rules("B0TEST0001")["backend_keywords"]["state"] == "grey"
     health = repo.snapshots[("B0TEST0001", DAY)]["listing_health"]
     assert health["statuses"] == ["BUYABLE", "DISCOVERABLE"]
     assert health["statuses_observed_at"] and not health["statuses_read"] and not health["issues_read"]
@@ -959,15 +961,60 @@ def test_a_list_with_no_valid_id_scans_nothing(monkeypatch):
     assert scanner.run_catalog_scan_all()["accounts"] == 0 and scanned == []
 
 
-def test_the_daily_scan_waits_for_no_other_scheduled_sync(monkeypatch):
+def test_daily_scan_runs_while_report_api_is_busy(monkeypatch):
     scanned = _scheduled_run(monkeypatch, [uuid4()])
     monkeypatch.setattr(settings, "CATALOG_SCAN_ENABLED", True)
     assert extraction_runner._SCHEDULED_SYNC_LOCK.acquire(blocking=False)
     try:
-        assert scanner.run_catalog_scan_all()["status"] == "skipped"
+        assert scanner.run_catalog_scan_all()["status"] == "success"
     finally:
         extraction_runner._SCHEDULED_SYNC_LOCK.release()
+    assert len(scanned) == 1
+
+
+def test_duplicate_daily_scan_is_skipped(monkeypatch):
+    scanned = _scheduled_run(monkeypatch, [uuid4()])
+    monkeypatch.setattr(settings, "CATALOG_SCAN_ENABLED", True)
+    with scanner._CATALOG_SCAN_LOCK:
+        assert scanner.run_catalog_scan_all()["status"] == "skipped"
     assert scanned == []
+
+
+def test_partial_daily_scan_is_reported(monkeypatch):
+    account_id = uuid4()
+    _scheduled_run(monkeypatch, [account_id])
+    monkeypatch.setattr(settings, "CATALOG_SCAN_ENABLED", True)
+    monkeypatch.setattr(scanner, "scan_state", lambda _: {"running": False, "summary": {"failed": 1}})
+    result = scanner.run_catalog_scan_all()
+    assert result["status"] == "partial"
+    assert result["incomplete_accounts"] == [str(account_id)]
+
+
+@pytest.mark.asyncio
+async def test_batch_scan_only_reuses_complete_expected_rows_and_reports_progress():
+    ids = ["B0TEST0001", "B0TEST0002", "B0TEST0003"]
+    repo = FakeRepo([_product(asin) for asin in ids])
+    account = _account()
+    client = FakeClient({ids[1]: _child(ids[1]), ids[2]: _child(ids[0])})
+    seen = []
+
+    def batch(asins, *, full):
+        seen.append((asins, full))
+        first = _child(ids[0])
+        first["classifications"] = [{"marketplaceId": MKT, "classifications": []}]
+        return {ids[0]: first, ids[1]: {"asin": ids[1]}, "unrelated": _child()}
+
+    client.get_catalog_metrics_batch = batch
+    assert scanner._claim(account.id)
+    try:
+        summary = await _service(repo, client).scan_account(account)
+        assert seen == [(ids, True)]
+        assert client.count("catalog") == 2  # one incomplete and one missing from batch
+        assert (summary.total, summary.scanned, summary.failed) == (3, 2, 1)
+        assert scanner.scan_state(account.id)["summary"]["scanned"] == 2
+        assert ids[2] not in repo.versions_by_asin
+    finally:
+        scanner._release(account.id, None)
 
 
 def test_scan_now_works_with_the_daily_scan_off(monkeypatch):
