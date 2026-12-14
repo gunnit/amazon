@@ -27,8 +27,8 @@ from app.models.sales_data import SalesData
 from app.models.strategic_recommendation import StrategicRecommendation
 from app.services.ai_analysis_service import build_lang_instruction
 from app.services.ads_attribution import console_sales
-from app.services.data_extraction import DAILY_TOTAL_ASIN
-from app.services.inventory_metrics import available_inventory_expr
+from app.services.data_extraction import DAILY_TOTAL_ASIN, vendor_inventory_week
+from app.services.inventory_metrics import available_inventory_expr, latest_inventory_dates
 from app.services.sales_metrics import display_revenue_expr, display_units_expr, has_display_sale
 from app.services.granularity import Granularity, resolve_granularity
 
@@ -495,8 +495,9 @@ class StrategicRecommendationsService:
             raise
         except Exception as exc:  # noqa: BLE001 - provider SDK raises many error types
             if _is_anthropic_provider_error(exc):
-                logger.warning("Anthropic provider unavailable for org %s: %s", org_id, exc)
-                raise AIProviderUnavailableError(str(exc)) from exc
+                reason = "credits_exhausted" if "credit balance is too low" in str(exc).lower() else type(exc).__name__
+                logger.warning("Anthropic provider unavailable for org %s (%s)", org_id, reason)
+                raise AIProviderUnavailableError(reason) from exc
             raise
 
         account_id_set = {str(a["account_id"]) for a in snapshot["accounts"]}
@@ -550,6 +551,78 @@ class StrategicRecommendationsService:
         await self.db.flush()
         for model in created:
             await self.db.refresh(model)
+        return created
+
+    async def generate_weekly(self, org_id: UUID) -> List[StrategicRecommendation]:
+        """Retry the configured provider each week. Manual AI requests retain their explicit errors."""
+        try:
+            return await self.generate_for_organization(org_id)
+        except AIProviderUnavailableError:
+            return await self.weekly_inventory_checks(org_id, date.today())
+
+    async def weekly_inventory_checks(self, org_id: UUID, today: date) -> List[StrategicRecommendation]:
+        """Produce dated, review-only checks from current stock when the weekly AI call fails."""
+        from app.models.user import Organization
+
+        monday = today - timedelta(days=today.weekday())
+        # Serialize retries for the same organization. Never recreate a dismissed check.
+        await self.db.execute(select(Organization.id).where(Organization.id == org_id).with_for_update())
+        existing = set(await self.db.scalars(select(StrategicRecommendation.account_id).where(
+            StrategicRecommendation.organization_id == org_id,
+            StrategicRecommendation.generated_by == "weekly_inventory_rule",
+            StrategicRecommendation.context["week"].astext == monday.isoformat(),
+        )))
+        accounts = select(AmazonAccount.id).where(
+            AmazonAccount.organization_id == org_id, AmazonAccount.is_active.is_(True),
+        )
+        latest = latest_inventory_dates(accounts, as_of=today)
+        quantity = available_inventory_expr()
+        rows = await self.db.execute(
+            select(AmazonAccount.id, AmazonAccount.account_name, AmazonAccount.account_type,
+                   InventoryData.snapshot_date, InventoryData.asin, quantity.label("units"))
+            .select_from(InventoryData)
+            .join(AmazonAccount, AmazonAccount.id == InventoryData.account_id)
+            .join(latest, (latest.c.account_id == InventoryData.account_id)
+                  & (latest.c.snapshot_date == InventoryData.snapshot_date))
+            .where(InventoryData.asin != DAILY_TOTAL_ASIN, quantity.between(0, 10))
+            .order_by(AmazonAccount.id, quantity, InventoryData.asin)
+        )
+        vendor_end = vendor_inventory_week(today)[1]
+        checks = {}
+        for account, name, kind, day, asin, units in rows:
+            if account in existing or not asin.strip():
+                continue
+            if kind == AccountType.VENDOR:
+                if day != vendor_end:
+                    continue
+            elif day < today - timedelta(days=1):
+                continue
+            if account not in checks:
+                checks[account] = (name, day, [])
+            samples = checks[account][2]
+            if len(samples) < 5:
+                samples.append((asin, units))
+
+        created = []
+        for account, (name, day, samples) in checks.items():
+            readings = ", ".join(f"{asin} ({units})" for asin, units in samples)
+            rec = StrategicRecommendation(
+                organization_id=org_id, account_id=account,
+                category="inventory", priority="medium", priority_score=_priority_to_score("medium"),
+                confidence="medium", generated_by="weekly_inventory_rule",
+                title=f"Controlla le scorte di {name}",
+                rationale=(
+                    f"Il report del {day:%d/%m/%Y} indica al massimo 10 unità disponibili per questi ASIN "
+                    f"(unità tra parentesi) — {readings}. Verifica le giacenze e gli arrivi previsti prima "
+                    "di decidere se riordinare. Controllo automatico basato su una soglia fissa."
+                ),
+                context={"week": monday.isoformat(), "snapshot_date": day.isoformat(),
+                         "asins": [asin for asin, _ in samples], "available_units": dict(samples)},
+            )
+            self.db.add(rec)
+            created.append(rec)
+        await self.db.flush()
+        logger.info("Weekly inventory fallback for org %s produced %d checks", org_id, len(created))
         return created
 
     # ---------------------------------------------------------------- helpers
@@ -1107,8 +1180,7 @@ class StrategicRecommendationsService:
 def run_weekly_recommendations():
     """In-process scheduler entrypoint mirroring Celery ``generate_weekly_recommendations``.
 
-    Skips quietly when the AI provider is unconfigured or unavailable (credit
-    exhausted) — the wiring stays correct and resumes when the provider does.
+    Provider outages use current inventory observations where available.
     """
     from app.models.user import Organization
     from app.services.alert_check_service import _run_with_private_engine
@@ -1120,7 +1192,7 @@ def run_weekly_recommendations():
         for org_id in org_ids:
             try:
                 async with SessionLocal() as db:
-                    created = await StrategicRecommendationsService(db).generate_for_organization(org_id)
+                    created = await StrategicRecommendationsService(db).generate_weekly(org_id)
                     await db.commit()
                 created_total += len(created)
             except RuntimeError as exc:  # includes AIProviderUnavailableError

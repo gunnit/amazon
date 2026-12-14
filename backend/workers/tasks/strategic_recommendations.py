@@ -45,7 +45,7 @@ def generate_recommendations_for_org(org_id: str) -> dict:
         from app.db import session as db_session
         async with db_session.AsyncSessionLocal() as db:
             service = StrategicRecommendationsService(db)
-            created = await service.generate_for_organization(UUID(org_id))
+            created = await service.generate_weekly(UUID(org_id))
             await db.commit()
             return {"organization_id": org_id, "created_count": len(created)}
 

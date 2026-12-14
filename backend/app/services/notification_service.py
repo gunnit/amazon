@@ -128,6 +128,25 @@ class NotificationService:
             return None
         return False
 
+    @staticmethod
+    def _no_send_credits(credits) -> bool:
+        # Paid plans may allow overage. Never block delivery on a missing balance.
+        return (isinstance(credits, dict) and credits.get("remain") == 0
+                and (credits.get("total") == 0 or credits.get("reset_frequency") == "daily"))
+
+    async def credits_exhausted(self) -> bool:
+        """Check once per digest batch. Unknown balances still permit a send."""
+        if not self.sendgrid_api_key:
+            return False
+        try:
+            from sendgrid import SendGridAPIClient
+
+            resource = SendGridAPIClient(self.sendgrid_api_key).client.user.credits
+            credits, _ = await asyncio.to_thread(self._read_provider, resource)
+            return self._no_send_credits(credits)
+        except Exception:
+            return False
+
     async def delivery_readiness(self, from_email: str):
         """Non-delivering checks shared by settings and scheduled reports."""
         from app.schemas.user import EmailDeliveryStatus
@@ -146,11 +165,7 @@ class NotificationService:
                     for endpoint in (client.verified_senders, client.whitelabel.domains, client.user.credits)
                 ))
                 verified = self._verified_identity(from_email or "", identity[0], domain[0])
-                credits = balance[0] if isinstance(balance[0], dict) else {}
-                # Paid accounts may use overage after exhausting included credits.
-                # A zero allocation, or a zero daily free balance, needs attention.
-                if (credits.get("remain") == 0 and
-                        (credits.get("total") == 0 or credits.get("reset_frequency") == "daily")):
+                if self._no_send_credits(balance[0]):
                     issue = "credits_exhausted"
                 elif all(probe[1] for probe in (identity, domain, balance)):
                     issue = "access_denied"

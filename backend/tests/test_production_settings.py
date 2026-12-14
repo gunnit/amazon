@@ -21,6 +21,17 @@ def test_valid_production_config_boots():
     validate_production_settings(_prod_settings())
 
 
+def test_render_generated_secret_is_used_only_as_app_fallback(monkeypatch):
+    monkeypatch.delenv("APP_SECRET_KEY", raising=False)
+    monkeypatch.setenv("SECRET_KEY", "a" * 40)
+    monkeypatch.setenv("JWT_SECRET_KEY", "b" * 40)
+    s = Settings(_env_file=None)
+    assert s.APP_SECRET_KEY == "a" * 40
+    assert s.JWT_SECRET_KEY == "b" * 40
+    monkeypatch.setenv("APP_SECRET_KEY", "c" * 40)
+    assert Settings(_env_file=None).APP_SECRET_KEY == "c" * 40
+
+
 def test_development_config_is_never_validated():
     validate_production_settings(_prod_settings(APP_ENV="development", APP_DEBUG=True))
 

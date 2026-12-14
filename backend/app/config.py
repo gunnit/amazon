@@ -1,6 +1,6 @@
 """Application configuration settings."""
 from typing import Optional, List
-from pydantic import field_validator
+from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import BaseSettings
 from functools import lru_cache
 
@@ -11,7 +11,11 @@ class Settings(BaseSettings):
     # Application
     APP_ENV: str = "development"
     APP_DEBUG: bool = False
-    APP_SECRET_KEY: str = "your-secret-key-change-in-production-min-32-chars"
+    # Existing Render blueprints generate SECRET_KEY. Keep JWT signing separate.
+    APP_SECRET_KEY: str = Field(
+        default="your-secret-key-change-in-production-min-32-chars",
+        validation_alias=AliasChoices("APP_SECRET_KEY", "SECRET_KEY"),
+    )
     APP_API_URL: str = "http://localhost:8000"
     APP_FRONTEND_URL: str = "http://localhost:5173"
 
@@ -234,9 +238,7 @@ def validate_production_settings(s: "Settings") -> None:
             "production."
         )
 
-    # Warning, not fatal: nothing reads APP_SECRET_KEY today, and render.yaml
-    # sets SECRET_KEY (a name this config ignores), so production is running
-    # the placeholder. Fix the deploy env before giving this value a consumer.
+    # APP_SECRET_KEY has no signing role. Keep this a warning for older installs.
     if s.APP_SECRET_KEY in _INSECURE_APP_SECRET_DEFAULTS or len(s.APP_SECRET_KEY) < 32:
         logger.warning(
             "APP_SECRET_KEY is using an insecure default or is too short "
