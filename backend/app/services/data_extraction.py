@@ -6,6 +6,7 @@ from uuid import UUID
 from decimal import Decimal, InvalidOperation
 import asyncio
 import logging
+import re
 import time
 
 import httpx
@@ -21,7 +22,7 @@ from app.models.returns_data import ReturnData
 from app.models.sales_data import SalesData
 from app.models.inventory import InventoryData
 from app.models.product import BSRHistory, Product
-from app.core.amazon.catalog_metrics import catalog_fields, catalog_reference_price
+from app.core.amazon.catalog_metrics import catalog_fields, catalog_reference_price, marketplace_block
 from app.core.exceptions import AmazonAPIError
 
 logger = logging.getLogger(__name__)
@@ -30,6 +31,17 @@ logger = logging.getLogger(__name__)
 # These rows carry accurate per-day totals and are used for dashboard KPIs,
 # trends, and comparison queries.  Real per-ASIN rows use actual ASINs.
 DAILY_TOTAL_ASIN = "__DAILY_TOTAL__"
+
+CATALOG_WARNING = "Catalog details unavailable for {} ASIN(s)."
+
+
+def catalog_warning_code(message: str) -> str | None:
+    """Recognize only this service's warning when another sync step recovers."""
+    count = re.search(r"[1-9][0-9]*", message)
+    if count and message == CATALOG_WARNING.format(count.group()):
+        return "CATALOG_INCOMPLETE"
+    return None
+
 
 VENDOR_MARKETPLACE_MISMATCH = "VENDOR_MARKETPLACE_MISMATCH"
 VENDOR_PENDING_MESSAGE = "Amazon accepted Vendor Retail sales reports for automatic recovery after processing."
@@ -242,6 +254,7 @@ class DataExtractionService:
 
     def __init__(self, db: AsyncSession):
         self.db = db
+        self.catalog_details_missing = 0
         # Each backfill reuses its extraction service across 15-day windows.
         self._sourcing_only_sales_accounts: set[UUID] = set()
         self.vendor_sales_marketplace_mismatch = False
@@ -670,10 +683,11 @@ class DataExtractionService:
                         warning_codes.append("VENDOR_SALES_INCOMPLETE")
                     await self._touch_sync(account)
                     await self.db.commit()
-                    inventory_count = await _run_optional_step(
-                        "Inventory",
-                        lambda: self.sync_vendor_inventory(account, organization),
-                    )
+                    if not self.vendor_sales_marketplace_mismatch:
+                        inventory_count = await _run_optional_step(
+                            "Inventory",
+                            lambda: self.sync_vendor_inventory(account, organization),
+                        )
                     await self._touch_sync(account)
                     await self.db.commit()
                     orders_count = 0
@@ -719,6 +733,9 @@ class DataExtractionService:
                         "Product",
                         lambda: self.sync_products(account, organization),
                     )
+                if self.catalog_details_missing:
+                    warning_messages.append(CATALOG_WARNING.format(self.catalog_details_missing))
+                    warning_codes.append("CATALOG_INCOMPLETE")
             else:
                 advertising_count = await _run_optional_step(
                     "Advertising",
@@ -735,6 +752,12 @@ class DataExtractionService:
             account.sync_error_code = warning_codes[0] if warning_codes else None
             account.sync_error_kind = "warning" if warning_messages else None
             await self.db.flush()
+            if "VENDOR_INVENTORY_PENDING" in warning_codes:
+                from app.services.vendor_inventory_receipts import reconcile_inventory_warning
+
+                await reconcile_inventory_warning(self.db, account)
+                warning_messages = account.sync_error_message.split(" | ") if account.sync_error_message else []
+                await self.db.flush()
             if account.sync_error_code == "VENDOR_REPORT_PENDING":
                 # Recovery can finish while the inventory / Ads steps are running.
                 from app.services.vendor_sales_receipts import reconcile_pending_vendor_warning
@@ -1973,100 +1996,20 @@ class DataExtractionService:
         """Backward-compatible alias for inventory sync."""
         return await self.sync_inventory(account, organization)
 
-    @staticmethod
-    async def _retry_vendor_inventory(client, start, end, view):
-        """One new weekly request, checked against the exact scope and published totals."""
-        from app.services.vendor_reconnect_verification import inventory_document_matches
-
-        report_id = await asyncio.to_thread(client.request_vendor_inventory_report, start, end, view)
-        if not report_id:
-            return None
-        for _ in range(5):
-            await asyncio.sleep(15)
-            result = await asyncio.to_thread(client.check_vendor_inventory_report, report_id, start, end, view)
-            if result is None:
-                continue
-            document, _created = result
-            if (not isinstance(document, dict) or not document.get("inventoryByAsin")
-                    or not inventory_document_matches(document, start, end)):
-                return None
-            # A zero aggregate and only unreported ASIN quantities is not a
-            # replacement snapshot. An observed zero, however, counts.
-            rows = document["inventoryByAsin"]
-            if any(row["asin"] != row["asin"].strip() for row in rows):
-                return None
-            if any(value is not None for row in rows for value in vendor_inventory_quantities(row).values()):
-                return document
-            return None
-        return None
-
     async def sync_vendor_inventory(self, account: AmazonAccount, organization=None) -> int:
-        """Sync vendor inventory from GET_VENDOR_INVENTORY_REPORT.
+        """Store the weekly request before checking it. The scheduler collects late responses."""
+        from app.services.vendor_inventory_receipts import VendorInventoryReceipts
 
-        One snapshot per ASIN for the last complete Sunday→Saturday week,
-        stored on the week's end date. FBA-shaped columns are reused with the
-        closest vendor semantics: fulfillable = sellable on-hand units,
-        reserved = unsellable on-hand units, inbound working = open PO units.
-        """
+        _, end = vendor_inventory_week(date.today())
+        journal = VendorInventoryReceipts(self)
         client = self._create_sp_api_client(account, organization)
-        week_start, week_end = vendor_inventory_week(date.today())
-        view = "MANUFACTURING"
-        try:
-            try:
-                payload = client.get_vendor_inventory_report(week_start, week_end)
-            except AmazonAPIError as exc:
-                if not _requires_sourcing_view(exc):
-                    raise
-                view = "SOURCING"
-                payload = client.get_vendor_inventory_report(week_start, week_end, distributor_view=view)
-        except AmazonAPIError as exc:
-            if exc.error_code == "REPORT_FATAL" and VENDOR_INVENTORY_DELAY in str(exc).casefold():
-                # Sunday's just-ended weekly report may still be unpublished.
-                # Preserve the last snapshot for the next regular sync.
-                raise AmazonAPIError(VENDOR_INVENTORY_PENDING_MESSAGE, error_code="VENDOR_INVENTORY_PENDING") from exc
-            if exc.error_code != "REPORT_TIMEOUT" or client.marketplace.marketplace_id != account.marketplace_id:
-                raise
-            # The normal polling budget was exhausted. Bound the new request
-            # and its checks together, then retain the original sync warning
-            # if Amazon cannot provide a verified replacement.
-            try:
-                payload = await asyncio.wait_for(
-                    self._retry_vendor_inventory(client, week_start, week_end, view), timeout=90,
-                )
-            except Exception as retry_error:
-                logger.warning("Vendor inventory retry failed for %s (%s)", account.id, type(retry_error).__name__)
-                payload = None
-            if payload is None:
-                raise
-        rows = payload.get("inventoryByAsin") or []
-        if rows:
-            from app.services.vendor_sales_receipts import lock_current_vendor_grant
-
-            await lock_current_vendor_grant(self.db, account, account.marketplace_id)
-
-        records = []
-        for row in rows:
-            asin = (row.get("asin") or "").strip()
-            if not asin:
-                continue
-            records.append({
-                "account_id": account.id,
-                "snapshot_date": week_end,
-                "asin": asin,
-                "sku": None,
-                "fnsku": None,
-                **vendor_inventory_quantities(row),
-            })
-
-        for values in records:
-            await self._upsert_inventory_record(values)
-
-        await self.db.flush()
-        logger.info(
-            "Synced %d vendor inventory rows for %s (week %s..%s)",
-            len(records), account.account_name, week_start, week_end,
-        )
-        return len(records)
+        receipt = await journal.request(account, client, end)
+        if receipt.status == "completed":
+            return 0
+        count = await journal.resume(account, organization, receipt_id=receipt.id)
+        if count:
+            return count
+        raise AmazonAPIError(VENDOR_INVENTORY_PENDING_MESSAGE, error_code="VENDOR_INVENTORY_PENDING")
 
     # ---- Products ----
 
@@ -2088,8 +2031,50 @@ class DataExtractionService:
             return None
         return price if price.is_finite() and price > 0 else None
 
+    async def _catalog_batches(self, client, account, asins: list[str], local_asins: set[str]):
+        """Pace a single account's lookups and isolate missing items from successful ones."""
+        last_request = None
+
+        async def lookup(operation, arg):
+            nonlocal last_request
+            if last_request is not None:
+                delay = 1.0 - (time.monotonic() - last_request)
+                if delay > 0:
+                    await asyncio.sleep(delay)
+            try:
+                # The SDK and its exponential backoff are synchronous.
+                return await asyncio.to_thread(operation, arg)
+            finally:
+                last_request = time.monotonic()
+
+        def matches(row, asin) -> bool:
+            return (isinstance(row, dict) and row.get("asin") == asin
+                    and bool(marketplace_block(row, "summaries", account.marketplace_id)))
+
+        for start in range(0, len(asins), 20):
+            batch = asins[start:start + 20]
+            valid = [asin for asin in batch if re.fullmatch(r"[A-Z0-9]{10}", asin)]
+            catalogs = {}
+            try:
+                response = await lookup(client.get_catalog_metrics_batch, valid) if valid else {}
+            except Exception as exc:
+                # Never turn an exhausted batch quota into twenty more requests.
+                logger.warning("Catalog batch unavailable on %s: %s", account.id, type(exc).__name__)
+                # Listing-only items normally need no per-item details, but a
+                # failed batch also prevents us from refreshing their ranks.
+                self.catalog_details_missing += sum(asin not in local_asins for asin in valid)
+            else:
+                for asin in valid:
+                    item = response.get(asin)
+                    if not matches(item, asin) and asin in local_asins:
+                        item = await lookup(client.get_catalog_item_details, asin)
+                    if matches(item, asin):
+                        catalogs[asin] = item
+            yield batch, catalogs
+
     async def sync_products(self, account: AmazonAccount, organization=None) -> int:
         """Sync product catalog from SP-API CatalogItems + Products API."""
+        self.catalog_details_missing = 0
         # Gather distinct ASINs from sales and inventory data
         sales_asins = await self.db.execute(
             select(SalesData.asin)
@@ -2104,10 +2089,11 @@ class DataExtractionService:
 
         local_asins = set()
         for row in sales_asins:
-            if row[0] != DAILY_TOTAL_ASIN:
+            if row[0] and row[0] != DAILY_TOTAL_ASIN:
                 local_asins.add(row[0])
         for row in inv_asins:
-            local_asins.add(row[0])
+            if row[0]:
+                local_asins.add(row[0])
 
         client = self._create_sp_api_client(account, organization)
 
@@ -2128,35 +2114,21 @@ class DataExtractionService:
 
         # ASINs known only from the listings report (no sales/inventory) are
         # created directly from the listing, skipping the per-ASIN catalog call.
-        listing_only_asins = sorted(set(listings_by_asin) - local_asins)
         count = 0
-        for start in range(0, len(listing_only_asins), 20):
-            batch = listing_only_asins[start:start + 20]
-            try:
-                catalogs = client.get_catalog_metrics_batch(batch)
-            except Exception as exc:
-                logger.warning("Catalogue rank batch unavailable on %s: %s", account.id, type(exc).__name__)
-                catalogs = {}
-            count += await self._sync_listing_only_products(account, listings_by_asin, batch, catalogs)
-
-        asin_list = sorted(local_asins)
-        if not asin_list:
-            await self.db.flush()
-            logger.info(f"Synced {count} products for {account.account_name}")
-            return count
-        batch_size = 5
-
-        for i in range(0, len(asin_list), batch_size):
-            batch = asin_list[i : i + batch_size]
-            batch_num = (i // batch_size) + 1
-            total_batches = (len(asin_list) + batch_size - 1) // batch_size
-            logger.info(
-                f"Syncing products batch {batch_num}/{total_batches} "
-                f"for {account.account_name}"
+        async for batch, catalogs in self._catalog_batches(client, account, sorted(all_asins), local_asins):
+            listing_only = [asin for asin in batch if asin not in local_asins]
+            count += await self._sync_listing_only_products(
+                account, listings_by_asin, listing_only, catalogs,
             )
 
             for asin in batch:
-                catalog_data = client.get_catalog_item_details(asin)
+                if asin not in local_asins:
+                    continue
+                catalog_data = catalogs.get(asin)
+                if not catalog_data:
+                    self.catalog_details_missing += 1
+                    if asin not in listings_by_asin:
+                        continue
 
                 fields = catalog_fields(catalog_data or {}, account.marketplace_id)
                 title, brand = fields["title"], fields["brand"]
@@ -2176,7 +2148,7 @@ class DataExtractionService:
                          if client.is_vendor else self._listing_price(listing))
                 status = str(listing.get("status") or "").strip().lower()
                 if existing:
-                    existing.title = title or existing.title
+                    existing.title = title or existing.title or listing.get("title")
                     existing.brand = brand or existing.brand
                     existing.category = category or existing.category
                     if listing or (client.is_vendor and catalog_data and existing.source != "manual_import"):
@@ -2191,7 +2163,7 @@ class DataExtractionService:
                     product_record = Product(
                         account_id=account.id,
                         asin=asin,
-                        title=title,
+                        title=title or listing.get("title"),
                         brand=brand,
                         category=category,
                         current_price=price,
@@ -2223,13 +2195,13 @@ class DataExtractionService:
 
                 if bsr is not None:
                     await self._store_rank_history(product_record.id, rank_category, bsr)
-                count += 1
-
-            # Sleep between batches to respect rate limits
-            if i + batch_size < len(asin_list):
-                time.sleep(1)
+                if catalog_data:
+                    count += 1
 
         await self.db.flush()
+        if self.catalog_details_missing:
+            logger.warning("Incomplete catalog for %s: %d ASINs unavailable",
+                           account.account_name, self.catalog_details_missing)
         logger.info(f"Synced {count} products for {account.account_name}")
         return count
 

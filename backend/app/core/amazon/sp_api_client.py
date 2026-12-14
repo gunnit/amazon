@@ -6,8 +6,10 @@ import functools
 import io
 import json
 import logging
+import math
 import re
 import time
+from collections.abc import Mapping
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Optional, List, Dict, Any
@@ -141,6 +143,9 @@ def resolve_marketplace(country_code: str) -> Marketplaces:
     return mp
 
 
+MAX_SP_RETRY_AFTER_SECONDS = 30.0
+
+
 def with_throttle_retry(max_retries: int = 3, base_delay: float = 2.0):
     """Decorator for retrying on SP-API throttling exceptions with exponential backoff."""
 
@@ -156,14 +161,16 @@ def with_throttle_retry(max_retries: int = 3, base_delay: float = 2.0):
                     if attempt == max_retries:
                         break
                     backoff = base_delay * (2 ** attempt)
-                    # Respect Retry-After header if present
+                    # The SDK passes requests' case-insensitive header mapping.
+                    # Bound provider-directed sleeps in synchronous workers.
                     headers = getattr(e, "headers", None) or {}
-                    retry_after = headers.get("Retry-After") if isinstance(headers, dict) else None
+                    retry_after = headers.get("Retry-After") if isinstance(headers, Mapping) else None
                     if retry_after:
                         try:
                             retry_after = float(retry_after)
-                            backoff = max(backoff, retry_after)
-                        except (ValueError, TypeError):
+                            if math.isfinite(retry_after) and retry_after > 0:
+                                backoff = max(backoff, min(retry_after, MAX_SP_RETRY_AFTER_SECONDS))
+                        except (ValueError, TypeError, OverflowError):
                             pass
                     logger.warning(
                         f"SP-API throttled on {func.__name__}, "
@@ -1125,20 +1132,23 @@ class SPAPIClient:
         logger.info(f"Inventory returned {len(all_items)} items")
         return all_items
 
-    @with_throttle_retry(max_retries=3, base_delay=2.0)
     def get_catalog_item_details(self, asin: str) -> Optional[Dict]:
-        """Get catalog item details including title, brand, category, and BSR."""
+        """Best-effort lookup. Let quota failures reach the retry loop first."""
         try:
-            api = self._catalog_api()
-            response = api.get_catalog_item(
-                asin=asin,
-                marketplaceIds=self.marketplace.marketplace_id,
-                includedData=["summaries", "salesRanks", "classifications", "attributes"],
-            )
-            return response.payload
+            return self._request_catalog_details(asin)
         except Exception as e:
             logger.warning(f"Failed to get catalog details for {asin}: {e}")
             return None
+
+    @with_throttle_retry(max_retries=3, base_delay=2.0)
+    def _request_catalog_details(self, asin: str) -> Optional[Dict]:
+        response = self._catalog_api().get_catalog_item(
+            asin=asin,
+            marketplaceIds=self.marketplace.marketplace_id,
+            includedData=["summaries", "salesRanks", "classifications", "attributes"],
+        )
+        item = response.payload
+        return item if isinstance(item, dict) and item.get("asin") == asin else None
 
     @with_throttle_retry(max_retries=3, base_delay=2.0)
     def get_catalog_item_full(self, asin: str) -> Optional[Dict]:
@@ -1794,9 +1804,17 @@ class SPAPIClient:
     def request_vendor_inventory_report(self, start: date, end: date, view: str) -> str:
         return self._request_vendor_retail_report("GET_VENDOR_INVENTORY_REPORT", "WEEK", start, end, view)
 
+    @with_throttle_retry(max_retries=1)
+    def _create_inventory_request(self, api: Reports, **params) -> Dict[str, Any]:
+        # Bound connect/read inside the SDK. Only an explicit throttling refusal
+        # is safe to retry, never a timeout after Amazon might have accepted it.
+        api.timeout = (5, 10)
+        return api.create_report(**params).payload
+
     def _request_vendor_retail_report(self, report_type: str, period: str, start: date, end: date, view: str) -> str:
         """Submit one scoped request without waiting for Amazon's processing queue."""
-        body = self._create_report_request(
+        create = self._create_inventory_request if report_type == "GET_VENDOR_INVENTORY_REPORT" else self._create_report_request
+        body = create(
             self._reports_api(), reportType=report_type, dataStartTime=start.isoformat(),
             dataEndTime=end.isoformat(), marketplaceIds=[self.marketplace.marketplace_id],
             reportOptions={"reportPeriod": period, "sellingProgram": "RETAIL", "distributorView": view},
@@ -1814,6 +1832,8 @@ class SPAPIClient:
     def _check_vendor_retail_report(self, report_type: str, period: str, report_id: str, start: date, end: date, view: str):
         """Check once and return the validated document and Amazon creation timestamp."""
         api = self._reports_api()
+        if report_type == "GET_VENDOR_INVENTORY_REPORT":
+            api.timeout = (5, 10)
         state = self._get_report_status(api, report_id)
         market = [self.marketplace.marketplace_id]
         if (state.get("reportId") != report_id or state.get("reportType") != report_type

@@ -19,9 +19,10 @@ from app.models.user import Organization, OrganizationMember, User
 from app.services.alert_check_service import check_alerts_once, send_daily_digests_once
 from app.services.analytics_service import AnalyticsService
 from app.services.data_extraction import DAILY_TOTAL_ASIN
-from app.services.notification_service import NotificationService
+from app.services.notification_service import EMAIL_CREDITS_EXHAUSTED, NotificationService
 from app.services.product_trends_service import ProductTrendsService
 from app.services.scheduled_report_utils import utcnow
+from app.services.strategic_recommendations_service import AIProviderUnavailableError, StrategicRecommendationsService
 
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.skipif(not os.getenv("TEST_DATABASE_URL"), reason="requires PostgreSQL")]
@@ -190,6 +191,80 @@ async def test_digest_sends_once_per_opted_in_user_with_native_dates_and_currenc
         assert seller_day.strftime("%d/%m/%Y") in html and vendor_day.strftime("%d/%m/%Y") in html
         assert "125,00 €" in html and "50,00 £" in html
         assert "+25,0%" in html and "-20,0%" in html and "+100,0%" not in html
+
+
+@pytest.mark.parametrize("preflight", [True, False])
+async def test_digest_stops_on_quota_and_resumes_with_next_batch(dataset, monkeypatch, preflight, caplog):
+    db, sessions, org, seller, _ = dataset
+    for _ in range(3):
+        user = User(email=f"{uuid4().hex}@example.invalid", hashed_password="unused")
+        db.add(user)
+        await db.flush()
+        db.add(OrganizationMember(organization_id=org.id, user_id=user.id))
+    db.add(_sale(seller, utcnow().date() - timedelta(days=1), 125, 8))
+    await db.commit()
+    probe = AsyncMock(side_effect=[preflight, False])
+    monkeypatch.setattr(NotificationService, "credits_exhausted", probe)
+    attempts = []
+
+    async def reject(self, **kwargs):
+        attempts.append(1)
+        self.last_error = EMAIL_CREDITS_EXHAUSTED
+        return False
+
+    monkeypatch.setattr(NotificationService, "send_daily_digest", reject)
+    report = await send_daily_digests_once(sessions)
+    assert report["sent"] == 0 and report["credits_exhausted"]
+    assert report["failed"] == len(attempts) == (0 if preflight else 1)
+    assert report["blocked"] == 3 - len(attempts)
+    assert "credits_exhausted=True" in caplog.text and "@example.invalid" not in caplog.text
+    transport = AsyncMock(return_value=True)
+    monkeypatch.setattr(NotificationService, "send_daily_digest", transport)
+    assert (await send_daily_digests_once(sessions))["sent"] == 3
+    assert transport.await_count == 3 and probe.await_count == 2
+
+
+async def test_weekly_fallback_respects_observation_scope_and_resumes_ai(dataset, monkeypatch):
+    db, _, org, seller, vendor = dataset
+    today = date.today()
+    from app.services.data_extraction import vendor_inventory_week
+
+    end = vendor_inventory_week(today)[1]
+    other_org = Organization(name="other", slug=uuid4().hex)
+    db.add(other_org)
+    await db.flush()
+    other = AmazonAccount(organization_id=other_org.id, account_type=AccountType.SELLER,
+                          account_name="Other", marketplace_country="IT", marketplace_id="it")
+    db.add(other)
+    await db.flush()
+
+    def row(account, asin, day, fba, mfn=None):
+        return InventoryData(account_id=account.id, asin=asin, snapshot_date=day,
+                             afn_fulfillable_quantity=fba, mfn_fulfillable_quantity=mfn)
+
+    db.add_all([
+        row(seller, "ZERO", today, 0, 0),
+        row(seller, "UNOBSERVED", today, 0),
+        row(seller, "GOOD", today, 2, 10),
+        row(seller, "OLD", today - timedelta(days=1), 0, 0),
+        row(seller, "FUTURE", today + timedelta(days=1), 0, 0),
+        row(vendor, "STALE", end - timedelta(days=7), 1),
+        row(other, "ELSEWHERE", today, 0, 0),
+    ])
+    await db.flush()
+    service = StrategicRecommendationsService(db)
+    ai = AsyncMock(side_effect=[AIProviderUnavailableError("quota"), AIProviderUnavailableError("quota"), ["ai"]])
+    monkeypatch.setattr(service, "generate_for_organization", ai)
+    check, = await service.generate_weekly(org.id)
+    assert check.account_id == seller.id and check.generated_by == "weekly_inventory_rule"
+    assert check.context["available_units"] == {"ZERO": 0}
+    check.status = "dismissed"
+    db.add(row(vendor, "NEW", end, 3))
+    await db.flush()
+    next_check, = await service.generate_weekly(org.id)
+    assert next_check.account_id == vendor.id and next_check.context["available_units"] == {"NEW": 3}
+    assert await service.generate_weekly(org.id) == ["ai"]
+    assert ai.await_count == 3
 
 
 async def test_digest_missing_rows_and_mismatched_currencies_are_not_real_zeroes(dataset):

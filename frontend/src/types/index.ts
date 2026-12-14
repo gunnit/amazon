@@ -1000,7 +1000,7 @@ export interface ProductSnapshot {
   price_unreliable?: boolean | null
 }
 
-export interface CompetitorSnapshot extends ProductSnapshot {}
+export type CompetitorSnapshot = ProductSnapshot
 
 export interface AIRecommendation {
   area: string

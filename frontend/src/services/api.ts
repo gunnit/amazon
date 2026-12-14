@@ -1035,7 +1035,7 @@ export const catalogMonitorApi = {
       }),
     )
     const blob: Blob = response.data
-    let messages = 0
+    let messages: number
     try {
       const document = JSON.parse(await blob.text()) as { messages?: unknown[] }
       messages = Array.isArray(document.messages) ? document.messages.length : 0

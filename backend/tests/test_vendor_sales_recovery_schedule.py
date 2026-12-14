@@ -25,6 +25,10 @@ async def test_production_scheduler_collects_late_vendor_reports(monkeypatch):
         assert job.func is runner.run_pending_vendor_sales_reports
         assert job.trigger.interval.total_seconds() == 15 * 60
         assert job.max_instances == 1 and job.coalesce
+        inventory = scheduled["vendor-inventory-report-recovery"]
+        assert inventory.func is runner.run_pending_vendor_inventory_reports
+        assert inventory.trigger.interval.total_seconds() == 5 * 60
+        assert inventory.max_instances == 1 and inventory.coalesce
 
 
 def test_recovery_rechecks_account_and_checks_only_bounded_receipts(monkeypatch):

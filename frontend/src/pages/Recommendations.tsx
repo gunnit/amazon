@@ -45,8 +45,7 @@ const ALL_GENERATE_ACCOUNTS_VALUE = '__all_generate_accounts__'
 const ALL_GENERATE_PRODUCTS_VALUE = '__all_generate_products__'
 
 const LOOKBACK_AUTO = 'auto'
-const LOOKBACK_OPTIONS = [LOOKBACK_AUTO, '28', '90', '365'] as const
-type LookbackOption = (typeof LOOKBACK_OPTIONS)[number]
+type LookbackOption = typeof LOOKBACK_AUTO | '28' | '90' | '365'
 
 function getContextRecord(
   context: StrategicRecommendation['context']

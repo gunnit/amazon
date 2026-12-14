@@ -336,6 +336,32 @@ test('per-ASIN pagination starts over when the reporting range changes', async (
   expect(offsets).toEqual([0, 50, 0])
 })
 
+test('invalid login and recovery forms show field errors before contacting the API', async ({ page }) => {
+  const submissions: string[] = []
+  await page.route('**/api/v1/auth/**', route => {
+    if (route.request().method() === 'POST') submissions.push(route.request().url())
+    return route.fulfill({ status: 400, json: {} })
+  })
+  const submit = page.locator('button[type=submit]')
+  await page.goto('/login')
+  await submit.click()
+  await expect(page.getByText('Indirizzo email non valido')).toBeVisible()
+  await expect(page.getByText('La password è obbligatoria')).toBeVisible()
+
+  await page.locator('a[href="/forgot-password"]').click()
+  await expect(page).toHaveURL(/\/forgot-password$/)
+  await submit.click()
+  await expect(page.getByText('Indirizzo email non valido')).toBeVisible()
+
+  await page.goto('/reset-password?token=fixture')
+  await page.locator('#new_password').fill('short')
+  await page.locator('#confirm_password').fill('different')
+  await submit.click()
+  await expect(page.getByText('La password deve avere almeno 8 caratteri')).toBeVisible()
+  await expect(page.getByText('Le password non corrispondono')).toBeVisible()
+  expect(submissions).toEqual([])
+})
+
 test('login errors remain visible, preserve the email and distinguish a service issue', async ({ page }) => {
   let status = 401
   await page.route('**/api/v1/auth/login', route => route.fulfill({ status, json: {} }))

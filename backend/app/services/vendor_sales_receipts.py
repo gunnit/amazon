@@ -15,7 +15,7 @@ from app.models.vendor_sales_report import (
 from app.services.data_extraction import (
     DAILY_TOTAL_ASIN, VENDOR_PENDING_MESSAGE, VENDOR_REPORT_LAG_DAYS, VENDOR_SYNC_DEFAULT_DAYS,
     VENDOR_INVENTORY_DELAY, VENDOR_INVENTORY_PENDING_MESSAGE, VENDOR_MARKETPLACE_MISMATCH,
-    _day_windows, _requires_sourcing_view,
+    _day_windows, _requires_sourcing_view, catalog_warning_code,
 )
 
 
@@ -82,9 +82,10 @@ async def reconcile_pending_vendor_warning(db, account_id) -> bool:
         await db.flush()
         return True
 
-    if other:
-        # Only promote an identified inventory delay. Never clear or relabel
-        # an unknown warning based on a successful sales import.
+    remaining_code = catalog_warning_code(other[0]) if other else None
+    if other and not remaining_code:
+        # Promote only known warnings. Never clear or relabel an unrelated
+        # warning based on a successful sales import.
         prefix = f"Inventory sync warning for {account.account_name}: "
         if not (other[0].startswith(prefix) and (
             other[0] == prefix + VENDOR_INVENTORY_PENDING_MESSAGE
@@ -92,6 +93,7 @@ async def reconcile_pending_vendor_warning(db, account_id) -> bool:
         )):
             return False
         other[0] = prefix + VENDOR_INVENTORY_PENDING_MESSAGE
+        remaining_code = "VENDOR_INVENTORY_PENDING"
 
     for first, last in _day_windows(start, end):
         days = {str(first + timedelta(days=n)) for n in range((last - first).days + 1)}
@@ -113,7 +115,7 @@ async def reconcile_pending_vendor_warning(db, account_id) -> bool:
     if len(set(observed)) != (end - start).days + 1:
         return False
     if other:
-        account.sync_error_code = "VENDOR_INVENTORY_PENDING"
+        account.sync_error_code = remaining_code
         account.sync_error_message = " | ".join(other)
     else:
         account.sync_error_code = account.sync_error_kind = account.sync_error_message = None

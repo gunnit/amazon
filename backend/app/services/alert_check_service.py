@@ -669,7 +669,7 @@ async def send_daily_digests_once(SessionLocal) -> dict:
     from app.models.alert import Alert, AlertRule
     from app.models.user import Organization, OrganizationMember, User
     from app.services.analytics_service import AnalyticsService
-    from app.services.notification_service import NotificationService
+    from app.services.notification_service import EMAIL_CREDITS_EXHAUSTED, NotificationService
     from app.services.scheduled_report_utils import get_timezone, utcnow
 
     async with SessionLocal() as db:
@@ -684,7 +684,10 @@ async def send_daily_digests_once(SessionLocal) -> dict:
         notification_service = NotificationService(sendgrid_api_key=settings.SENDGRID_API_KEY)
         analytics_service = AnalyticsService(db)
 
-        sent_count = 0
+        sent_count = failed = blocked = 0
+        # A send-only key may not authorize the non-sending credits probe.
+        # In that case the first actual rejection is authoritative for this batch.
+        quota_exhausted = await notification_service.credits_exhausted()
         metrics_by_org = {}
         for user, org in users:
             prefs = (org.settings or {}).get(f"notification_prefs_{user.id}") or {}
@@ -699,6 +702,9 @@ async def send_daily_digests_once(SessionLocal) -> dict:
                     metrics_by_org[org.id] = await analytics_service.daily_digest_metrics(org.id, today)
                 digest_kpis = metrics_by_org[org.id]
                 if not digest_kpis:
+                    continue
+                if quota_exhausted:
+                    blocked += 1
                     continue
 
                 alerts_rows = await db.execute(
@@ -723,10 +729,21 @@ async def send_daily_digests_once(SessionLocal) -> dict:
                 )
                 if sent:
                     sent_count += 1
+                else:
+                    failed += 1
+                    quota_exhausted = notification_service.last_error == EMAIL_CREDITS_EXHAUSTED
             except Exception as exc:  # noqa: BLE001
-                logger.warning("Failed to send digest to %s: %s", user.email, exc)
+                failed += 1
+                logger.warning("Daily digest failed (%s)", type(exc).__name__)
 
-        return {"sent": sent_count, "total_users": len(users)}
+        result = {
+            "sent": sent_count, "total_users": len(users), "failed": failed,
+            "blocked": blocked, "credits_exhausted": quota_exhausted,
+        }
+        log = logger.warning if failed or blocked else logger.info
+        log("Daily digest delivery: accepted=%d failed=%d blocked=%d credits_exhausted=%s",
+            sent_count, failed, blocked, quota_exhausted)
+        return result
 
 
 def _run_with_private_engine(job_name: str, coro_fn):
