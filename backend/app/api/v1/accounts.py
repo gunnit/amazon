@@ -8,7 +8,7 @@ from uuid import UUID
 from fastapi import APIRouter, HTTPException, Query, status
 from fastapi.responses import RedirectResponse
 from jose import jwt as jose_jwt
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 
 from app.api.deps import CurrentUser, CurrentOrganization, DbSession
 from app.models.amazon_account import AmazonAccount, SyncStatus, AccountType
@@ -852,6 +852,59 @@ async def get_account(
     return _account_to_response(account, organization)
 
 
+async def _guard_history_scope(db: DbSession, account: AmazonAccount, changes: AmazonAccountUpdate) -> None:
+    """Stored metrics are keyed by account, not by the profile/market that supplied them."""
+    market_changed = any(
+        getattr(changes, field) is not None and getattr(changes, field) != getattr(account, field)
+        for field in ("account_type", "marketplace_id", "marketplace_country")
+    )
+    profile = changes.advertising_profile_id
+    if not market_changed and (profile is None or profile == (account.advertising_profile_id or "")):
+        return
+
+    from app.config import settings
+    from app.models.advertising import AdvertisingCampaign, AdvertisingReportRequest
+
+    # A completed empty report is still evidence. A failed authorization alone
+    # must not prevent correcting a profile that never supplied any data.
+    receipts = select(AdvertisingReportRequest.account_id).where(
+        AdvertisingReportRequest.account_id == account.id,
+        AdvertisingReportRequest.status.in_(("pending", "completed")),
+    )
+    first_profile = not market_changed and bool(profile) and not account.advertising_profile_id
+    if first_profile:
+        receipts = receipts.where(AdvertisingReportRequest.profile_id != profile)
+    checks = [receipts.exists()]
+    # Legacy accounts may already use their deployment's default profile.
+    if not first_profile or profile != settings.AMAZON_ADS_PROFILE_ID:
+        checks.append(select(AdvertisingCampaign.id).where(AdvertisingCampaign.account_id == account.id).exists())
+
+    # Retail history doesn't prevent a first Ads connection.
+    if market_changed:
+        from app.models.brand_search_term import BrandSearchTerm
+        from app.models.inventory import InventoryData
+        from app.models.order import Order
+        from app.models.returns_data import ReturnData
+        from app.models.sales_data import SellerAsinPeriod
+        from app.models.vendor_insight import VendorInsight
+        from app.models.vendor_inventory_report import VendorInventoryReportRequest
+        from app.models.vendor_sales_report import VendorSalesReportRequest
+        from app.services.history_evidence import HistoryEvidence
+
+        checks.extend(
+            select(model.account_id).where(model.account_id == account.id).exists()
+            for model in (SalesData, SellerAsinPeriod, Product, InventoryData, Order, ReturnData,
+                          BrandSearchTerm, VendorInsight, VendorInventoryReportRequest,
+                          VendorSalesReportRequest, HistoryEvidence)
+        )
+    if await db.scalar(select(or_(*checks))):
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            "This account already has data or pending reports. Connect a separate account for a different "
+            "marketplace, account type or Ads profile.",
+        )
+
+
 @router.put("/{account_id}", response_model=AmazonAccountResponse)
 async def update_account(
     account_id: UUID,
@@ -867,6 +920,8 @@ async def update_account(
             AmazonAccount.id == account_id,
             AmazonAccount.organization_id == organization.id
         )
+        .with_for_update()
+        .execution_options(populate_existing=True)
     )
     account = result.scalar_one_or_none()
 
@@ -883,9 +938,7 @@ async def update_account(
         and account.sp_api_refresh_token_encrypted
     ):
         from app.models.vendor_reconnect import VendorReconnectCandidate
-        from app.services.vendor_reconnect import locked_account
 
-        account = await locked_account(db, organization.id, account.id)
         if account.sync_error_code == "VENDOR_MARKETPLACE_MISMATCH" or await db.scalar(
             select(VendorReconnectCandidate.id)
             .where(
@@ -895,6 +948,8 @@ async def update_account(
             .limit(1)
         ):
             raise HTTPException(409, "VENDOR_RECONNECT_OAUTH_REQUIRED")
+
+    await _guard_history_scope(db, account, account_in)
 
     # Update fields
     if account_in.account_name is not None:
