@@ -199,3 +199,40 @@ async def test_worker_builds_a_new_valid_deck_from_saved_files(finished_report, 
         assert service.validate_pptx_bytes(updated.artifact_data)["slide_count"] >= 4
         history = await routes.list_brand_analysis_jobs(user, org, db)
         assert {item.id for item in history if item.download_ready} == {str(old_id), str(job.id)}
+
+
+async def test_worker_accepts_limited_product_report_without_claiming_market_totals(finished_report, monkeypatch):
+    from app.core import helium10
+    from app.db import session
+
+    sessions, user, org, old_id = finished_report
+    monkeypatch.setattr(session, "db_url", os.environ["TEST_DATABASE_URL"])
+    client = helium10.Helium10Client(helium10.DEFAULT_MCP_URL, api_key="test")
+    client.list_markets = lambda: [{"id": 7, "name": "Market", "marketplace": "IT"}]
+
+    def short_page(name, args):
+        assert name == "get_market_products"
+        count = 2 if args["date_from"].startswith("2025") else 1
+        rows = [{"asin": "B000000001", "totalSales": 10, "totalRevenue": 20}]
+        return {"data": {"data": rows, "total": count, "last_page": 1, "has_more": False}}
+
+    client.call_tool = short_page
+    monkeypatch.setattr(helium10, "get_brand_client", lambda oid: client if oid == org.id else None)
+    monkeypatch.setattr(service.BrandAnalysisNarrativeService, "generate", lambda *a, **k: pytest.fail("partial data"))
+
+    async def no_alert(**kwargs):
+        pass
+
+    monkeypatch.setattr(service, "_emit_terminal_notification_factory", lambda sessions: no_alert)
+    async with sessions() as db:
+        job = BrandAnalysisJob(organization_id=org.id, created_by_id=user.id, brand_name="Market",
+                               mode="helium10_mt360", language="it", market_query="7", progress_step="Queued")
+        db.add(job)
+        await db.commit()
+    await asyncio.to_thread(service.process_brand_analysis_job, str(job.id))
+    async with sessions() as db:
+        updated = await service.BrandAnalysisService(db).get_job(job.id, org.id)
+        assert updated.status == "completed_with_limitations", updated.error_message
+        assert updated.metrics["partial_market"]["2025"]["expected"] == 2
+        assert "total_revenue_2025" not in updated.metrics and not updated.narrative
+        assert service.validate_pptx_bytes(updated.artifact_data)["slide_count"] == 4

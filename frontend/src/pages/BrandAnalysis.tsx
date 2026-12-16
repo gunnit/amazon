@@ -489,6 +489,10 @@ export default function BrandAnalysis() {
   })
 
   const selectedJob = selectedJobQuery.data
+  const partialMarket = objectMetric<Record<string, { expected: number; received: number; matched: number }>>(
+    selectedJob, 'partial_market',
+  )
+  const isPartialMarket = Object.keys(partialMarket).length > 0
 
   useEffect(() => {
     if (!revealFiles || activeTab !== 'files' || !runTabsRef.current) return
@@ -517,10 +521,10 @@ export default function BrandAnalysis() {
       title: t(outcome.titleKey),
       description:
         selectedJob.status === 'completed_with_limitations'
-          ? `${selectedJob.brand_name} — ${t('brandAnalysis.toast.completedWithLimitationsBody')}`
+          ? `${selectedJob.brand_name} — ${t(isPartialMarket ? 'brandAnalysis.helium10.partialTitle' : 'brandAnalysis.toast.completedWithLimitationsBody')}`
           : selectedJob.brand_name,
     })
-  }, [selectedJob, t, toast, queryClient])
+  }, [selectedJob, t, toast, queryClient, isPartialMarket])
 
   const selectedJobFromList = jobsQuery.data?.find((job) => job.id === selectedJobId)
   const selectedJobDataSource = modeToDataSource(selectedJob?.mode)
@@ -1522,6 +1526,28 @@ export default function BrandAnalysis() {
               </div>
             ) : null}
 
+            {isPartialMarket ? (
+              <Alert variant="warning">
+                <AlertTriangle className="h-4 w-4" />
+                <AlertTitle>{t('brandAnalysis.helium10.partialTitle')}</AlertTitle>
+                <AlertDescription>
+                  <p>{t('brandAnalysis.helium10.partialDetail')}</p>
+                  <ul className="mt-3 space-y-1 tabular-nums">
+                    {Object.entries(partialMarket).map(([year, counts]) => counts && (
+                      <li key={year}>
+                        <strong>{year}</strong>
+                        {' · '}{t('brandAnalysis.helium10.marketCoverage', {
+                          received: counts.received, expected: counts.expected,
+                        })}
+                        {prospect?.source?.scope === 'brand' && (
+                          <> · {t('brandAnalysis.helium10.brandMatches', { matched: counts.matched })}</>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                </AlertDescription>
+              </Alert>
+            ) : (
             <Tabs
               ref={runTabsRef}
               value={activeTab}
@@ -1866,6 +1892,7 @@ export default function BrandAnalysis() {
                 </div>
               </TabsContent>
             </Tabs>
+            )}
           </div>
         </section>
       ) : null}
