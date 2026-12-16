@@ -226,6 +226,7 @@ export default function ProductAnalytics() {
               <CardTitle>{t('analytics.performanceSummary')}</CardTitle>
               <CardDescription>{t('common.selectedPeriod')}</CardDescription>
               <SellerReportCoverage data={kpiData} />
+              {kpiData?.ads_coverage === 'partial' && <p className="text-sm text-muted-foreground">{t('analytics.adsCoverage.partial')}</p>}
               {Boolean(kpiData?.reported_seller_days || kpiData?.exact_seller_accounts) && Boolean(kpiRow.estimated_units) &&
                 <p className="text-xs text-muted-foreground">{t('analytics.perProduct.productEstimate', {
                   units: kpiRow.estimated_units ?? 0, amount: formatRetailAmount(kpiRow.estimated_revenue),

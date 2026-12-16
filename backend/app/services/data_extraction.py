@@ -1446,6 +1446,9 @@ class DataExtractionService:
 
         await self._touch_sync(account)
         synced_orders, synced_items = await self._persist_orders(account, client, raw_orders)
+        if synced_orders == len(raw_orders):
+            from app.services.history_evidence import record_interval
+            await record_interval(self.db, account.id, "orders", created_after, created_before)
         await self.rebuild_asin_sales_from_orders(
             account, created_after.date(), created_before.date()
         )
@@ -1682,6 +1685,9 @@ class DataExtractionService:
             synced_orders, synced_items = await self._persist_orders(
                 account, client, raw_orders
             )
+            if synced_orders == len(raw_orders):
+                from app.services.history_evidence import record_interval
+                await record_interval(self.db, account.id, "orders", window_start_dt, window_end_dt)
             await self.rebuild_asin_sales_from_orders(account, window_start, window_end)
             await self.db.commit()
             total += synced_orders
@@ -1727,7 +1733,7 @@ class DataExtractionService:
         await self.db.execute(stmt)
 
     async def sync_returns(self, account: AmazonAccount, organization=None) -> int:
-        """Sync seller return events (FBA report, MFN flat file as fallback)."""
+        """Import closed Seller return days from both fulfilment channels."""
         from app.models.amazon_account import AccountType
 
         if account.account_type == AccountType.VENDOR:
@@ -1735,6 +1741,14 @@ class DataExtractionService:
             return 0
 
         client = self._create_sp_api_client(account, organization)
+        if callable(getattr(client, "request_and_download_report", None)):
+            from app.services.return_history import sync_window
+
+            end = datetime.now(timezone.utc).date() - timedelta(days=1)
+            count, _ = await sync_window(self, account, client, end - timedelta(days=29), end)
+            return count
+
+        # Older clients expose only normalized events, without interval evidence.
         try:
             raw_rows = client.fetch_returns_report()
         except AmazonAPIError as exc:
@@ -1839,12 +1853,7 @@ class DataExtractionService:
         start_date: date,
         end_date: date,
     ) -> int:
-        """Backfill historical MFN returns over an explicit date range.
-
-        Walks the range in 60-day windows through the merchant-fulfilled
-        returns flat file, committing per window. Best-effort: a window whose
-        report fails is logged and skipped. Idempotent via the returns
-        event-identity upsert."""
+        """Reconcile closed Seller return windows, committing each successful window."""
         from app.models.amazon_account import AccountType
 
         if account.account_type == AccountType.VENDOR:
@@ -1856,11 +1865,27 @@ class DataExtractionService:
 
         client = self._create_sp_api_client(account, organization)
         total = 0
+        ranged = callable(getattr(client, "request_and_download_report", None))
+        if ranged:
+            from app.services.return_history import sync_window
+
+            end_date = min(end_date, datetime.now(timezone.utc).date() - timedelta(days=1))
+        incomplete = False
         for index, (window_start, window_end) in enumerate(
-            _day_windows(start_date, end_date, max_days=60)
+            _day_windows(start_date, end_date, max_days=30 if ranged else 60)
         ):
             if index > 0:
                 await asyncio.sleep(SELLER_BACKFILL_WINDOW_PAUSE_SECONDS)
+            if ranged:
+                try:
+                    count, complete = await sync_window(self, account, client, window_start, window_end)
+                except AmazonAPIError:
+                    incomplete = True
+                    continue
+                await self.db.commit()
+                total += count
+                incomplete |= not complete
+                continue
             try:
                 raw_rows = client.fetch_mfn_returns_report(window_start, window_end)
             except AmazonAPIError as exc:
@@ -1876,6 +1901,8 @@ class DataExtractionService:
                 "Backfilled %d return rows for %s %s..%s",
                 count, account.account_name, window_start, window_end,
             )
+        if incomplete:
+            raise AmazonAPIError("Seller return coverage is incomplete", error_code="RETURNS_INCOMPLETE")
         return total
 
     # ---- Inventory Data ----

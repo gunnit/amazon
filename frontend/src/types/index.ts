@@ -495,6 +495,7 @@ export interface PerProductPerformanceItem {
 }
 
 export interface PaginatedProductPerformance {
+  ads_coverage?: 'full' | 'partial' | 'none'
   currency: string | null
   items: PerProductPerformanceItem[]
   total: number

@@ -1486,7 +1486,7 @@ function PanoramicaTab({
           }
         />
       )}
-      <HistoryCoverage accountIds={accountIds} />
+      <HistoryCoverage accountIds={accountIds} dateRange={dateRange} />
     </div>
   )
 }

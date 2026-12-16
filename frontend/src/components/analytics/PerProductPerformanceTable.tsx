@@ -120,6 +120,7 @@ export function PerProductPerformanceTable({ dateRange, accountIds, enabled }: P
           <p>{t('analytics.perProduct.sdAttribution')}</p>
         </details>
         <SellerReportCoverage data={query.data} />
+        {query.data?.ads_coverage === 'partial' && <p className="text-sm text-muted-foreground">{t('analytics.adsCoverage.partial')}</p>}
         {items.some(item => item.ad_sales == null || item.ad_spend == null) &&
           <p className="text-xs text-muted-foreground">{t('analytics.incompleteAttribution')}</p>}
         {items.length > 0 && !currency && (

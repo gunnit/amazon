@@ -6,7 +6,7 @@ from decimal import Decimal
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func, cast, Date
 
-from app.models.amazon_account import AmazonAccount
+from app.models.amazon_account import AmazonAccount, AccountType
 from app.models.sales_data import SalesData
 from app.models.advertising import AdvertisingMetrics, AdvertisingCampaign, AdvertisingMetricsByAsin, AdvertisingReportRequest
 from app.models.product import Product, BSRHistory
@@ -395,6 +395,7 @@ class AnalyticsService:
         previous_start: date,
         *,
         by_asin: bool,
+        covered_dates: set | None = None,
     ) -> tuple[str, str]:
         """Check source coverage per account, day, and expected report type."""
         if not account_ids:
@@ -443,8 +444,17 @@ class AnalyticsService:
             day = max(receipt.start_date, previous_start)
             last = min(receipt.end_date, date_to)
             while day <= last:
-                states[(receipt.account_id, day, receipt.report_type)] = receipt.status
+                key = (receipt.account_id, day, receipt.report_type)
+                # Retain previously completed evidence while a revision is pending or unavailable.
+                if states.get(key) != "completed":
+                    states[key] = receipt.status
                 day += timedelta(days=1)
+
+        if covered_dates is not None:
+            for i in range((date_to - date_from).days + 1):
+                day = date_from + timedelta(days=i)
+                if all(states.get((a, day, kind)) == "completed" for a in account_ids for kind in required):
+                    covered_dates.add(day)
 
         def period_status(start, end, observed_days):
             statuses = [state for (_, day, _), state in states.items() if start <= day <= end]
@@ -462,16 +472,36 @@ class AnalyticsService:
             return "none"
         return "full" if observed_days == expected_days else "partial"
 
+    def _retail_proof(self, account_ids, start, end, by_asin, currency=None):
+        source = SalesData.asin == DAILY_TOTAL_ASIN
+        if by_asin:
+            from app.services.seller_product_reports import current_seller_day
+            from sqlalchemy import tuple_
+            vendors = select(AmazonAccount.id).where(AmazonAccount.account_type == AccountType.VENDOR)
+            # A total-only archive never proves which ASINs were shipped.
+            children = select(SalesData.account_id, SalesData.date).where(
+                SalesData.account_id.in_(account_ids), SalesData.date.between(start, end),
+                SalesData.asin != DAILY_TOTAL_ASIN, SalesData.shipped_revenue.is_not(None),
+                *([SalesData.currency == currency] if currency else []),
+            ).correlate(None)
+            vendor_detail = (SalesData.account_id.in_(vendors) &
+                             tuple_(SalesData.account_id, SalesData.date).in_(children))
+            seller_detail = (~SalesData.account_id.in_(vendors)) & current_seller_day(SalesData)
+            source = source & (vendor_detail | seller_detail)
+        if currency:
+            source = source & (SalesData.currency == currency)
+        return source & display_revenue_expr().is_not(None)
+
     async def retail_period_day_counts(
-        self, account_ids: List[UUID], date_from: date, date_to: date, previous_start: date, *, by_asin: bool,
+        self, account_ids: List[UUID], date_from: date, date_to: date, previous_start: date, *, by_asin: bool, currency: str | None = None,
     ) -> tuple[int, int]:
         """Count distinct reported account-days at the same grain used for Retail revenue."""
         if not account_ids:
             return 0, 0
         # A target ASIN may have no activity in an otherwise observed product report.
-        source = SalesData.asin != DAILY_TOTAL_ASIN if by_asin else SalesData.asin == DAILY_TOTAL_ASIN
+        source = self._retail_proof(account_ids, previous_start, date_to, by_asin, currency)
         observed = select(SalesData.account_id, SalesData.date.label("report_date")).where(
-            SalesData.account_id.in_(account_ids), SalesData.date.between(previous_start, date_to), source, has_display_sale(),
+            SalesData.account_id.in_(account_ids), SalesData.date.between(previous_start, date_to), source,
         ).distinct().subquery()
         row = (await self.db.execute(select(
             func.count().filter(observed.c.report_date >= date_from).label("current_days"),
@@ -540,17 +570,23 @@ class AnalyticsService:
         )
 
         ads_data_from, ads_data_until = await self._ads_coverage(account_ids)
+        covered_dates = set()
         ads_coverage, previous_ads_coverage = await self._ads_period_coverage(
-            account_ids, date_from, date_to, prev_start, by_asin=asin is not None
+            account_ids, date_from, date_to, prev_start, by_asin=asin is not None, covered_dates=covered_dates
         )
         expected_days = len(set(account_ids)) * ((date_to - date_from).days + 1)
         retail_days, previous_retail_days = await self.retail_period_day_counts(
             account_ids, date_from, date_to, prev_start, by_asin=asin is not None,
+            currency=currencies[0] if len(currencies) == 1 else None,
         )
         retail_coverage = self._coverage_status(retail_days, expected_days)
         previous_retail_coverage = self._coverage_status(previous_retail_days, expected_days)
         current_series, current_totals = self._covered_sales(current_series, retail_coverage, ads_coverage)
         _, previous_totals = self._covered_sales(previous_series, previous_retail_coverage, previous_ads_coverage)
+        # Ordered Seller and shipped Vendor revenue measure different events.
+        if granularity == Granularity.MIXED:
+            for entry in [*current_series, current_totals, previous_totals]:
+                entry.update(organic_sales=None, ad_share_pct=None, organic_share_pct=None, tacos=None)
         retail_comparable = retail_coverage == previous_retail_coverage == "full"
         ads_comparable = ads_coverage == previous_ads_coverage == "full"
         comparisons = {"total_sales": retail_comparable, "ad_sales": ads_comparable, "ad_spend": ads_comparable}
@@ -617,6 +653,13 @@ class AnalyticsService:
                 date_to=date_to,
             )
 
+        if not mixed_currency and granularity != Granularity.MIXED and covered_dates and retail_days:
+            if ads_coverage == retail_coverage == "full" and current_totals["ad_sales"] is not None:
+                response.update(comparable_summary=response["summary"], comparable_days=len(covered_dates),
+                                comparable_from=date_from, comparable_to=date_to)
+            else:
+                from app.services.common_days import attach_comparable
+                await attach_comparable(self, response, account_ids, date_from, date_to, asin, covered_dates)
         return response
 
     async def _fetch_ads_vs_organic_series(
@@ -692,7 +735,7 @@ class AnalyticsService:
             select(
                 campaign_accounts.c.account_id.label("account_id"),
                 ads_bucket,
-                func.sum(console_sales(AdvertisingMetrics)).label("ad_sales"),
+                complete_sum(console_sales(AdvertisingMetrics)).label("ad_sales"),
                 func.sum(AdvertisingMetrics.cost).label("ad_spend"),
             )
             .select_from(AdvertisingMetrics)
@@ -718,7 +761,8 @@ class AnalyticsService:
 
         for row in ads_rows:
             slot = totals_by_bucket.setdefault(self._normalize_bucket_date(row.bucket_date), {})
-            slot["ad_sales"] = slot.get("ad_sales", 0.0) + self._as_float(row.ad_sales)
+            slot["ad_sales"] = (None if row.ad_sales is None or slot.get("ad_sales", 0) is None
+                                else slot.get("ad_sales", 0.0) + self._as_float(row.ad_sales))
             slot["ad_spend"] = slot.get("ad_spend", 0.0) + self._as_float(row.ad_spend)
 
         return totals_by_bucket
@@ -908,7 +952,11 @@ class AnalyticsService:
             comparable = can_split and sales is not None and paid is not None and 0 <= paid <= sales
             organic = self._round_money(sales - paid) if comparable else None
             has_denominator = comparable and sales > 0
+            spend = amounts["ad_spend"]
             return {
+                "tacos": round(100 * spend / sales, 2) if can_split and sales and sales > 0 and spend is not None else None,
+                "acos": round(100 * spend / paid, 2) if ads == "full" and paid and paid > 0 and spend is not None else None,
+                "roas": round(paid / spend, 2) if ads == "full" and spend and spend > 0 and paid is not None else None,
                 **amounts, "organic_sales": organic,
                 "ad_share_pct": self._round_percent(self._share(paid, sales)) if has_denominator else None,
                 "organic_share_pct": self._round_percent(self._share(organic, sales)) if has_denominator else None,
