@@ -1428,17 +1428,6 @@ async def _snapshot_market_one(account_id: UUID, session_factory) -> int:
     return await _with_account(account_id, session_factory, _run)
 
 
-async def _sync_brand_terms_one(account_id: UUID, session_factory) -> int:
-    from app.services.brand_analytics_ingest_service import BrandAnalyticsIngestService
-
-    async def _run(db, account):
-        service = BrandAnalyticsIngestService(db)
-        organization = await DataExtractionService(db)._load_organization(account)
-        return await service.sync_search_terms(account, organization)
-
-    return await _with_account(account_id, session_factory, _run)
-
-
 def run_asin_economics_sync_all() -> dict:
     """Daily Data Kiosk economics pull (Data Kiosk quota, no report lock)."""
     return _run_seller_job("ASIN economics sync", _sync_economics_one)
@@ -1450,10 +1439,16 @@ def run_market_snapshot_all() -> dict:
 
 
 def run_brand_search_terms_sync_all() -> dict:
-    """Weekly Brand Analytics search-terms ingestion (Reports API quota)."""
-    return _run_seller_job(
-        "Brand search terms sync", _sync_brand_terms_one, lock=_SCHEDULED_SYNC_LOCK
-    )
+    """Keep the shared Reports quota lock, including during catch-up runs."""
+    from app.services.brand_search_sync import sync_week
+
+    if not _SCHEDULED_SYNC_LOCK.acquire(blocking=False):
+        logger.info("Brand search terms deferred to next recovery slot: reports busy")
+        return {"status": "skipped", "accounts": 0, "records": 0}
+    try:
+        return asyncio.run(sync_week())
+    finally:
+        _SCHEDULED_SYNC_LOCK.release()
 
 
 async def _sync_competitors_org(org_id: UUID, session_factory) -> int:

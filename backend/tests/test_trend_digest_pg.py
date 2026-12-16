@@ -210,6 +210,7 @@ async def test_digest_stops_on_quota_and_resumes_with_next_batch(dataset, monkey
     async def reject(self, **kwargs):
         attempts.append(1)
         self.last_error = EMAIL_CREDITS_EXHAUSTED
+        self.last_email_issue = "credits_exhausted"
         return False
 
     monkeypatch.setattr(NotificationService, "send_daily_digest", reject)

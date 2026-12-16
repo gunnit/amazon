@@ -209,11 +209,11 @@ async def lifespan(app: FastAPI):
                 coalesce=True,
                 misfire_grace_time=3600,
             )
-            # Weekly Brand Analytics search terms (published a few days after
-            # the Sun-Sat reporting week closes; Wednesday is safely after).
+            # First attempt Wednesday 07:00 UTC. Later slots recover skipped,
+            # interrupted or failed sellers. Completed weeks are never requested twice.
             scheduler.add_job(
                 run_brand_search_terms_sync_all,
-                CronTrigger(day_of_week="wed", hour=7, minute=0),
+                CronTrigger(day_of_week="wed,thu", hour="7,13", minute=0, timezone="UTC"),
                 id="brand-search-terms-sync",
                 max_instances=1,
                 coalesce=True,
