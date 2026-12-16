@@ -315,3 +315,56 @@ async def test_november_italy_breakdowns_reconcile_without_double_counting(scope
         for selected in (CampaignProductSelection(asin=ASIN), CampaignKeywordSelection(keyword="test 0", match_type="EXACT")):
             daily = await load_campaign_history(*scope_args, last - timedelta(days=n-1), last, selected)
             assert len(daily) == n and daily[-1].date == last
+
+
+@pytest.mark.asyncio
+async def test_history_admin_api_uses_real_role_checks_and_rollback(scope, monkeypatch):
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+    from app.api.deps import get_current_user, get_db
+    from app.api.v1.history import router
+    from app.config import settings
+    from app.models.user import User, UserRole, OrganizationMember
+
+    db, seller, _ = scope
+    user = User(email=f"{uuid4().hex}@example.test", hashed_password="invalid")
+    db.add(user)
+    await db.flush()
+    role = OrganizationMember(user_id=user.id, organization_id=seller.organization_id, role=UserRole.MEMBER)
+    db.add(role)
+    await db.flush()
+    app = FastAPI()
+    app.include_router(router, prefix="/history")
+    app.dependency_overrides[get_current_user] = lambda: user
+    app.dependency_overrides[get_db] = lambda: db
+    path = f"/history/{seller.id}/archive"
+    file = export(seller, "seller", [dict(date=DAY, currency="EUR", asin=DAILY_TOTAL_ASIN, sales=50,
+                                          units=3, order_items=3)])
+    params = {"source": "seller"}
+    query = {"account_ids": str(seller.id), "start": str(DAY), "end": str(DAY)}
+    req = dict(files={"file": ("file.csv", file, "text/csv")}, params=params)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as api:
+        async def observed():
+            response = await api.get("/history/coverage", params=query)
+            assert response.status_code == 200 and len(response.json()) == 1
+            return response.json()[0]["sections"][0]["observed"]
+
+        assert await observed() == 0
+        assert (await api.get(path)).status_code == 403
+        assert (await api.post(path, **req)).status_code == 403
+        recovery = f"/history/{seller.id}/recover"
+        window = dict(source="retail", start=str(DAY), end=str(DAY))
+        assert (await api.post(recovery, params=window)).status_code == 403
+        role.role = UserRole.ADMIN
+        await db.flush()
+        assert (await api.get(f"/history/{uuid4()}/archive")).status_code == 404
+        assert (await api.get(path)).json()["seller"] == columns("seller")
+        preview = await api.post(path, **req)
+        assert not preview.json()["applied"] and await observed() == 0
+        params["confirm"] = preview.json()["sha256"]
+        assert (await api.post(path, **req)).json()["applied"]
+        assert await observed() == 1
+        assert (await api.post(recovery, params=window)).status_code == 409
+        monkeypatch.setattr(settings, "DEV_FIXTURE_AMAZON_DIR", "demo")
+        assert (await api.post(path, **req)).status_code == 403
+        assert (await api.post(recovery, params=window)).status_code == 403
