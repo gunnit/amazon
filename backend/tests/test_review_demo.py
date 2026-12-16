@@ -37,6 +37,20 @@ def test_preview_only_allows_local_upload_and_report_actions():
         demo.offline("socket.getaddrinfo", ("example.com", 443))
 
 
+@pytest.mark.parametrize("selection", [None, [], ["false"], ["true", "false"], ["true"]])
+def test_ads_review_only_allows_simulated_local_actions(selection):
+    account = "/api/v1/ads-automation/aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+    campaign = account + "/900001"
+    simulated = selection == ["true"]
+    for route in [account, campaign]:
+        assert demo.allowed("GET", route, selection) == simulated
+    for endpoint in ["policy", "preview", "approve", "undo"]:
+        assert demo.allowed("POST", campaign + "/" + endpoint, selection) == simulated
+    for endpoint in ["schema", "evidence", "sync", "submit", "schedule", "approve/extra"]:
+        for method in ["GET", "POST", "PUT", "DELETE", "PATCH"]:
+            assert not demo.allowed(method, campaign + "/" + endpoint, selection)
+
+
 def test_demo_seed_refuses_other_databases_and_existing_users(monkeypatch, tmp_path):
     db = SimpleNamespace(scalar=AsyncMock(), get_bind=lambda: SimpleNamespace(url=url))
     url = SimpleNamespace(host="127.0.0.1", port=5432, username="review", database="postgres")

@@ -12,6 +12,7 @@ if /i "%~1"=="--stop" (
 )
 echo Demo locale con dati simulati. Aprire il link quando compare "Uvicorn running".
 echo http://127.0.0.1:8188/performance?tab=overview^&demo=full
+echo http://127.0.0.1:8188/ads-automation?demo=full
 echo Premere Ctrl+C per chiudere la demo.
 "%REVIEW_PYTHON%" -u backend\scripts\review_demo.py
 if errorlevel 1 pause

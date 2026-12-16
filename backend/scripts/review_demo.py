@@ -29,15 +29,26 @@ PORT = 8188
 PG_PORT = 55418
 ORIGIN = f"http://{HOST}:{PORT}"
 
-# No account edits, syncs, email, scheduling, external submissions or approvals.
+# No account edits, syncs, email, scheduling or external submissions.
 _LOCAL_POSTS = re.compile(
     r"/api/v1/(?:analytics/advertising/campaigns/[^/]+/history|"
     r"catalog-monitor/new-items/upload|reports/quarterly|"
     r"exports/(?:excel|powerpoint|csv|bundle|excel-bundle)|auth/logout)"
 )
+_ADS = "/api/v1/ads-automation/"
+_ADS_CAMPAIGN = r"[0-9a-f-]{36}/[0-9]+"
+_ADS_GET = re.compile(r"[0-9a-f-]{36}(?:/[0-9]+)?")
+_ADS_POST = re.compile(_ADS_CAMPAIGN + r"/(?:policy|preview|approve|undo)")
 
 
-def allowed(method, path):
+def allowed(method, path, demo_values=None):
+    if path.startswith(_ADS):
+        # Only the built-in examples. No account data, schema or evidence imports.
+        if demo_values != ["true"]:
+            return False
+        route = path[len(_ADS):]
+        return bool((method == "GET" and _ADS_GET.fullmatch(route))
+                    or (method == "POST" and _ADS_POST.fullmatch(route)))
     return method in ("GET", "HEAD") or (method == "POST" and bool(_LOCAL_POSTS.fullmatch(path)))
 
 
@@ -135,7 +146,7 @@ def demo_app(viewer_id, seller_id):
     async def local_only(request, call_next):
         if (request.headers.get("host") != f"{HOST}:{PORT}"
                 or request.headers.get("origin", ORIGIN) != ORIGIN
-                or not allowed(request.method, request.url.path)):
+                or not allowed(request.method, request.url.path, request.query_params.getlist("demo"))):
             return JSONResponse({"detail": "Operazione disattivata nella demo locale."}, status_code=403)
         if request.url.path == "/":
             return home()
@@ -212,6 +223,7 @@ async def serve():
     server = uvicorn.Server(uvicorn.Config(demo_app(viewer, seller), host=HOST, port=PORT,
                                             proxy_headers=False, access_log=False))
     print(f"\nDEMO LOCALE · dati simulati · {ORIGIN}/performance?tab=overview&demo=full", flush=True)
+    print(f"Automazioni Ads · approvazioni simulate · {ORIGIN}/ads-automation?demo=full", flush=True)
     async def monitor():
         while not server.should_exit:
             if (WORK / "stop").exists():
@@ -251,7 +263,8 @@ def main():
     clean_environment()
     if not args.skip_build:
         # Vite normally reads frontend/.env. Don't inherit a production API URL.
-        os.environ["VITE_API_URL"] = ""
+        os.environ.update(VITE_API_URL="", VITE_ADS_AUTOMATION_REVIEW="true",
+                          VITE_ADS_AUTOMATION_EXAMPLE_ONLY="true")
         subprocess.run(["node", "node_modules/vite/bin/vite.js", "build", "--outDir", str(DIST),
                         "--emptyOutDir"], cwd=FRONTEND, check=True)
     if not (DIST / "index.html").is_file():
@@ -265,7 +278,8 @@ def main():
                 os.environ.update(
                     DATABASE_URL=url, APP_ENV="development", JWT_SECRET_KEY=secrets.token_hex(32),
                     APP_SECRET_KEY=secrets.token_hex(32), DEV_FIXTURE_AMAZON_DIR=str(folder / "fixtures"),
-                    ENABLE_INPROCESS_SCHEDULER="false", REDIS_URL="", CELERY_BROKER_URL="",
+                    ENABLE_INPROCESS_SCHEDULER="false", ADS_AUTOMATION_REVIEW="true",
+                    REDIS_URL="", CELERY_BROKER_URL="",
                     JWT_ACCESS_TOKEN_EXPIRE_MINUTES="240", CORS_ORIGINS=json.dumps([ORIGIN]),
                     APP_FRONTEND_URL=ORIGIN, APP_API_URL=ORIGIN, AWS_EC2_METADATA_DISABLED="true",
                 )

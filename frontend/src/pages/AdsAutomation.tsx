@@ -26,6 +26,7 @@ type ReviewAction =
   | { type: 'confirm'; confirmation: Confirmation }
 
 const tabs = [['bids', 'Offerte'], ['hours', 'Fasce orarie'], ['events', 'Registro']]
+const exampleOnly = import.meta.env.VITE_ADS_AUTOMATION_EXAMPLE_ONLY === 'true'
 const queryDefaults = { retry: false, staleTime: 0, gcTime: 0, refetchOnWindowFocus: false, refetchOnReconnect: false }
 
 function CampaignReview({ scope, title }: { scope: ReviewScope; title: string }) {
@@ -153,7 +154,7 @@ export default function AdsAutomation() {
   const initialIds = useFilterStore(s => s.accountIds)
   const [accountChoice, chooseAccount] = useState(() => initialIds.length === 1 ? initialIds[0] : '')
   const [campaignChoice, chooseCampaign] = useState('')
-  const [demo, setDemo] = useState(false)
+  const [demo, setDemo] = useState(exampleOnly)
   const accounts = useQuery({
     ...queryDefaults, queryKey: ['ads-accounts', identity],
     queryFn: accountsApi.list, select: rows => rows.filter(a => a.is_active),
@@ -183,7 +184,7 @@ export default function AdsAutomation() {
         <ShieldCheck className="h-5 w-5 shrink-0" aria-hidden="true" />
         {demo ? 'Dati di esempio.' : 'Modalità di prova.'} Nessuna modifica su Amazon.
       </p>
-      <div className="grid items-end gap-3 md:grid-cols-[1fr_1.2fr_auto]">
+      <div className={cn('grid items-end gap-3', exampleOnly ? 'md:grid-cols-2' : 'md:grid-cols-[1fr_1.2fr_auto]')}>
         <label className="min-w-0 text-sm font-medium">
           Account
           <select className={selectStyle} value={accountId} disabled={!accounts.data?.length} onChange={e => {
@@ -202,15 +203,17 @@ export default function AdsAutomation() {
             {campaigns.data?.map(c => <option key={c.id} value={c.id}>{campaignLabel(c)}</option>)}
           </select>
         </label>
-        <div role="group" aria-label="Origine dei dati" className="flex gap-1 rounded-md border p-1 text-sm font-medium">
-          {[false, true].map(example => (
-            <button type="button" key={String(example)} aria-pressed={demo === example}
-              className={cn('flex-1 rounded px-4 py-1.5', demo === example ? 'bg-primary text-primary-foreground' : 'hover:bg-muted')}
-              onClick={() => { if (demo !== example) { setDemo(example); chooseCampaign('') } }}>
-              {example ? 'Esempio' : 'Account'}
-            </button>
-          ))}
-        </div>
+        {!exampleOnly && (
+          <div role="group" aria-label="Origine dei dati" className="flex gap-1 rounded-md border p-1 text-sm font-medium">
+            {[false, true].map(example => (
+              <button type="button" key={String(example)} aria-pressed={demo === example}
+                className={cn('flex-1 rounded px-4 py-1.5', demo === example ? 'bg-primary text-primary-foreground' : 'hover:bg-muted')}
+                onClick={() => { if (demo !== example) { setDemo(example); chooseCampaign('') } }}>
+                {example ? 'Esempio' : 'Account'}
+              </button>
+            ))}
+          </div>
+        )}
       </div>
       {accounts.error && <QueryError message={adsError(accounts.error)} retry={accounts.refetch} />}
       {accounts.data?.length === 0 && <Alert>Per iniziare serve un account attivo, anche per la prova con dati di esempio.</Alert>}
