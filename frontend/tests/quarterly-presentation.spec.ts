@@ -129,7 +129,7 @@ for (const [scenario, headers] of [
     await page.getByRole('checkbox', { name: 'Vendor QA (IT)' }).check()
     await page.getByRole('switch', { name: 'Modalità presentazione' }).check()
     await page.getByRole('button', { name: 'Scarica PowerPoint' }).click()
-    await expect(page.getByText('Report trimestrale non generato', { exact: true }).first()).toBeVisible()
+    await expect(page.getByText('PowerPoint non generato', { exact: true }).first()).toBeVisible()
     expect(downloads).toBe(0)
   })
 }
@@ -168,6 +168,7 @@ test('custom date download and recurring PowerPoint use the same selected produc
   await dialog.getByLabel('Nome schedulazione').fill('Review')
   await dialog.getByRole('button', { name: 'Crea schedulazione' }).click()
   await expect(dialog).toBeHidden()
+  await expect(page.getByText(/Report cliente · Solo download/)).toBeVisible()
   expect(saved[0]).toMatchObject({ format: 'pptx', recipients: [], account_ids: [accountId],
     parameters: filters, frequency: 'monthly' })
 })

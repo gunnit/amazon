@@ -103,12 +103,12 @@ export function QuarterlyReportCard({ initialAccountIds = [] }: { initialAccount
       }),
     onSuccess: ({ blob, filename }) => {
       downloadBlob(blob, filename)
-      toast({ title: t('quarterlyReport.ready') })
+      toast({ title: byQuarter ? t('quarterlyReport.ready') : it ? 'PowerPoint pronto' : 'PowerPoint ready' })
     },
     onError: (error) => {
       toast({
         variant: 'destructive',
-        title: t('quarterlyReport.failed'),
+        title: byQuarter ? t('quarterlyReport.failed') : it ? 'PowerPoint non generato' : 'PowerPoint export failed',
         description: apiErrorDetail(error, t) ?? t('quarterlyReport.failedDesc'),
       })
     },

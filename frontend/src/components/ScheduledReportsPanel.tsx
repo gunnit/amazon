@@ -431,7 +431,9 @@ export function ScheduledReportsPanel({ deck }: { deck?: DeckScope }) {
                       </div>
                       <p className="text-sm text-muted-foreground">
                         {schedule.report_types
-                          .map((rt) => t(`googleSheets.dataType.${rt}`))
+                          .map((rt) => rt === 'quarterly_review'
+                            ? (it ? 'Report cliente' : 'Client report')
+                            : t(`googleSheets.dataType.${rt}`))
                           .join(', ')}{' '}
                         · {schedule.format === 'pptx' && schedule.recipients.length === 0
                           ? t('scheduledReports.delivery.download_only')
