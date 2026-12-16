@@ -2080,6 +2080,8 @@ const it: Record<string, string> = {
   'cm.common.close': 'Chiudi',
   'cm.common.selectAll': 'Seleziona tutto',
   'cm.common.selectRow': 'Seleziona {id}',
+  'cm.field.catalog_item': 'Scheda non trovata',
+  'cm.diff.catalogMissing': 'Amazon non ha trovato questo ASIN nel marketplace selezionato. I contenuti già verificati restano disponibili nello storico. Verifica la scheda su Amazon. La segnalazione si chiuderà quando la scansione ritroverà la scheda.',
   'cm.field.title': 'Titolo',
   'cm.field.bullets': 'Bullet point',
   'cm.field.description': 'Descrizione',

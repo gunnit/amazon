@@ -80,6 +80,7 @@ import ProductTrendSparkline from '@/components/analytics/ProductTrendSparkline'
 import TrendInsightsCard from '@/components/analytics/TrendInsightsCard'
 import { PerProductPerformanceTable } from '@/components/analytics/PerProductPerformanceTable'
 import { ReturnsCoverageNote } from '@/components/analytics/ReturnsCoverageNote'
+import { VendorReportPanel } from '@/components/analytics/VendorReportPanel'
 import type {
   AdsConnectionState,
   AdsVsOrganicAsinBreakdownItem,
@@ -96,7 +97,7 @@ import type {
   SalesAggregated,
 } from '@/types'
 
-type PerformanceTab = 'overview' | 'per-product' | 'returns' | 'ads-vs-organic' | 'inventory' | 'export'
+type PerformanceTab = 'overview' | 'per-product' | 'returns' | 'ads-vs-organic' | 'inventory' | 'vendor-insights' | 'export'
 
 const ALL_ASINS_VALUE = '__all_asins__'
 const RETURN_REASON_COLORS = CHART_SERIES
@@ -120,6 +121,7 @@ const TAB_ALIASES: Record<string, PerformanceTab> = {
   pubblicita: 'ads-vs-organic',
   inventory: 'inventory',
   inventario: 'inventory',
+  'vendor-insights': 'vendor-insights',
   export: 'export',
 }
 
@@ -2460,7 +2462,7 @@ export default function Performance() {
     setSearchParams({ tab: activeTab }, { replace: true })
   }
 
-  const { data: allAccounts = [], isError: accountsFailed, refetch: retryAccounts } = useQuery<AmazonAccount[]>({
+  const { data: allAccounts = [], isError: accountsFailed, isLoading: loadingAccounts, refetch: retryAccounts } = useQuery<AmazonAccount[]>({
     queryKey: ['accounts'],
     queryFn: () => accountsApi.list(),
   })
@@ -2503,7 +2505,7 @@ export default function Performance() {
           <h1 className="text-3xl font-bold tracking-tight">{t('nav.performance')}</h1>
           <p className="text-muted-foreground">{t('performance.subtitle')}</p>
         </div>
-        <FilterBar onReset={handleResetAll}>
+        {activeTab !== 'vendor-insights' && <FilterBar onReset={handleResetAll}>
           {activeTab !== 'inventory' && <DateRangeFilter />}
           <AccountFilter onSelectionChange={clearLinkedAccount} />
           {activeTab === 'overview' && (
@@ -2550,7 +2552,7 @@ export default function Performance() {
               </Select>
             </>
           )}
-        </FilterBar>
+        </FilterBar>}
       </div>
 
       {productsError && activeTab === 'ads-vs-organic' && (
@@ -2566,6 +2568,7 @@ export default function Performance() {
           <TabsTrigger value="returns">{t('analytics.returnsTab')}</TabsTrigger>
           <TabsTrigger value="ads-vs-organic">{t('analytics.adsVsOrganicTab')}</TabsTrigger>
           <TabsTrigger value="inventory">{t('reports.inventory')}</TabsTrigger>
+          <TabsTrigger value="vendor-insights">Vendor Analytics</TabsTrigger>
           <TabsTrigger value="export">{t('performance.exportTab')}</TabsTrigger>
         </TabsList>
 
@@ -2617,6 +2620,14 @@ export default function Performance() {
             dateRange={dateRange}
             accountIds={trendAccountIds}
           />
+        </TabsContent>
+
+        <TabsContent value="vendor-insights">
+          {activeTab === 'vendor-insights' && !accountsFailed && (
+            loadingAccounts ? <p role="status">{t('common.loading')}</p> : (
+              <VendorReportPanel key={trendAccountIds.join(',')} accounts={allAccounts} selectedIds={trendAccountIds} />
+            )
+          )}
         </TabsContent>
 
         <TabsContent value="export" className="space-y-6">

@@ -28,6 +28,21 @@ test.beforeEach(async ({ page }) => {
   })
 })
 
+test('a missing catalog item can only be inspected, even by an administrator', async ({ page }) => {
+  await page.route('**/catalog-monitor/anomalies?**', route => route.fulfill({ json: [{
+    id: 'missing', account_id: account, asin, title: 'Missing item', kind: 'catalog_missing',
+    field: 'catalog_item', change: 'missing', status: 'open', detected_at: '2026-12-15T05:10:00Z',
+  }] }))
+  await page.goto('/catalog')
+  await page.getByRole('tab', { name: 'Protezione contenuti' }).click()
+  const row = page.getByRole('row').filter({ hasText: 'Scheda non trovata' })
+  await expect(row.getByRole('checkbox')).toBeDisabled()
+  await row.click()
+  const dialog = page.getByRole('dialog')
+  await expect(dialog).toContainText('Amazon non ha trovato questo ASIN')
+  await expect(dialog.getByRole('button', { name: /Accetta come nuovo riferimento|Ripristina/ })).toHaveCount(0)
+})
+
 test('exact ASIN searches show inactive last prices and daily coverage', async ({ page }) => {
   await page.goto('/catalog')
   const input = page.getByPlaceholder('ASIN, SKU o titolo')

@@ -47,6 +47,7 @@ export function DiffView({ anomaly, onClose, onRestore, restoring, onShowHistory
 
   const pending = anomaly !== null && restoreInProgress(anomaly)
   const isAplus = anomaly?.field === 'aplus'
+  const missing = anomaly?.kind === 'catalog_missing' || anomaly?.field === 'catalog_item'
 
   return (
     <Dialog open={anomaly !== null} onOpenChange={(open) => !open && onClose()}>
@@ -66,15 +67,17 @@ export function DiffView({ anomaly, onClose, onRestore, restoring, onShowHistory
               </DialogDescription>
             </DialogHeader>
 
-            <FieldCompare
+            {missing ? (
+              <p className="rounded-md bg-muted px-3 py-2 text-sm">{t('cm.diff.catalogMissing')}</p>
+            ) : <FieldCompare
               field={anomaly.field}
               before={anomaly.baseline_value}
               after={anomaly.live_value}
               beforeLabel={t('cm.diff.approved')}
               afterLabel={t('cm.diff.live')}
               t={t}
-            />
-            {!isAplus && <DiffLegend t={t} field={anomaly.field} />}
+            />}
+            {!missing && !isAplus && <DiffLegend t={t} field={anomaly.field} />}
 
             {pending && (
               <p className="rounded-md bg-muted px-3 py-2 text-sm">{t('cm.diff.restorePending')}</p>
@@ -88,7 +91,7 @@ export function DiffView({ anomaly, onClose, onRestore, restoring, onShowHistory
                 <History className="mr-2 h-4 w-4" />
                 {t('cm.history.open')}
               </Button>
-              <div className="flex flex-wrap gap-2">
+              {!missing && <div className="flex flex-wrap gap-2">
                 <AdminButton
                   variant="outline"
                   adminOnlyTitle={t('cm.diff.acceptAdminOnly')}
@@ -107,7 +110,7 @@ export function DiffView({ anomaly, onClose, onRestore, restoring, onShowHistory
                   {restoring && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
                   {t('cm.diff.restore')}
                 </Button>
-              </div>
+              </div>}
             </DialogFooter>
           </>
         )}
