@@ -669,7 +669,7 @@ async def send_daily_digests_once(SessionLocal) -> dict:
     from app.models.alert import Alert, AlertRule
     from app.models.user import Organization, OrganizationMember, User
     from app.services.analytics_service import AnalyticsService
-    from app.services.notification_service import EMAIL_CREDITS_EXHAUSTED, NotificationService
+    from app.services.notification_service import NotificationService
     from app.services.scheduled_report_utils import get_timezone, utcnow
 
     async with SessionLocal() as db:
@@ -687,7 +687,7 @@ async def send_daily_digests_once(SessionLocal) -> dict:
         sent_count = failed = blocked = 0
         # A send-only key may not authorize the non-sending credits probe.
         # In that case the first actual rejection is authoritative for this batch.
-        quota_exhausted = await notification_service.credits_exhausted()
+        email_issue = "credits_exhausted" if await notification_service.credits_exhausted() else None
         metrics_by_org = {}
         for user, org in users:
             prefs = (org.settings or {}).get(f"notification_prefs_{user.id}") or {}
@@ -703,7 +703,7 @@ async def send_daily_digests_once(SessionLocal) -> dict:
                 digest_kpis = metrics_by_org[org.id]
                 if not digest_kpis:
                     continue
-                if quota_exhausted:
+                if email_issue:
                     blocked += 1
                     continue
 
@@ -731,18 +731,23 @@ async def send_daily_digests_once(SessionLocal) -> dict:
                     sent_count += 1
                 else:
                     failed += 1
-                    quota_exhausted = notification_service.last_error == EMAIL_CREDITS_EXHAUSTED
+                    email_issue = notification_service.last_email_issue
             except Exception as exc:  # noqa: BLE001
                 failed += 1
                 logger.warning("Daily digest failed (%s)", type(exc).__name__)
 
+        if failed or blocked:
+            status = "partial" if sent_count else ("failed" if failed else "blocked")
+        else:
+            status = "accepted" if sent_count else "skipped"
         result = {
             "sent": sent_count, "total_users": len(users), "failed": failed,
-            "blocked": blocked, "credits_exhausted": quota_exhausted,
+            "blocked": blocked, "credits_exhausted": email_issue == "credits_exhausted",
+            "status": status, "email_issue": email_issue,
         }
         log = logger.warning if failed or blocked else logger.info
-        log("Daily digest delivery: accepted=%d failed=%d blocked=%d credits_exhausted=%s",
-            sent_count, failed, blocked, quota_exhausted)
+        log("Daily digest delivery: accepted=%d failed=%d blocked=%d credits_exhausted=%s status=%s email_issue=%s",
+            sent_count, failed, blocked, result["credits_exhausted"], status, email_issue)
         return result
 
 
@@ -777,4 +782,13 @@ def run_daily_digest():
         # Short-circuit before any engine work: nothing can be delivered.
         logger.info("Daily digest skipped: SendGrid not configured")
         return {"skipped": True, "reason": "sendgrid_not_configured", "sent": 0}
-    return _run_with_private_engine("daily digest", send_daily_digests_once)
+    result = _run_with_private_engine("daily digest", send_daily_digests_once)
+    # APScheduler reports a normal return as success even when no email was accepted.
+    if result is None:
+        raise RuntimeError("Daily digest job failed")
+    if result["status"] in {"failed", "blocked"}:
+        raise RuntimeError(
+            f"Daily digest {result['status']}: {result['email_issue'] or 'delivery_failed'} "
+            f"failed={result['failed']} blocked={result['blocked']}"
+        )
+    return result

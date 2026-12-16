@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import csv
 import functools
+import gzip
+import hashlib
 import io
 import json
 import logging
@@ -10,8 +12,10 @@ import math
 import re
 import time
 from collections.abc import Mapping
+from contextlib import ExitStack, contextmanager
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
+from itertools import chain, takewhile
 from typing import Optional, List, Dict, Any
 from urllib.parse import quote, unquote
 
@@ -190,6 +194,27 @@ def with_throttle_retry(max_retries: int = 3, base_delay: float = 2.0):
 
         return wrapper
     return decorator
+
+
+class _ReportReader(io.RawIOBase):
+    """Adapt HTTP chunks for bounded reads from gzip and ijson."""
+
+    def __init__(self, chunks):
+        self.chunks = iter(chunks)
+        self.pending = memoryview(b"")
+        self.digest = hashlib.sha256()
+
+    def readable(self):
+        return True
+
+    def readinto(self, buf):
+        if not self.pending:
+            self.pending = memoryview(next(self.chunks, b""))
+            self.digest.update(self.pending)
+        count = min(len(buf), len(self.pending))
+        buf[:count] = self.pending[:count]
+        self.pending = self.pending[count:]
+        return count
 
 
 class SPAPIClient:
@@ -604,41 +629,7 @@ class SPAPIClient:
         doc_id = self._poll_report_document_id(
             api, report_type, start_date, end_date, report_options
         )
-        return api.get_report_document(doc_id).payload
-
-    @staticmethod
-    def _stream_report_document_to_file(document_meta: dict, fh) -> int:
-        """Stream a report document's content into ``fh``, decompressing
-        incrementally. Marketplace-wide documents (e.g. Brand Analytics search
-        terms) are hundreds of MB uncompressed — loading them whole OOM-kills
-        small instances, so this never holds more than one chunk in memory."""
-        import httpx
-        import zlib
-
-        url = document_meta.get("url")
-        if not url:
-            raise AmazonAPIError(
-                "Report document has no download url", error_code="REPORT_NO_URL"
-            )
-        compression = (document_meta.get("compressionAlgorithm") or "").upper()
-        # wbits=47 auto-detects gzip/zlib headers.
-        decompressor = zlib.decompressobj(47) if compression == "GZIP" else None
-
-        written = 0
-        with httpx.Client(timeout=120) as http:
-            with http.stream("GET", url) as response:
-                response.raise_for_status()
-                for chunk in response.iter_bytes(chunk_size=1 << 20):
-                    data = decompressor.decompress(chunk) if decompressor else chunk
-                    if data:
-                        fh.write(data)
-                        written += len(data)
-                if decompressor:
-                    tail = decompressor.flush()
-                    if tail:
-                        fh.write(tail)
-                        written += len(tail)
-        return written
+        return {**api.get_report_document(doc_id).payload, "reportDocumentId": doc_id}
 
     @with_throttle_retry(max_retries=3, base_delay=2.0)
     def _data_kiosk_create_query(self, query: str) -> Dict[str, Any]:
@@ -1977,7 +1968,7 @@ class SPAPIClient:
         against via the persisted ``brand_analytics_available`` capability.
 
         The report covers the WHOLE marketplace (millions of rows), so it is
-        streamed to disk and parsed incrementally — never loaded into memory.
+        parsed directly from two bounded reads of the same Amazon document.
         ``keep_asins`` keeps only terms whose top-3 clicked ASINs intersect the
         given set (aggregates are computed over kept terms); ``max_terms`` caps
         the returned list.
@@ -1994,26 +1985,104 @@ class SPAPIClient:
         return self.read_brand_search_document(document_meta, start_date, end_date, report_period, keep_asins, max_terms)
 
     def read_brand_search_document(self, document_meta, start_date, end_date, report_period, keep_asins, max_terms):
-        """Check the provider's report scope before parsing a new or previously completed document."""
-        import ijson
-        import tempfile
+        """Read a fresh or replayed report without staging a marketplace-sized file.
 
-        with tempfile.TemporaryFile("w+b") as fh:
-            size = self._stream_report_document_to_file(document_meta, fh)
-            logger.info(
-                "Brand Analytics search terms document streamed: %.1f MB", size / 1e6
-            )
-            fh.seek(0)
-            spec = next(ijson.items(fh, "reportSpecification"), {})
-            if (spec.get("marketplaceIds") != [self.marketplace.marketplace_id]
-                    or spec.get("reportType") != "GET_BRAND_ANALYTICS_SEARCH_TERMS_REPORT"
-                    or (spec.get("reportOptions") or {}).get("reportPeriod") != report_period
-                    or str(spec.get("dataStartTime"))[:10] != start_date.isoformat()
-                    or str(spec.get("dataEndTime"))[:10] != end_date.isoformat()):
-                raise AmazonAPIError("Search Terms report scope does not match the request", error_code="INVALID_SEARCH_TERMS_REPORT")
-            return self._parse_brand_analytics_search_terms_stream(
-                fh, keep_asins=keep_asins, max_terms=max_terms
-            )
+        Amazon may interleave peers and owned ASINs. The first pass finds owned
+        terms and checks the scope. The second collects their peers. Only return
+        results if both reads refer to exactly the same bytes.
+        """
+        import httpx
+        import ijson
+        import zlib
+
+        if keep_asins is None and max_terms is None:
+            raise AmazonAPIError("An ASIN scope or term limit is required", error_code="INVALID_SEARCH_TERMS_REPORT")
+        meta = dict(document_meta)
+        digest = None
+        layout = {}
+
+        def records():
+            nonlocal digest
+            with self._open_search_document(http, meta) as (stream, checksum):
+                yield from self._search_document_rows(stream, layout)
+                if digest is None:
+                    self._check_search_scope(layout, start_date, end_date, report_period)
+                    digest = checksum.digest()
+                elif digest != checksum.digest():
+                    raise AmazonAPIError(
+                        "Search Terms report changed between passes",
+                        error_code="INVALID_SEARCH_TERMS_REPORT",
+                    )
+
+        try:
+            with httpx.Client(timeout=120, headers={"Accept-Encoding": "identity"}) as http:
+                return self._group_search_terms(records, keep_asins, max_terms)
+        except httpx.HTTPError:
+            raise AmazonAPIError("Search Terms download interrupted", error_code="REPORT_DOWNLOAD_FAILED") from None
+        except (gzip.BadGzipFile, EOFError, zlib.error, ijson.JSONError):
+            raise AmazonAPIError(
+                "Invalid or incomplete Search Terms report", error_code="INVALID_SEARCH_TERMS_REPORT"
+            ) from None
+
+    @contextmanager
+    def _open_search_document(self, http, meta):
+        document_id = meta.get("reportDocumentId")
+        for attempt in range(2):
+            if not meta.get("url"):
+                raise AmazonAPIError("Report document has no download url", error_code="REPORT_NO_URL")
+            with ExitStack() as stack:
+                response = stack.enter_context(http.stream("GET", meta["url"]))
+                if response.status_code in (401, 403) and document_id and not attempt:
+                    # The first pass can outlast the signed URL. Refresh the
+                    # link for the same document, never request a new report.
+                    meta.update(self._reports_api().get_report_document(document_id).payload)
+                    continue
+                if response.status_code != 200:
+                    raise AmazonAPIError(
+                        f"Search Terms download failed (HTTP {response.status_code})",
+                        error_code="REPORT_DOWNLOAD_FAILED",
+                    )
+                reader = _ReportReader(response.iter_raw(chunk_size=64 * 1024))
+                stream = stack.enter_context(io.BufferedReader(reader))
+                if ((meta.get("compressionAlgorithm") or "").upper() == "GZIP"
+                        or response.headers.get("content-encoding", "").lower() == "gzip"):
+                    stream = stack.enter_context(gzip.GzipFile(fileobj=stream, mode="rb"))
+                yield stream, reader.digest
+                return
+
+    def _check_search_scope(self, layout, start_date, end_date, report_period):
+        spec = layout.get("spec") or {}
+        if (spec.get("marketplaceIds") != [self.marketplace.marketplace_id]
+                or spec.get("reportType") != "GET_BRAND_ANALYTICS_SEARCH_TERMS_REPORT"
+                or (spec.get("reportOptions") or {}).get("reportPeriod") != report_period
+                or str(spec.get("dataStartTime"))[:10] != start_date.isoformat()
+                or str(spec.get("dataEndTime"))[:10] != end_date.isoformat()):
+            raise AmazonAPIError("Search Terms report scope does not match the request", error_code="INVALID_SEARCH_TERMS_REPORT")
+
+    @staticmethod
+    def _search_document_rows(stream, layout):
+        """Inspect the root fields in either order, materializing only one row at a time."""
+        import ijson
+
+        if "rows" in layout:
+            yield from ijson.items(stream, layout["rows"] + ".item")
+            return
+
+        paths = {"dataByDepartmentAndSearchTerm", "dataByAsin", "searchTerms"}
+        events = ijson.parse(stream)
+        for prefix, event, value in events:
+            if prefix == "reportSpecification" and event == "start_map":
+                if "spec" in layout:
+                    raise AmazonAPIError("Ambiguous Search Terms scope", error_code="INVALID_SEARCH_TERMS_REPORT")
+                layout["spec"] = next(ijson.items(chain([(prefix, event, value)], events), prefix))
+            elif prefix in paths and event == "start_array":
+                if "rows" in layout:
+                    raise AmazonAPIError("Ambiguous Search Terms rows", error_code="INVALID_SEARCH_TERMS_REPORT")
+                layout["rows"] = prefix
+                rows = takewhile(lambda item: item[1] != "end_array" or item[0] != prefix, events)
+                yield from ijson.items(rows, prefix + ".item")
+        if "rows" not in layout:
+            raise AmazonAPIError("Search Terms report has no rows collection", error_code="INVALID_SEARCH_TERMS_REPORT")
 
     @classmethod
     def _parse_brand_analytics_search_terms_stream(
@@ -2027,17 +2096,11 @@ class SPAPIClient:
 
         Same output shape as ``_parse_brand_analytics_search_terms`` plus
         ``terms_scanned``; memory stays constant regardless of document size."""
-        import ijson
-
-        fh.seek(0)
-        paths = {"dataByDepartmentAndSearchTerm", "dataByAsin", "searchTerms"}
-        prefix = next((p for p, event, _ in ijson.parse(fh) if event == "start_array" and p in paths), None)
-        if prefix is None:
-            raise AmazonAPIError("Search Terms report has no rows collection", error_code="INVALID_SEARCH_TERMS_REPORT")
+        layout = {}
 
         def records():
             fh.seek(0)
-            return ijson.items(fh, f"{prefix}.item")
+            return cls._search_document_rows(fh, layout)
 
         return cls._group_search_terms(records, keep_asins, max_terms)
 
@@ -2065,7 +2128,8 @@ class SPAPIClient:
                              for i in (1, 2, 3)):
                     continue
             elif max_terms is not None and len(groups) >= max_terms:
-                break
+                # Drain the first read to validate the report scope and digest.
+                continue
             group_key = key(row)
             if group_key[1]:
                 groups[group_key] = {}

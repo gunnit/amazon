@@ -27,6 +27,8 @@ class NotificationService:
         self.sendgrid_api_key = sendgrid_api_key
         # Holds the actionable reason for the most recent failed send, or None.
         self.last_error: Optional[str] = None
+        # A provider-wide rejection applies to the whole batch with this key and sender.
+        self.last_email_issue: Optional[str] = None
 
     async def send_email(
         self,
@@ -43,6 +45,7 @@ class NotificationService:
         generic "failed".
         """
         self.last_error = None
+        self.last_email_issue = None
 
         if from_email is None:
             from app.config import settings
@@ -51,6 +54,7 @@ class NotificationService:
         if not self.sendgrid_api_key:
             logger.warning("SendGrid API key not configured")
             self.last_error = EMAIL_ERROR_NOT_CONFIGURED
+            self.last_email_issue = "missing_credentials"
             return False
 
         try:
@@ -79,14 +83,16 @@ class NotificationService:
             if response.status_code in [200, 201, 202]:
                 return True
 
-            self.last_error = f"SendGrid ha risposto con stato {response.status_code}."
-            logger.warning("SendGrid send returned status %s", response.status_code)
-            return False
-
+            rejection = response
         except Exception as e:
-            self.last_error = self._classify_send_error(e, from_email)
-            logger.error("Failed to send email via SendGrid: %s", self.last_error)
-            return False
+            rejection = e
+
+        self.last_email_issue, self.last_error = self._send_rejection(rejection, from_email)
+        logger.error(
+            "Failed to send email via SendGrid: email_issue=%s status=%s",
+            self.last_email_issue or "send_failed", getattr(rejection, "status_code", None),
+        )
+        return False
 
     @staticmethod
     def _read_provider(resource):
@@ -193,23 +199,28 @@ class NotificationService:
     @staticmethod
     def _classify_send_error(error: Exception, from_email: str) -> str:
         """Turn a raw SendGrid exception into an actionable Italian message."""
+        return NotificationService._send_rejection(error, from_email)[1]
+
+    @staticmethod
+    def _send_rejection(error, from_email: str) -> tuple[Optional[str], str]:
+        """Return a batch blocker (if any) and a safe message for the individual failure."""
         status_code = getattr(error, "status_code", None)
         body = getattr(error, "body", None)
         if isinstance(body, (bytes, bytearray)):
             body = body.decode("utf-8", errors="replace")
-        body_text = (body or "").lower()
+        body_text = str(body or "").lower()
 
         if "maximum credits exceeded" in body_text:
-            return EMAIL_CREDITS_EXHAUSTED
+            return "credits_exhausted", EMAIL_CREDITS_EXHAUSTED
         if "sender identity" in body_text or "verified sender" in body_text:
-            return _sender_unverified_message(from_email)
+            return "sender_unverified", _sender_unverified_message(from_email)
         if status_code == 403:
-            return "Invio non autorizzato. Controlla i permessi della chiave API su SendGrid."
+            return "access_denied", "Invio non autorizzato. Controlla i permessi della chiave API su SendGrid."
         if status_code == 401 or "authorization grant" in body_text:
-            return "Chiave SendGrid non valida o revocata: aggiorna le credenziali sul server."
+            return "access_denied", "Chiave SendGrid non valida o revocata: aggiorna le credenziali sul server."
         if status_code:
-            return f"Invio email fallito (SendGrid {status_code})."
-        return "Invio email fallito per un errore SendGrid imprevisto."
+            return None, f"Invio email fallito (SendGrid {status_code})."
+        return None, "Invio email fallito per un errore SendGrid imprevisto."
 
     async def send_alert(
         self,

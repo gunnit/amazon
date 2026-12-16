@@ -1,13 +1,16 @@
 """Tests for the Brand Analytics fetch + metric wiring (P0-7 / P1-11)."""
 import asyncio
+import gzip
 import json
 import io
 from datetime import date
 from pathlib import Path
 import sys
 from types import SimpleNamespace
+from unittest.mock import Mock
 from uuid import uuid4
 
+import httpx
 import pandas as pd
 import pytest
 
@@ -15,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from app.core.amazon.sp_api_client import SPAPIClient  # noqa: E402
+from app.core.exceptions import AmazonAPIError  # noqa: E402
 from app.services.brand_analysis_capabilities import (  # noqa: E402
     INTEGRATED_CAPABILITIES,
     CapabilityProbeResult,
@@ -90,7 +94,7 @@ def test_search_visibility_counts_competitors_beyond_the_displayed_samples():
 
 def test_on_demand_uses_settled_amazon_week_and_never_uses_an_unscoped_marketplace():
     from app.services.brand_analytics_ingest_service import resolve_last_settled_ba_week
-    from unittest.mock import AsyncMock, Mock
+    from unittest.mock import AsyncMock
 
     adapter = _adapter(brand_analytics_available=True)
     provider = Mock()
@@ -148,8 +152,26 @@ def test_market_basket_parser_collects_copurchased_asins():
     assert basket["purchased_with"][0]["asin"] == "B200"
 
 
+def _report(rows, market="EXAMPLE"):
+    # Amazon JSON object field order is immaterial.
+    return json.dumps({
+        "dataByDepartmentAndSearchTerm": rows,
+        "reportSpecification": {
+            "marketplaceIds": [market], "reportType": "GET_BRAND_ANALYTICS_SEARCH_TERMS_REPORT",
+            "reportOptions": {"reportPeriod": "WEEK"}, "dataStartTime": "2026-05-31",
+            "dataEndTime": "2026-06-06",
+        },
+    }).encode()
+
+
+def _downloads(monkeypatch, handler):
+    client = httpx.Client
+    transport = httpx.MockTransport(handler)
+    monkeypatch.setattr(httpx, "Client", lambda **kw: client(**kw, transport=transport))
+
+
 @pytest.mark.parametrize("market,accepted", [("EXAMPLE", True), ("OTHER", False)])
-def test_get_brand_analytics_search_terms_streams_document(market, accepted):
+def test_get_brand_analytics_search_terms_streams_document(monkeypatch, market, accepted):
     client = SPAPIClient.__new__(SPAPIClient)
     client.marketplace = SimpleNamespace(marketplace_id="EXAMPLE")
     captured = {}
@@ -159,32 +181,77 @@ def test_get_brand_analytics_search_terms_streams_document(market, accepted):
         captured["report_options"] = report_options
         return {"url": "https://example.test/doc", "compressionAlgorithm": None}
 
-    def fake_stream(document_meta, fh):
-        payload = json.dumps(
-            {
-                "reportSpecification": {"marketplaceIds": [market], "reportType": "GET_BRAND_ANALYTICS_SEARCH_TERMS_REPORT",
-                                        "reportOptions": {"reportPeriod": "WEEK"}, "dataStartTime": "2026-05-31",
-                                        "dataEndTime": "2026-06-06"},
-                "dataByDepartmentAndSearchTerm": [
-                    {"searchTerm": "widget", "clickedAsin1": "B1", "clickShare1": "0.5"}
-                ]
-            }
-        ).encode()
-        fh.write(payload)
-        return len(payload)
-
+    # A display limit must not skip the scope check, even when the scope is last.
+    payload = _report([
+        {"searchTerm": "widget", "clickedAsin1": "B1", "clickShare1": "0.5"},
+        {"searchTerm": "other", "clickedAsin1": "B2", "clickShare1": "0.7"},
+    ], market)
+    _downloads(monkeypatch, lambda _: httpx.Response(200, stream=httpx.ByteStream(payload)))
     client._request_report_document_meta = fake_meta  # type: ignore[assignment]
-    client._stream_report_document_to_file = fake_stream  # type: ignore[assignment]
     args = date(2026, 5, 31), date(2026, 6, 6)
     if not accepted:
-        from app.core.amazon.sp_api_client import AmazonAPIError
         with pytest.raises(AmazonAPIError, match="scope"):
-            client.get_brand_analytics_search_terms(*args)
+            client.get_brand_analytics_search_terms(*args, max_terms=1)
         return
-    out = client.get_brand_analytics_search_terms(*args)
+    out = client.get_brand_analytics_search_terms(*args, max_terms=1)
     assert captured["report_type"] == "GET_BRAND_ANALYTICS_SEARCH_TERMS_REPORT"
     assert captured["report_options"] == {"reportPeriod": "WEEK"}
     assert out["term_count"] == 1
+    assert out["terms_scanned"] == 2
+
+
+def test_search_report_streams_gzip_and_renews_only_the_expired_document_url(monkeypatch):
+    client = SPAPIClient.__new__(SPAPIClient)
+    client.marketplace = SimpleNamespace(marketplace_id="EXAMPLE")
+    rows = [{"searchTerm": "lamp", "clickedAsin": "PEER", "clickShareRank": 1}]
+    rows.extend([{"searchTerm": "other", "clickedAsin": "OTHER", "clickShareRank": 1}] * 4500)
+    rows.append({"searchTerm": "lamp", "clickedAsin": "OWN", "clickShareRank": 2})
+    payload = gzip.compress(_report(rows))
+    calls = []
+
+    def serve(request):
+        calls.append(request.url.path)
+        if len(calls) == 2:
+            return httpx.Response(403)
+        return httpx.Response(200, stream=httpx.ByteStream(payload))
+
+    _downloads(monkeypatch, serve)
+    client._reports_api = Mock()
+    renew = client._reports_api.return_value.get_report_document
+    renew.side_effect = [
+        SimpleNamespace(payload={"url": "https://example.test/original", "compressionAlgorithm": "GZIP"}),
+        SimpleNamespace(payload={"url": "https://example.test/renewed", "compressionAlgorithm": "GZIP"}),
+    ]
+    client._poll_report_document_id = Mock(return_value="DOC")
+    result = client.get_brand_analytics_search_terms(date(2026, 5, 31), date(2026, 6, 6), keep_asins={"OWN"}, max_terms=None)
+    assert calls == ["/original", "/original", "/renewed"]
+    client._poll_report_document_id.assert_called_once()
+    assert [call.args for call in renew.call_args_list] == [("DOC",), ("DOC",)]
+    assert result["terms_scanned"] == len(rows)
+    assert [a["asin"] for a in result["terms"][0]["top_clicked_asins"]] == ["PEER", "OWN"]
+
+
+@pytest.mark.parametrize("invalid", ["truncated", "changed"])
+def test_search_report_rejects_corrupted_or_mismatched_downloads(monkeypatch, invalid):
+    client = SPAPIClient.__new__(SPAPIClient)
+    client.marketplace = SimpleNamespace(marketplace_id="EXAMPLE")
+    doc = gzip.compress(_report([{"searchTerm": "kettle", "clickedAsin1": "OWN"}]))
+    replay = doc[:-3] if invalid == "truncated" else gzip.compress(_report([]))
+    payloads = iter([doc, replay])
+    _downloads(monkeypatch, lambda _: httpx.Response(200, stream=httpx.ByteStream(next(payloads))))
+    meta = {"url": "https://example.test/doc", "compressionAlgorithm": "GZIP"}
+    with pytest.raises(AmazonAPIError, match="incomplete" if invalid == "truncated" else "changed"):
+        client.read_brand_search_document(meta, date(2026, 5, 31), date(2026, 6, 6), "WEEK", {"OWN"}, None)
+
+
+def test_search_report_refuses_partial_http_response_and_does_not_expose_signed_url(monkeypatch):
+    client = SPAPIClient.__new__(SPAPIClient)
+    _downloads(monkeypatch, lambda _: httpx.Response(206))
+    with pytest.raises(AmazonAPIError, match="HTTP 206") as exc:
+        client.read_brand_search_document(
+            {"url": "https://example.test/doc?token=signed"}, date(2026, 5, 31), date(2026, 6, 6), "WEEK", {"OWN"}, None
+        )
+    assert "token=" not in str(exc.value)
 
 
 def test_search_terms_stream_parser_filters_and_caps():

@@ -1,7 +1,8 @@
-"""Read-only SendGrid readiness and error classification, with no external calls."""
+"""SendGrid readiness and daily digest failures with a fully mocked provider."""
 import json
+from datetime import date
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
 import sendgrid
@@ -9,6 +10,8 @@ from fastapi import FastAPI, Request
 
 from app.api.v1 import auth, reports
 from app.config import settings
+from app.services import alert_check_service as digests
+from app.services.analytics_service import AnalyticsService
 from app.services.notification_service import EMAIL_CREDITS_EXHAUSTED, NotificationService
 
 
@@ -95,3 +98,102 @@ def test_actual_mail_errors_use_provider_reason_before_generic_http_code():
     assert "permessi" in classify(error, "sender@example.test")
     error.body = b"does not match a verified Sender Identity"
     assert "non verificato" in classify(error, "sender@example.test")
+
+
+@pytest.fixture
+def digest_batch(monkeypatch):
+    """Three eligible recipients and one opt-out. Never contact SendGrid."""
+    org = SimpleNamespace(id=1, timezone="UTC", settings={"notification_prefs_3": {"daily_digest": False}})
+    users = [(SimpleNamespace(id=n, email=f"user{n}@example.invalid"), org) for n in range(4)]
+    sessions = MagicMock()
+    db = sessions.return_value.__aenter__.return_value
+    result = MagicMock()
+    result.all.return_value = users
+    result.scalars.return_value.all.return_value = []
+    db.execute = AsyncMock(return_value=result)
+    monkeypatch.setattr(AnalyticsService, "daily_digest_metrics", AsyncMock(return_value=[{
+        "account_name": "Seller", "date": date(2026, 12, 15), "vendor": False,
+        "revenue": 15, "currency": "EUR", "units": 1, "revenue_change": None, "units_change": None,
+    }]))
+    monkeypatch.setattr(settings, "SENDGRID_API_KEY", "mock-key")
+    monkeypatch.setattr(settings, "SENDGRID_FROM_EMAIL", "sender@example.invalid")
+    # Account inspection may fail even when the mail endpoint accepts a send-only key.
+    denied = PermissionError()
+    denied.status_code = 401
+    client = provider(monkeypatch, denied, denied, denied)
+    return sessions, client
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code,body,issue", [
+    (401, b"authorization grant invalid", "access_denied"),
+    (403, b"insufficient permissions", "access_denied"),
+    (403, b"does not match a verified Sender Identity", "sender_unverified"),
+    (401, b"Maximum credits exceeded", "credits_exhausted"),
+])
+async def test_digest_stops_on_global_rejection_and_recovers_next_batch(digest_batch, caplog, code, body, issue):
+    sessions, client = digest_batch
+    error = PermissionError("private rejection")
+    error.status_code = code
+    error.body = body
+    client.send.side_effect = [error] + [SimpleNamespace(status_code=202)] * 3
+    result = await digests.send_daily_digests_once(sessions)
+    assert result["sent"] == 0 and result["failed"] == 1 and result["blocked"] == 2
+    assert result["status"] == "failed" and result["email_issue"] == issue
+    assert result["credits_exhausted"] == (issue == "credits_exhausted")
+    assert client.send.call_count == 1
+    assert f"email_issue={issue}" in caplog.text
+    assert "private rejection" not in caplog.text and "@example.invalid" not in caplog.text
+
+    next_result = await digests.send_daily_digests_once(sessions)
+    assert next_result["sent"] == 3 and next_result["status"] == "accepted"
+    assert next_result["email_issue"] is None and client.send.call_count == 4
+
+
+@pytest.mark.asyncio
+async def test_recipient_error_is_local_and_non_raising_auth_failure_blocks_remaining(digest_batch):
+    sessions, client = digest_batch
+    client.send.side_effect = [SimpleNamespace(status_code=400), SimpleNamespace(status_code=202),
+                               SimpleNamespace(status_code=202)]
+    result = await digests.send_daily_digests_once(sessions)
+    assert result["status"] == "partial" and result["email_issue"] is None
+    assert result["sent"] == 2 and result["failed"] == 1 and not result["blocked"]
+
+    client.send.side_effect = [SimpleNamespace(status_code=401)]
+    result = await digests.send_daily_digests_once(sessions)
+    assert result["email_issue"] == "access_denied"
+    assert result["failed"] == 1 and result["blocked"] == 2 and client.send.call_count == 4
+
+
+@pytest.mark.asyncio
+async def test_digest_preflight_out_of_credits_records_blocked_without_send(digest_batch):
+    sessions, client = digest_batch
+    client.client.user.credits.get.side_effect = None
+    client.client.user.credits.get.return_value = SimpleNamespace(status_code=200, body=b'{"remain":0,"total":0}')
+    result = await digests.send_daily_digests_once(sessions)
+    assert result["status"] == "blocked" and result["email_issue"] == "credits_exhausted"
+    assert result["blocked"] == 3 and not result["failed"] and not result["sent"]
+    client.send.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_digest_without_metrics_skips_recipients(digest_batch, monkeypatch):
+    sessions, client = digest_batch
+    monkeypatch.setattr(AnalyticsService, "daily_digest_metrics", AsyncMock(return_value=[]))
+    result = await digests.send_daily_digests_once(sessions)
+    assert result["status"] == "skipped"
+    assert result["sent"] == result["failed"] == result["blocked"] == 0
+    client.send.assert_not_called()
+
+
+@pytest.mark.parametrize("status,issue,failed", [
+    ("failed", "access_denied", 1),
+    ("blocked", "credits_exhausted", 0),
+])
+def test_daily_digest_scheduler_surfaces_failed_delivery(monkeypatch, status, issue, failed):
+    monkeypatch.setattr(settings, "SENDGRID_API_KEY", "mock-key")
+    monkeypatch.setattr(digests, "_run_with_private_engine", lambda *args: {
+        "status": status, "sent": 0, "failed": failed, "blocked": 3 - failed, "email_issue": issue,
+    })
+    with pytest.raises(RuntimeError, match=issue):
+        digests.run_daily_digest()
