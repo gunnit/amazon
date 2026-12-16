@@ -77,7 +77,15 @@ async def lifespan(app: FastAPI):
                 run_weekly_recommendations,
             )
 
+            from app.services.ads_automation.live_authority import enabled as ads_execution_enabled
+
             scheduler = BackgroundScheduler(timezone="UTC")
+            if ads_execution_enabled():
+                from app.services.ads_automation.execution import run_execution_schedule
+                scheduler.add_job(
+                    run_execution_schedule, IntervalTrigger(minutes=1), id="ads-execution",
+                    max_instances=1, coalesce=True, misfire_grace_time=30,
+                )
             if settings.ADS_AUTOMATION_REVIEW:
                 from app.services.ads_automation.scheduler import run_review_schedule
                 scheduler.add_job(

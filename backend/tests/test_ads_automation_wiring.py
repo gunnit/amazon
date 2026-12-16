@@ -20,6 +20,9 @@ async def test_only_opted_in_scheduler_runs_local_projections(monkeypatch, enabl
             assert job.max_instances == 1 and job.coalesce
         else:
             assert job is None
+        assert type(settings).model_fields["ADS_EXECUTION_ENABLED"].default is False
+        assert app.state.scheduler.get_job("ads-execution") is None
+        assert len([r for r in app.routes if r.path.startswith("/api/v1/ads-execution")]) == 5
         routes = [r.path for r in app.routes if r.path.startswith("/api/v1/ads-automation")]
         assert len(routes) == 8
         assert not any("/execute" in path or "/live" in path for path in routes)

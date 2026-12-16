@@ -28,7 +28,7 @@ Il calcolo confronta il rapporto fra vendite attribuite e spesa totali con l’o
 - Con lo scheduler dell’applicazione già attivo, il controllo avviene ogni minuto. Al massimo una regola per campagna, valida sette giorni, variazione temporanea massima ±15%. Il sistema ricontrolla i permessi e conserva il valore di partenza. Se la spesa o lo stato sono scaduti il ripristino automatico resta in attesa. Una conferma esplicita può sempre rimuovere la proiezione locale.
 - Lo stato e la spesa importati richiedono un aggiornamento entro 15 minuti. Le fasce orarie richiedono anche 168 ore complete da [Amazon Marketing Stream](https://advertising.amazon.com/library/guides/amazon-marketing-stream). I dati sintetici dell’esempio si aggiornano a ogni valutazione. Nessuna ora è ricostruita dagli ordini retail.
 
-La soglia di spesa limita le proposte. Non garantisce il costo finale di una campagna Amazon. Per interventi reali occorrono ancora acquisizione autenticata e continua delle osservazioni, riconciliazione dei report, verifica delle autorizzazioni e delle operazioni Ads supportate, verifica del budget effettivo, gestione delle risposte parziali e rilettura prima e dopo ogni intervento. Non esiste un’opzione per attivare le scritture Amazon in questa versione.
+La soglia di spesa limita le proposte. Non garantisce il costo finale di una campagna Amazon. L’[API di esecuzione](ads-execution.md) è separata e disattivata per impostazione predefinita. La modalità di prova blocca ogni invio da questa API. Le approvazioni della demo restano valide solo nella demo.
 
 ## Verifiche ripetibili
 

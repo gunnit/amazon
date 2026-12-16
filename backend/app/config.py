@@ -50,6 +50,8 @@ class Settings(BaseSettings):
 
     # Amazon Advertising API
     ADS_AUTOMATION_REVIEW: bool = False  # Local projections only, never provider writes
+    ADS_EXECUTION_ENABLED: bool = False  # Production only, mutually exclusive with review
+    ADS_EXECUTION_GRANTS: str = "[]"  # Deployment-managed per-campaign authorizations
     AMAZON_ADS_CLIENT_ID: Optional[str] = None
     AMAZON_ADS_CLIENT_SECRET: Optional[str] = None
     AMAZON_ADS_PROFILE_ID: Optional[str] = None

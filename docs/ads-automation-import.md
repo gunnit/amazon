@@ -1,6 +1,6 @@
 # Sponsored Products review data
 
-The review uses a local projection. Approving or undoing a proposal has no effect on Amazon. There is no automatic ingestion, streaming subscription or campaign write path. Keep the example data isolated from real accounts.
+The review uses a local projection. Approving or undoing a review proposal has no effect on Amazon. The review has no automatic ingestion, streaming subscription or campaign write path. The separate [execution API](ads-execution.md) cannot promote review imports, approvals or examples.
 
 ## Collecting evidence
 
