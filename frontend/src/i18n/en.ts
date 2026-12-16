@@ -1348,6 +1348,7 @@ const en: Record<string, string> = {
   'brandAnalysis.newAnalysisDescription': 'Resolve the ASIN universe, load yearly performance, enrich catalog data, calculate metrics, then generate the deck.',
   'brandAnalysis.cta.uploadExternal': 'Analyze an unconnected brand (upload exports)',
   'brandAnalysis.cta.rerun': 'Re-run',
+  'brandAnalysis.cta.rerunHint': 'A rerun creates a separate report. You can still download this PowerPoint from your history.',
   'brandAnalysis.label.asins': 'ASINs',
   'brandAnalysis.label.marketShare': 'Revenue market share',
   'brandAnalysis.label.activeAsins': 'Active ASINs',

@@ -165,3 +165,49 @@ def test_recovery_uses_fresh_heartbeat_over_old_timestamps():
         created_at=cutoff - timedelta(hours=2),
     )
     assert _is_stuck_brand_analysis_job(job, cutoff) is False
+
+
+@pytest.mark.parametrize("step", ["Waiting for source data", "Waiting for processing"])
+def test_unsubmitted_uploads_are_never_stalled(step):
+    now = datetime.utcnow()
+    draft = _job(progress_step=step, created_at=now - timedelta(days=1))
+    assert not _is_stuck_brand_analysis_job(draft, now)
+
+
+def test_a_retry_with_an_old_heartbeat_keeps_its_full_processing_window():
+    cutoff = datetime.utcnow() - timedelta(minutes=20)
+    job = _job(heartbeat_at=cutoff - timedelta(hours=2), started_at=datetime.utcnow())
+    assert not _is_stuck_brand_analysis_job(job, cutoff)
+
+
+def test_inline_jobs_cannot_render_in_parallel_and_release_lock_after_error(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    entered, attempted, second, release = (Event() for _ in range(4))
+
+    def render(job_id):
+        if job_id == "first":
+            entered.set()
+            assert release.wait(5)
+            raise RuntimeError("export failed")
+        second.set()
+
+    def next_job():
+        attempted.set()
+        svc.process_brand_analysis_job("second")
+
+    monkeypatch.setattr(svc, "_process_brand_analysis_job", render)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(svc.process_brand_analysis_job, "first")
+        assert entered.wait(5)
+        other = pool.submit(next_job)
+        try:
+            assert attempted.wait(5)
+            assert not second.wait(0.1)
+        finally:
+            release.set()
+        with pytest.raises(RuntimeError, match="export failed"):
+            first.result(timeout=5)
+        other.result(timeout=5)
+    assert second.is_set()

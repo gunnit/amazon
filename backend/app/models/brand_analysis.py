@@ -5,9 +5,9 @@ import uuid
 from datetime import datetime
 from typing import Optional
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, LargeBinary, Numeric, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, LargeBinary, Numeric, String, Text, UniqueConstraint, func
 from sqlalchemy.dialects.postgresql import JSONB, UUID
-from sqlalchemy.orm import Mapped, mapped_column, relationship
+from sqlalchemy.orm import Mapped, column_property, mapped_column, relationship
 
 from app.db.base import Base
 
@@ -63,6 +63,8 @@ class BrandAnalysisJob(Base):
     artifact_filename: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     artifact_content_type: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
     artifact_data: Mapped[Optional[bytes]] = mapped_column(LargeBinary, nullable=True)
+    # History needs download availability without loading each presentation.
+    has_artifact = column_property(func.length(artifact_data) > 0)
 
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=datetime.utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(
