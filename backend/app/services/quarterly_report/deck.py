@@ -186,8 +186,7 @@ COPY: dict[str, dict[str, str]] = {
         "gaps_heading": "Dati mancanti o parziali",
         "no_gaps": "Nessun dato mancante",
         "sources_heading": "Fonti",
-        "source_sales": "Ricavi e unità: report vendite Amazon (Vendor Central: spediti, se assenti "
-                        "ordinati; Seller Central: ordinati). Dato effettivo.",
+        "source_sales": "Ricavi e unità da report Amazon. Spedizioni per Vendor Central e ordini per Seller Central.",
         "source_ads": "Pubblicità: Amazon Ads, finestra di attribuzione Amazon per campagna e tipo di account. Dato effettivo.",
         "source_returns": "Resi: report resi Amazon. Dato effettivo.",
         "source_terms": "Termini di ricerca: Brand Analytics, ultima settimana completa disponibile nel periodo. "
@@ -354,8 +353,7 @@ COPY: dict[str, dict[str, str]] = {
         "gaps_heading": "Missing or partial data",
         "no_gaps": "No missing data",
         "sources_heading": "Sources",
-        "source_sales": "Revenue and units: Amazon sales reports (Vendor Central: shipped, ordered "
-                        "when shipped is missing; Seller Central: ordered). Actual.",
+        "source_sales": "Revenue and units from Amazon reports. Shipments for Vendor Central and orders for Seller Central.",
         "source_ads": "Advertising: Amazon Ads, campaign and account attribution windows. Actual.",
         "source_returns": "Returns: Amazon returns reports. Actual.",
         "source_terms": "Search terms from Brand Analytics, latest complete week in the period. Actual.",

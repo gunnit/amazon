@@ -315,7 +315,7 @@ async def test_source_coverage_requires_each_marketplace_and_selects_the_matchin
             "CREATE TABLE amazon_accounts (id TEXT, advertising_profile_id TEXT, account_type TEXT DEFAULT 'SELLER')",
             "CREATE TABLE advertising_report_requests (id TEXT,account_id TEXT,profile_id TEXT,report_type TEXT,start_date DATE,end_date DATE,status TEXT,requested_at TEXT)",
             "CREATE TABLE sales_data (account_id TEXT, date TEXT, asin TEXT, shipped_revenue REAL, shipped_units INT, "
-            "asin_report_at TEXT, asin_revision_at TEXT)",
+            "asin_report_at TEXT, asin_revision_at TEXT, ordered_product_sales REAL)",
             "CREATE TABLE advertising_metrics (campaign_id TEXT, date TEXT, impressions INT, "
             "clicks INT, cost REAL, attributed_sales_7d REAL)",
             "CREATE TABLE advertising_campaigns (id TEXT, account_id TEXT, campaign_type TEXT)",
@@ -326,7 +326,7 @@ async def test_source_coverage_requires_each_marketplace_and_selects_the_matchin
         for account in (first, second, outside):
             connection.exec_driver_sql("INSERT INTO advertising_campaigns (id, account_id) VALUES (?, ?)", (account.hex, account.hex))
             for day in (start, end):
-                connection.exec_driver_sql("INSERT INTO sales_data (account_id,date,asin) VALUES (?, ?, ?)",
+                connection.exec_driver_sql("INSERT INTO sales_data (account_id,date,asin,ordered_product_sales) VALUES (?, ?, ?, 0)",
                                            (account.hex, day.isoformat(), qdata.DAILY_TOTAL_ASIN))
                 if account != second or day != end:
                     connection.exec_driver_sql("INSERT INTO advertising_metrics (campaign_id, date) VALUES (?, ?)", (account.hex, day.isoformat()))
@@ -747,6 +747,41 @@ def test_build_insights_falls_back_when_provider_fails(monkeypatch):
     data = _quarter_data(kpis=[_metric("revenue", 80.0, previous=100.0)])
 
     assert build_insights(data) == rule_insights(data)
+
+
+@pytest.mark.parametrize("provider", ["missing", "gateway", "no_figures"])
+@pytest.mark.asyncio
+async def test_populated_client_deck_needs_neither_weekly_intelligence_nor_a_working_provider(monkeypatch, provider):
+    from unittest.mock import AsyncMock, Mock
+
+    import anthropic
+    from fastapi import HTTPException
+    from app.services.brand_intelligence_service import BrandIntelligenceService
+
+    bi = AsyncMock(side_effect=HTTPException(502, "Weekly report unavailable"))
+    monkeypatch.setattr(BrandIntelligenceService, "get_latest_completed", bi)
+    monkeypatch.setattr(qinsights.settings, "ANTHROPIC_API_KEY", None if provider == "missing" else "test-key")
+    client = Mock()
+    monkeypatch.setattr(anthropic, "Anthropic", client)
+    if provider == "gateway":
+        client.return_value.messages.create.side_effect = HTTPException(502, "Gateway error")
+    else:
+        payload = {"insights": [{"title": "Generico", "body": "Le vendite crescono", "action": "Verifica."}]}
+        client.return_value.messages.create.return_value = SimpleNamespace(
+            content=[SimpleNamespace(text=json.dumps(payload))])
+    data = _full_data()
+    monkeypatch.setattr(qservice, "collect_quarter_data", AsyncMock(return_value=data))
+    result = await qservice.generate_quarterly_deck(None, data.scope)
+    slides = Presentation(io.BytesIO(result)).slides
+    assert "€ 12.000" in _slide_text(slides[1])
+    assert "Spazio di lavoro" in _slide_text(slides[-1])
+    assert REV_UP_PREV in _slide_text(slides[-1])
+    bi.assert_not_awaited()
+    if provider == "missing":
+        client.assert_not_called()
+    else:
+        client.assert_called_once_with(api_key="test-key", timeout=10.0, max_retries=0)
+        client.return_value.messages.create.assert_called_once()
 
 
 def test_build_insights_uses_ai_answer(monkeypatch):

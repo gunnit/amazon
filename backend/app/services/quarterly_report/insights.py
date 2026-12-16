@@ -45,7 +45,9 @@ logger = logging.getLogger(__name__)
 
 AI_MODEL = "claude-sonnet-4-6"  # same model as strategic_recommendations_service
 AI_MAX_TOKENS = 1800
-AI_TIMEOUT_S = 120.0
+# Narrative is optional. Do not spend the report download window retrying
+# provider timeouts or gateway errors when the measured findings are ready.
+AI_TIMEOUT_S = 10.0
 
 # Rule thresholds
 REVENUE_CHANGE_PCT = 5.0  # revenue change worth an insight, either way (inclusive)
@@ -288,7 +290,7 @@ def rule_insights(data: QuarterData) -> list[Insight]:
 def _anthropic_client(api_key: str):
     import anthropic
 
-    return anthropic.Anthropic(api_key=api_key, timeout=AI_TIMEOUT_S)
+    return anthropic.Anthropic(api_key=api_key, timeout=AI_TIMEOUT_S, max_retries=0)
 
 
 def _prompt(data: QuarterData, rules: list[Insight]) -> str:
@@ -366,7 +368,9 @@ def build_insights(data: QuarterData) -> list[Insight]:
             max_tokens=AI_MAX_TOKENS,
             messages=[{"role": "user", "content": _prompt(data, rules)}],
         )
-        insights = _parse(message.content[0].text)
+        # The closing slide accepts quantified findings only. A prose-only
+        # response must not displace the locally calculated recommendations.
+        insights = [item for item in _parse(message.content[0].text) if any(c.isdigit() for c in item.body)]
     except Exception as exc:  # noqa: BLE001 - no credit, provider error or bad JSON: use the rules
         logger.warning("Quarterly review AI insights unavailable (%s); using rule insights",
                        type(exc).__name__)

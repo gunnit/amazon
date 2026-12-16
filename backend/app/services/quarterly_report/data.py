@@ -7,8 +7,8 @@ quarter last year.
 Account totals come from the per-account daily total rows (asin
 ``__DAILY_TOTAL__``). A brand, category or ASIN filter sums the per-ASIN rows
 of the matching products instead, never both, so nothing is counted twice.
-Revenue and units follow the display rule of ``sales_metrics``: shipped,
-falling back to ordered. Every figure here comes from Amazon reports, so its
+Revenue and units follow the display rule of ``sales_metrics``: shipments
+for Vendor and orders for Seller. Every figure here comes from Amazon reports, so its
 provenance is "actual"; forecasts and Helium 10 figures would be "estimated".
 
 Each query is a small ``fetch_*`` function so tests can replace it.

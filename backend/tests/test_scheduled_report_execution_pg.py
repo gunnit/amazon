@@ -1,8 +1,10 @@
 """Use the real job/session boundaries against local PostgreSQL, never a broker or mail service."""
 import asyncio
 import os
+import threading
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 from uuid import UUID, uuid4
 from zipfile import ZipFile
@@ -155,6 +157,62 @@ async def test_quarterly_download_uses_original_account_and_delivery_mode(setup,
             assert (stored.status, stored.delivery_status) == ("generated", "download_only")
             tasks.deliver_scheduled_report_run_task.delay.assert_not_called()
             send.assert_not_awaited()
+
+
+async def test_broker_failure_generates_private_client_pptx_from_frozen_scope(setup, monkeypatch):
+    sessions, config, send = setup
+    monkeypatch.setattr(reports.settings, "ENABLE_INPROCESS_SCHEDULER", False)
+    monkeypatch.setattr(reports.settings, "EXECUTE_TASKS_INLINE", False)
+    monkeypatch.setattr(reports.settings, "SENDGRID_API_KEY", "")
+    # Capture the actual fallback thread so the test can join it before checking PostgreSQL.
+    threads = []
+
+    def create_thread(**kwargs):
+        thread = threading.Thread(**kwargs)
+        threads.append(thread)
+        return thread
+
+    monkeypatch.setattr(reports, "threading", SimpleNamespace(Thread=create_thread))
+    insights = Mock(side_effect=AssertionError("Private reports do not request external narrative"))
+    monkeypatch.setattr(quarterly, "build_insights", insights)
+    deck = AsyncMock(wraps=reports.generate_quarterly_deck)
+    monkeypatch.setattr(reports, "generate_quarterly_deck", deck)
+    account_id = UUID(config.account_ids[0])
+    async with sessions() as db:
+        org = await db.get(Organization, config.organization_id)
+        service = reports.ScheduledReportService(db)
+        schedule = await service.create_schedule(org, None, ScheduledReportCreate(
+            name="Monthly", report_types=["quarterly_review"], frequency="monthly", format="pptx",
+            timezone="Europe/Rome", account_ids=[account_id], recipients=[],
+            schedule_config={"day_of_month": 1, "hour": 9, "minute": 0},
+            parameters={"language": "it", "brand": "BrandOne", "category": "Grocery", "asins": ["B0TEST0001"],
+                        "competitor_asins": ["B0TEST0002"], "presentation_mode": True},
+        ))
+        run = await service.create_run(schedule, datetime(2026, 11, 1, 8, tzinfo=timezone.utc))
+        await service.update_schedule(schedule, org, ScheduledReportUpdate(
+            recipients=["other@example.org"], account_ids=[], parameters={"language": "en", "brand": "BrandTwo"},
+        ))
+        await db.commit()
+    await asyncio.to_thread(reports.enqueue_scheduled_run_processing, str(run.id))
+    tasks.process_scheduled_report_run_task.delay.assert_called_once_with(str(run.id))
+    assert len(threads) == 1
+    await asyncio.to_thread(threads[0].join, 30)
+    assert not threads[0].is_alive()
+    deck.assert_awaited_once()
+    scope = deck.await_args.args[1]
+    assert (scope.account_ids, scope.language, scope.brand, scope.category) == ([account_id], "it", "BrandOne", "Grocery")
+    assert scope.asins == ["B0TEST0001"] and scope.competitor_asins == ["B0TEST0002"]
+    assert scope.presentation_mode and (scope.start_date, scope.end_date) == (run.period_start, run.period_end)
+    insights.assert_not_called()
+    send.assert_not_awaited()
+    tasks.deliver_scheduled_report_run_task.delay.assert_not_called()
+    async with sessions() as db:
+        stored = await db.get(ScheduledReportRun, run.id)
+        assert stored.artifact_filename == "report-2026-10-01-2026-10-31-presentation.pptx"
+        assert (stored.status, stored.delivery_status) == ("generated", "download_only")
+        with ZipFile(BytesIO(stored.artifact_data)) as presentation:
+            assert "ppt/slides/slide1.xml" in presentation.namelist()
+            assert b"BrandOne" not in b"".join(presentation.read(name) for name in presentation.namelist())
 
 
 async def test_generation_database_error_records_failure(setup, monkeypatch):
