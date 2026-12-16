@@ -33,16 +33,19 @@ import re
 import threading
 import time
 from collections import defaultdict
+from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass, field, replace
 from datetime import date, datetime, timezone
 from typing import Any, Awaitable, Callable, Optional
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from app.config import settings
 from app.core.exceptions import AmazonAPIError
 from app.models.amazon_account import AmazonAccount
+from app.models.listing_quality import ListingQualitySnapshot
+from app.models.product import Product
 from app.services.catalog_monitor.baselines import SOURCE_LIVE
 from app.services.catalog_monitor.capabilities import listing_seller_id
 from app.services.catalog_monitor.clients import (
@@ -757,15 +760,58 @@ def _failure_summary(account_id: UUID, exc: Exception) -> dict:
     return ScanSummary(account_id=account_id, errors=errors).to_dict()
 
 
+@asynccontextmanager
+async def _account_scan_lock(account_id: UUID, session_factory):
+    """Serialize scans across Render instances, including during rolling updates.
+
+    The private runner pool has a second connection for this lock. The scan
+    commits after every item, so it cannot hold its own transaction lock.
+    Autocommit avoids keeping a snapshot open during Amazon requests.
+    """
+    key = func.hashtextextended(f"catalog-scan:{account_id}", 0)
+    async with session_factory() as guard:
+        conn = await guard.connection(execution_options={"isolation_level": "AUTOCOMMIT"})
+        try:
+            await asyncio.wait_for(conn.scalar(select(func.pg_advisory_lock(key))), timeout=240)
+            try:
+                yield
+            finally:
+                await conn.scalar(select(func.pg_advisory_unlock(key)))
+        except BaseException:
+            # A cancelled command may already have acquired the session lock.
+            # Never return a possibly locked connection to the pool.
+            await conn.invalidate()
+            raise
+
+
+async def _daily_remaining(db, account_id: UUID, day: date):
+    """Resume a daily run after another instance finished or was stopped."""
+    completed = set(await db.scalars(select(ListingQualitySnapshot.asin).where(
+        ListingQualitySnapshot.account_id == account_id,
+        ListingQualitySnapshot.snapshot_date == day,
+    )))
+    if not completed:
+        return None  # full scan, including variation baseline discovery
+    active = set(await db.scalars(select(Product.asin).where(
+        Product.account_id == account_id, Product.is_active.is_(True),
+    )))
+    return sorted(active - completed) if active & completed else None
+
+
 async def _scan_account_by_id(
-    account_id: UUID, session_factory, asins: Optional[list[str]] = None
+    account_id: UUID, session_factory, asins: Optional[list[str]] = None, *, scheduled: bool = False
 ) -> Optional[ScanSummary]:
-    async with session_factory() as db:
+    async with _account_scan_lock(account_id, session_factory), session_factory() as db:
         result = await db.execute(select(AmazonAccount).where(AmazonAccount.id == account_id))
         account = result.scalar_one_or_none()
-        if account is None:
+        if account is None or not account.is_active:
             return None
         try:
+            if scheduled:
+                asins = await _daily_remaining(db, account_id, datetime.now(timezone.utc).date())
+                if asins == []:
+                    logger.info("Daily catalog scan already complete for %s", account_id)
+                    return ScanSummary(account_id=account_id)
             return await CatalogScanService(db).scan_account(account, asins)
         except Exception:
             try:
@@ -775,12 +821,12 @@ async def _scan_account_by_id(
             raise
 
 
-async def _scan_and_record(account_id: UUID, session_factory) -> Optional[ScanSummary]:
+async def _scan_and_record(account_id: UUID, session_factory, *, scheduled=False) -> Optional[ScanSummary]:
     """Scan an account already claimed and record the outcome; never raises."""
     summary: Optional[ScanSummary] = None
     record: Optional[dict] = None
     try:
-        summary = await _scan_account_by_id(account_id, session_factory)
+        summary = await _scan_account_by_id(account_id, session_factory, scheduled=scheduled)
         record = summary.to_dict() if summary is not None else None
     except Exception as exc:  # noqa: BLE001
         logger.exception("Catalog scan failed for account %s", account_id)
@@ -794,7 +840,7 @@ async def _scheduled_scan_one(account_id: UUID, session_factory) -> int:
     if not _claim(account_id):
         logger.info("Catalog scan of %s skipped: a scan is already running", account_id)
         return 0
-    summary = await _scan_and_record(account_id, session_factory)
+    summary = await _scan_and_record(account_id, session_factory, scheduled=True)
     return summary.scanned if summary is not None else 0
 
 
