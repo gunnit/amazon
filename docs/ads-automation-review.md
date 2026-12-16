@@ -4,7 +4,7 @@ La pagina mostra come valutare una proposta per Sponsored Products in euro. Le m
 
 ## Preparare la demo isolata
 
-1. Integrare anche il commit di collegamento. Sul database della demo applicare la migrazione Alembic `053_ads_review`, che parte da `052_vendor_insights`. Se altri rami aggiungono migrazioni, verificare che esista una sola testa prima di eseguire `alembic upgrade head`.
+1. Per la demo usare il [percorso guidato](review-demo-it.md). In un ambiente di verifica separato, eseguire `alembic upgrade head`. La migrazione `054_ads_review` segue `053_history_evidence`.
 2. Avviare il backend con `ADS_AUTOMATION_REVIEW=true`. Avviare Vite o compilare il frontend con `VITE_ADS_AUTOMATION_REVIEW=true`. Entrambe le opzioni sono disattivate per impostazione predefinita.
 3. Accedere come amministratore di un’organizzazione con almeno un account Amazon attivo. Per l’esempio basta un account locale senza credenziali Ads. Gli altri membri possono leggere il risultato.
 4. Aprire **Automazioni Ads** nella barra laterale oppure `/ads-automation`. Scegliere l’account e poi **Esempio**. L’ambiente di prova e i dati importati hanno registri indipendenti.

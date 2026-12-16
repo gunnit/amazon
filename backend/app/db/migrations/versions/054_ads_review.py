@@ -3,8 +3,8 @@ from alembic import op
 import sqlalchemy as sa
 from sqlalchemy.dialects.postgresql import JSONB
 
-revision = "053_ads_review"
-down_revision = "052_vendor_insights"
+revision = "054_ads_review"
+down_revision = "053_history_evidence"
 branch_labels = None
 depends_on = None
 
