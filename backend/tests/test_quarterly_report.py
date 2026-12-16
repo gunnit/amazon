@@ -108,7 +108,7 @@ def _install(monkeypatch, *, accounts=None, scope_asins=None, daily=None, asin_s
     async def fake_anomalies(db, account_ids, asins):
         return dict(anomalies or {})
 
-    async def fake_terms(db, account_ids, asins, per_account):
+    async def fake_terms(db, account_ids, asins, per_account, start, end):
         record("terms", (account_ids, asins, per_account))
         return list(terms or [])
 
@@ -174,6 +174,40 @@ def _metric(key, value, previous=None, last_year=None, unit="EUR", provenance="a
 def test_quarter_bounds_q1_and_q4():
     assert quarter_bounds(2026, 1) == (date(2026, 1, 1), date(2026, 3, 31))
     assert quarter_bounds(2026, 4) == (date(2026, 10, 1), date(2026, 12, 31))
+
+
+@pytest.mark.asyncio
+async def test_populated_custom_download_matches_scheduled_slide_contents(monkeypatch):
+    from app.services.scheduled_report_service import ScheduledReportArtifactService
+
+    start, end = date(2026, 10, 1), date(2026, 10, 31)
+    sample = _full_data()
+    scope = QuarterScope(ORG, [ACC], 2026, 4, brand="Test", category="Grocery",
+                         asins=["B0TEST0001"], competitor_asins=["B0TEST0200"], start_date=start, end_date=end)
+    assert qdata.report_periods(scope)["previous"][1] == (date(2026, 9, 1), date(2026, 9, 30))
+    sample.scope = scope
+    sample.monthly = qdata._monthly(start, [_day(start, 12000, 900)], [], end)
+    sample.search_terms[0].update(week_start=date(2026, 10, 4), week_end=date(2026, 10, 10))
+    sample.accounts = [{"country": "IT", "id": ACC, "name": "Demo"}]
+
+    async def load(db, received):
+        assert received == scope
+        return sample
+
+    monkeypatch.setattr(qservice, "collect_quarter_data", load)
+    manual = await qservice.generate_quarterly_deck(None, scope)
+    schedule = SimpleNamespace(organization_id=ORG, account_ids=[str(ACC)], report_types=["quarterly_review"],
+                               parameters={"brand": scope.brand, "category": scope.category, "asins": scope.asins,
+                                           "competitor_asins": scope.competitor_asins, "language": "it"})
+    recurring, name, _ = await ScheduledReportArtifactService(None).build_artifact(
+        schedule, SimpleNamespace(period_start=start, period_end=end))
+    assert name == "report-2026-10-01-2026-10-31.pptx"
+    texts = [_slide_text(slide) for slide in Presentation(io.BytesIO(manual)).slides]
+    assert texts == [_slide_text(slide) for slide in Presentation(io.BytesIO(recurring)).slides]
+    assert "01/10/26" in texts[0] and "31/10/26" in texts[0] and "Q4" not in texts[0]
+    assert all(term in texts[1] for term in ("ACoS", "TACoS", "ROAS", "€ 1.500"))
+    assert "Cosa emerge" in texts[2] and "Prodotto 1" in texts[2]
+    assert "Spazio di lavoro" in texts[-1] and "€ 12.000" in texts[-1]
     assert quarter_bounds(2024, 3) == (date(2024, 7, 1), date(2024, 9, 30))
     with pytest.raises(ValueError):
         quarter_bounds(2026, 5)
@@ -280,7 +314,8 @@ async def test_source_coverage_requires_each_marketplace_and_selects_the_matchin
         for ddl in [
             "CREATE TABLE amazon_accounts (id TEXT, advertising_profile_id TEXT, account_type TEXT DEFAULT 'SELLER')",
             "CREATE TABLE advertising_report_requests (id TEXT,account_id TEXT,profile_id TEXT,report_type TEXT,start_date DATE,end_date DATE,status TEXT,requested_at TEXT)",
-            "CREATE TABLE sales_data (account_id TEXT, date TEXT, asin TEXT, shipped_revenue REAL, shipped_units INT)",
+            "CREATE TABLE sales_data (account_id TEXT, date TEXT, asin TEXT, shipped_revenue REAL, shipped_units INT, "
+            "asin_report_at TEXT, asin_revision_at TEXT)",
             "CREATE TABLE advertising_metrics (campaign_id TEXT, date TEXT, impressions INT, "
             "clicks INT, cost REAL, attributed_sales_7d REAL)",
             "CREATE TABLE advertising_campaigns (id TEXT, account_id TEXT, campaign_type TEXT)",
@@ -309,6 +344,9 @@ async def test_source_coverage_requires_each_marketplace_and_selects_the_matchin
         # Account totals and campaign rows do not establish per-product coverage.
         connection.exec_driver_sql("INSERT INTO sales_data (account_id,date,asin) VALUES (?, ?, ?)", (first.hex, start.isoformat(), "ASIN-1"))
         connection.exec_driver_sql("INSERT INTO sales_data (account_id,date,asin) VALUES (?, ?, ?)", (first.hex, start.isoformat(), "ASIN-2"))
+        assert await qdata.fetch_report_coverage(db, [first, second], start, end, by_asin=True) == qdata.ReportCoverage(4, 0, "none")
+        connection.exec_driver_sql("UPDATE sales_data SET asin_report_at='2026-11-03' WHERE account_id=? AND date=? AND asin=?",
+                                   (first.hex, start.isoformat(), qdata.DAILY_TOTAL_ASIN))
         assert await qdata.fetch_report_coverage(db, [first, second], start, end, by_asin=True) == qdata.ReportCoverage(4, 1, "none")
 
 
@@ -476,7 +514,7 @@ async def test_search_terms_and_competitors_are_shaped(monkeypatch):
         ],
     )
 
-    data = await collect_quarter_data(None, QuarterScope(ORG, [ACC, acc_de], 2026, 3))
+    data = await collect_quarter_data(None, QuarterScope(ORG, [ACC, acc_de], 2026, 3, competitor_asins=["B0TEST0200"]))
 
     assert calls["terms"] == [([ACC, acc_de], None, 10)]
     german, term = data.search_terms  # merged and grouped by country
@@ -874,12 +912,13 @@ def test_deck_is_valid_pptx_with_expected_slide_count():
     assert any("Dati pubblicitari non disponibili per Q3 2025" in text for text in texts)
 
 
-def test_empty_deck_in_english_still_has_every_section():
+def test_empty_deck_in_english_omits_unsubstantiated_competitors_search_and_actions():
     deck = build_quarterly_deck(_quarter_data(language="en"), [])
     prs = Presentation(io.BytesIO(deck))
     texts = "\n".join(_slide_text(slide) for slide in prs.slides)
 
-    assert len(prs.slides) >= 8
+    assert len(prs.slides) == 6
+    assert "Tracked competitors" not in texts and "Insights and actions" not in texts
     assert "Key indicators" in texts
     assert "No data available" in texts
 
@@ -993,6 +1032,7 @@ async def test_collect_quarter_data_against_postgres(pg):
     pg.add_all([
         Product(account_id=acc, asin="B0TEST0001", title="Uno", brand="TESTBRAND", category="Cucina"),
         Product(account_id=acc, asin="B0TEST0002", title="Due", brand="OTHERBRAND", category="Cucina"),
+        Product(account_id=german.id, asin="B0TEST0001", title="Eins", brand="TESTBRAND", category="Cucina"),
     ])
 
     def sale(day, asin, ordered, shipped=None, units=1):
@@ -1031,22 +1071,23 @@ async def test_collect_quarter_data_against_postgres(pg):
         CatalogAnomaly(account_id=acc, asin="B0TEST0001", kind="content_changed", field="title"),
         CatalogAnomaly(account_id=acc, asin="B0TEST0002", kind="content_changed", field="title",
                        status="resolved", resolved_at=datetime(2026, 11, 2, tzinfo=timezone.utc)),
-        BrandSearchTerm(account_id=acc, week_start=date(2026, 11, 8), week_end=date(2026, 11, 14),
+        BrandSearchTerm(account_id=acc, week_start=date(2026, 9, 6), week_end=date(2026, 9, 12),
                         search_term="pentola test", search_frequency_rank=50,
-                        top_clicked=[{"rank": 1, "asin": "B0TEST0001", "click_share": 0.25}],
+                        top_clicked=[{"rank": 1, "asin": "B0TEST0001", "click_share": 0.25},
+                                     {"rank": 2, "asin": "B0TEST0300", "click_share": 0.15}],
                         contains_account_asin=True),
-        BrandSearchTerm(account_id=acc, week_start=date(2026, 11, 8), week_end=date(2026, 11, 14),
+        BrandSearchTerm(account_id=acc, week_start=date(2026, 9, 6), week_end=date(2026, 9, 12),
                         search_term="altro termine", search_frequency_rank=80,
                         top_clicked=[{"rank": 1, "asin": "B0TEST0002", "click_share": 0.4}],
                         contains_account_asin=True),
-        BrandSearchTerm(account_id=acc, week_start=date(2026, 11, 8), week_end=date(2026, 11, 14),
+        BrandSearchTerm(account_id=acc, week_start=date(2026, 9, 6), week_end=date(2026, 9, 12),
                         search_term="senza clic", search_frequency_rank=90,
                         top_clicked=None, contains_account_asin=True),
         BrandSearchTerm(account_id=acc, week_start=date(2026, 11, 1), week_end=date(2026, 11, 7),
                         search_term="old week", search_frequency_rank=1,
                         top_clicked=[], contains_account_asin=True),
         # The German account's latest week is older than the Italian one: still its own latest.
-        BrandSearchTerm(account_id=german.id, week_start=date(2026, 10, 25), week_end=date(2026, 10, 31),
+        BrandSearchTerm(account_id=german.id, week_start=date(2026, 8, 23), week_end=date(2026, 8, 29),
                         search_term="testbegriff", search_frequency_rank=5,
                         top_clicked=[{"rank": 1, "asin": "B0TEST0001", "click_share": 0.1}],
                         contains_account_asin=True),
@@ -1077,10 +1118,10 @@ async def test_collect_quarter_data_against_postgres(pg):
     assert whole.catalogue["states"] == {"green": 1, "yellow": 1, "red": 0, "grey": 0}
     assert whole.catalogue["open_anomalies"] == {"content_changed": 1}
     assert [(term["country"], term["term"]) for term in whole.search_terms] == [
-        ("DE", "testbegriff"), ("IT", "pentola test"), ("IT", "altro termine"), ("IT", "senza clic"),
+        ("DE", "testbegriff"), ("IT", "pentola test"), ("IT", "altro termine"),
     ]
     assert whole.search_terms[1]["own_click_share"] == pytest.approx(0.25)
-    one_each = await qdata.fetch_search_terms(pg, [acc, german.id], None, 1)
+    one_each = await qdata.fetch_search_terms(pg, [acc, german.id], None, 1, Q3_2026, date(2026, 9, 30))
     assert sorted(row.search_term for row in one_each) == ["pentola test", "testbegriff"]
     assert whole.competitors[0]["price_change_pct"] == pytest.approx(20.0)
 

@@ -24,8 +24,10 @@ from openpyxl import Workbook, load_workbook
 from openpyxl.cell import WriteOnlyCell
 from openpyxl.styles import Alignment, Font
 from openpyxl.utils import get_column_letter
+from openpyxl.worksheet.datavalidation import DataValidation
 
 from app.models.product import Product
+from app.services.catalog_monitor.new_items import ListingDefinition
 from app.services.catalog_monitor.changes import ChangeItem, patches_from_content, text_value
 from app.services.catalog_monitor.content import (
     VOLATILE_ATTRIBUTES,
@@ -475,9 +477,13 @@ class NewItemRow:
 
 def parse_new_items(file_bytes: bytes, filename: str) -> list[NewItemRow]:
     """New items: ``sku``, ``product_type``, then attribute columns (dotted names nest)."""
-    _, table = _read_table(file_bytes, filename)
+    headers, table = _read_table(file_bytes, filename)
+    names = [name for name in headers if name]
+    duplicate_columns = len(names) != len(set(names))
     items: list[NewItemRow] = []
     for number, cells in table:
+        if set(cells) == {"product_type"}:  # prefilled type on the empty first row
+            continue
         attributes: dict = {}
         for column, value in cells.items():
             if column in ("sku", "product_type"):
@@ -490,7 +496,11 @@ def parse_new_items(file_bytes: bytes, filename: str) -> list[NewItemRow]:
                     child = node[part] = {}
                 node = child
             node[leaf] = value
-        row = NewItemRow(number, cells.get("sku", ""), cells.get("product_type", ""), attributes)
+        row = NewItemRow(number, cells.get("sku", ""), cells.get("product_type", "").upper(), attributes)
+        if duplicate_columns:
+            row.errors.append("Nomi di colonne duplicati")
+        if any("." in key and key.split(".", 1)[0] in cells for key in cells):
+            row.errors.append("Colonne semplici e composte per lo stesso attributo")
         if not row.sku:
             row.errors.append("sku mancante")
         if not row.product_type:
@@ -533,30 +543,52 @@ _NEW_ITEM_INSTRUCTIONS = [
     "2. sku e product_type sono obbligatori; l'SKU non deve esistere gia' nell'account (per le schede esistenti usate l'aggiornamento massivo).",
     "3. Gli attributi obbligatori del tipo prodotto sono elencati qui sotto: una riga senza uno di essi non viene creata.",
     "4. Per un attributo con piu' campi usate colonne con il punto, per esempio item_weight.value e item_weight.unit.",
-    "5. Ogni articolo viene validato da Amazon e approvato da un amministratore prima della creazione.",
+    "5. Consultate Campi per formati e valori. Amazon può richiedere altri dati in base alle risposte.",
+    "6. Caricate il file per la verifica e l'approvazione. Senza accesso API è disponibile solo il file manuale.",
     "",
 ]
 
 
 def build_new_item_template(
-    product_type: str, required: list[str], recommended: list[str]
+    product_type: str, required: list[str], recommended: list[str], definition: ListingDefinition | None = None,
 ) -> bytes:
     """Empty new-item sheet: sku, product_type, required attributes, then recommended ones.
 
     Names come from Amazon's product type definition: written as text, never formulas.
     """
     attributes = list(required) + [name for name in recommended if name not in required]
+    if definition:
+        attributes = list(definition.columns)
     wb = Workbook(write_only=True)
     ws = wb.create_sheet(NEW_ITEMS_SHEET)
     headers = ["sku", "product_type"] + attributes
     for index, header in enumerate(headers, start=1):
         ws.column_dimensions[get_column_letter(index)].width = max(16, min(len(header) + 4, 40))
     ws.freeze_panes = "A2"
-    ws.append([text_cell(ws, header, Font(bold=True)) for header in headers])
+    ws.append([text_cell(ws, header, Font(bold=True, color="A33811" if header in headers[:2]
+               or header.split(".")[0] in required else "16436B")) for header in headers])
+    if definition:
+        ws.append([None, text_cell(ws, product_type)])
+        fields = wb.create_sheet("Campi")
+        for letter, width in zip("ABCDEF", (44, 44, 28, 16, 65, 24)):
+            fields.column_dimensions[letter].width = width
+        fields.freeze_panes = "A2"
+        fields.append(["Colonna", "Descrizione", "Compilazione", "Tipo", "Valori ammessi", "Predefinito"])
+        for index, col in enumerate(definition.columns.values(), 3):
+            rule = ("Obbligatorio" if col.name.split(".")[0] in required else "Se usato l'attributo") if col.mandatory else "Facoltativo"
+            choices = " | ".join(col.choices)
+            fields.append([text_cell(fields, v) for v in (col.name, col.title, rule, col.kind, choices, col.default)])
+            inline = ",".join(col.choices)
+            if inline and len(inline) <= 250 and all('"' not in v and "," not in v for v in col.choices):
+                validation = DataValidation(type="list", formula1=f'"{inline}"', allow_blank=True, showErrorMessage=True)
+                letter = get_column_letter(index)
+                validation.add(f"{letter}2:{letter}10001")
+                ws.data_validations.append(validation)
     lines = list(_NEW_ITEM_INSTRUCTIONS)
     lines.append(f"Tipo prodotto: {product_type}")
     lines.append("Attributi obbligatori: " + (", ".join(required) or "nessuno"))
-    lines.append("Attributi consigliati: " + (", ".join(n for n in recommended if n not in required) or "nessuno"))
+    if not definition:
+        lines.append("Attributi consigliati: " + (", ".join(n for n in recommended if n not in required) or "nessuno"))
     _guide_sheet(wb, lines, {1: Font(bold=True, size=14)})
     buf = io.BytesIO()
     wb.save(buf)

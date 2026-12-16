@@ -93,6 +93,27 @@ def test_quarterly_endpoint_unknown_account_is_404():
     assert response.status_code == 404
 
 
+def test_custom_review_dates_and_filter_contract(monkeypatch):
+    async def generate(db, scope):
+        assert scope.start_date.isoformat() == "2026-10-01"
+        assert scope.end_date.isoformat() == "2026-12-16"
+        assert scope.competitor_asins == ["B0TEST0001"]
+        return b"deck"
+
+    monkeypatch.setattr(reports, "generate_quarterly_deck", generate)
+    client = _client(reports.router, "/reports", _FakeDb([ACC_1]))
+    filters = _body(start_date="2026-10-01", end_date="2026-12-16", competitor_asins=["B0TEST0001"])
+    response = client.post("/reports/quarterly", json=filters)
+    assert response.status_code == 200 and "report-2026-10-01-2026-12-16.pptx" in response.headers["content-disposition"]
+    for end_date in [None, "2026-08-01"]:
+        assert client.post("/reports/quarterly", json={**filters, "end_date": end_date}).status_code == 422
+    schedule = _schedule(frequency="monthly", format="pptx", recipients=[], account_ids=[ACC_1],
+                         parameters={"brand": "Test", "competitor_asins": ["B0TEST0001"]},
+                         schedule_config={"day_of_month": 1, "hour": 8, "minute": 0})
+    assert schedule.parameters.brand == "Test"
+    assert schedule.parameters.competitor_asins == ["B0TEST0001"]
+
+
 @pytest.mark.parametrize("presentation, suffix", [(False, ""), (True, "-presentation")])
 def test_quarterly_endpoint_returns_pptx_attachment(monkeypatch, presentation, suffix):
     seen = {}

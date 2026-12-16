@@ -4,8 +4,7 @@ Slides drawn with the brand-analysis deck primitives: cover, KPI table (value,
 change against the previous quarter and the same quarter last year, provenance
 tag; the subtitle flags a quarter still in progress), monthly trend, top and
 bottom ASINs, catalogue health, search terms (one slide per country),
-competitors (twelve per slide), insights and actions, data notes. At least nine
-slides: a section without data still gets its slide, with a "no data" card.
+competitors (twelve per slide), data notes, and actions supported by observations.
 Text is Italian by default, English on request; data.py and insights.py take
 their wording from ``COPY`` too.
 """
@@ -35,7 +34,7 @@ COPY: dict[str, dict[str, str]] = {
         "kpi_ad_sales": "Vendite da pubblicità",
         "kpi_roas": "ROAS",
         "kpi_acos": "ACoS",
-        "kpi_tacos": "TACOS",
+        "kpi_tacos": "TACoS",
         "kpi_return_rate": "Tasso di reso",
         # Data gaps
         "gap_no_products": "Nessun prodotto corrisponde al filtro brand/categoria/ASIN",
@@ -55,7 +54,7 @@ COPY: dict[str, dict[str, str]] = {
         "gap_catalogue_empty": "Nessuno stato del semaforo registrato per questo perimetro",
         "gap_search_terms_vendor": "Termini di ricerca Brand Analytics non disponibili per gli account vendor",
         "gap_search_terms_empty": "Nessun termine di ricerca Brand Analytics registrato",
-        "gap_competitors_empty": "Nessun concorrente monitorato nei paesi selezionati",
+        "gap_competitors_empty": "Nessun concorrente pertinente con osservazioni nel periodo",
         # Rule insights
         "ins_rev_down_prev_title": "Ricavi in calo rispetto al trimestre precedente",
         "ins_rev_up_prev_title": "Ricavi in crescita rispetto al trimestre precedente",
@@ -191,7 +190,7 @@ COPY: dict[str, dict[str, str]] = {
                         "ordinati; Seller Central: ordinati). Dato effettivo.",
         "source_ads": "Pubblicità: Amazon Ads, finestra di attribuzione Amazon per campagna e tipo di account. Dato effettivo.",
         "source_returns": "Resi: report resi Amazon. Dato effettivo.",
-        "source_terms": "Termini di ricerca: Brand Analytics, ultima settimana disponibile. "
+        "source_terms": "Termini di ricerca: Brand Analytics, ultima settimana completa disponibile nel periodo. "
                         "Dato effettivo.",
         "source_competitors": "Concorrenti: API Catalog e Pricing di Amazon. Dato effettivo.",
         "source_catalogue": "Semaforo e anomalie: scansione giornaliera del catalogo, ultimo stato.",
@@ -228,7 +227,7 @@ COPY: dict[str, dict[str, str]] = {
         "gap_catalogue_empty": "No listing traffic light recorded for this scope",
         "gap_search_terms_vendor": "Brand Analytics search terms are not available for vendor accounts",
         "gap_search_terms_empty": "No Brand Analytics search term recorded",
-        "gap_competitors_empty": "No tracked competitor in the selected countries",
+        "gap_competitors_empty": "No matching tracked competitor with observations in this period",
         "ins_rev_down_prev_title": "Revenue down on the previous quarter",
         "ins_rev_up_prev_title": "Revenue up on the previous quarter",
         "ins_rev_down_ly_title": "Revenue down on the same quarter last year",
@@ -359,7 +358,7 @@ COPY: dict[str, dict[str, str]] = {
                         "when shipped is missing; Seller Central: ordered). Actual.",
         "source_ads": "Advertising: Amazon Ads, campaign and account attribution windows. Actual.",
         "source_returns": "Returns: Amazon returns reports. Actual.",
-        "source_terms": "Search terms: Brand Analytics, latest available week. Actual.",
+        "source_terms": "Search terms from Brand Analytics, latest complete week in the period. Actual.",
         "source_competitors": "Competitors: Amazon Catalog and Pricing APIs. Actual.",
         "source_catalogue": "Traffic lights and anomalies: daily catalogue scan, latest state.",
         "source_estimates": "Estimates (forecasts, Helium 10) are tagged \"Estimate\".",
@@ -435,6 +434,19 @@ class _Context:
         return self.data.scope.language
 
     def t(self, key: str, **values) -> str:
+        if self.data.scope.start_date:
+            overrides = {
+                "cover_title": "Risultati Amazon" if self.language == "it" else "Amazon performance",
+                "presentation_title": "Risultati Amazon" if self.language == "it" else "Amazon performance",
+                "kpi_partial": "dati fino al {today}" if self.language == "it" else "through {today}",
+                "trend_title": "Andamento delle vendite" if self.language == "it" else "Sales trend",
+                "trend_subtitle": "Ricavi per intervallo, {quarter} e {last_year}" if self.language == "it"
+                                else "Revenue by interval, {quarter} and {last_year}",
+                "competitors_subtitle": "Prezzi e classifica nel periodo selezionato" if self.language == "it"
+                                        else "Prices and sales rank during the selected period",
+            }
+            if key in overrides:
+                return overrides[key].format(**values)
         return t(self.language, key, **values)
 
 
@@ -521,7 +533,7 @@ def _kpis(deck, ctx: _Context) -> None:
     note = ctx.t("kpi_note")
     if ctx.data.coverage_note:
         note += "\n" + ctx.data.coverage_note
-    if ctx.data.scope.presentation_mode and ctx.data.partial_ads_amounts is not None:
+    if ctx.data.partial_ads_amounts is not None:
         spend, sales = ctx.data.partial_ads_amounts
         note += "\n" + ctx.t("presentation_observed_ads", spend=ctx.fmt.currency(spend, 2),
                              sales=ctx.fmt.currency(sales, 2))
@@ -546,13 +558,16 @@ def _monthly_chart(labels: list[str], current: list[Optional[float]], last_year:
         bars = ax.bar([i + offset for i in range(len(labels))], heights, width=width,
                       color=DeckTheme.hex(color), label=name)
         for bar, value in zip(bars, heights):
-            if value > 0:
+            if value > 0 and len(labels) <= 6:
                 ax.text(bar.get_x() + bar.get_width() / 2, value + span * 0.02, value_fmt(value),
                         ha="center", va="bottom", fontsize=9,
                         color=DeckTheme.hex(DeckTheme.SUBTLE_INK))
     ax.set_xticks(range(len(labels)))
     ax.set_xticklabels(labels, fontsize=11, color=DeckTheme.hex(DeckTheme.INK))
-    ax.set_yticks([])
+    if len(labels) > 6:
+        ax.yaxis.set_major_formatter(lambda x, _: value_fmt(x))
+    else:
+        ax.set_yticks([])
     for spine in ("top", "right", "left"):
         ax.spines[spine].set_visible(False)
     ax.spines["bottom"].set_color(DeckTheme.hex(DeckTheme.HAIRLINE))
@@ -565,20 +580,50 @@ def _monthly_chart(labels: list[str], current: list[Optional[float]], last_year:
 
 
 def _trend(deck, ctx: _Context) -> None:
-    slide = _content_slide(deck, ctx.t("trend_title"),
-                           ctx.t("trend_subtitle", quarter=ctx.current, last_year=ctx.last_year))
+    from app.services.quarterly_report.data import relative_change
+    title = ctx.t("trend_title")
+    it = ctx.language == "it"
+    metrics = {m.key: m for m in ctx.data.kpis}
+    revenue = metrics.get("revenue")
+    if revenue and revenue.value is not None and not ctx.data.scope.presentation_mode:
+        delta = relative_change(revenue.value, revenue.previous)
+        if delta is not None and (not ctx.data.current_coverage or ctx.data.current_coverage.retail_complete):
+            title = (f"Ricavi {ctx.fmt.percent_signed(delta)} sul periodo precedente" if it else
+                     f"Revenue {ctx.fmt.percent_signed(delta)} vs. the previous period")
+        else:
+            title = ("Ricavi osservati nel periodo" if it else "Revenue observed in the period")
+    slide = _content_slide(deck, title, ctx.t("trend_subtitle", quarter=ctx.current, last_year=ctx.last_year))
     months = ctx.data.monthly
     if not any(m.get("revenue") or m.get("revenue_last_year") for m in months):
         _no_data(deck, slide, ctx)
         return
     names = MONTHS.get(ctx.language, MONTHS["it"])
     png = _monthly_chart(
-        [names[m["month"] - 1] for m in months],
+        [m.get("label") or names[m["month"] - 1] for m in months],
         [m.get("revenue") for m in months],
         [m.get("revenue_last_year") for m in months],
         ctx.current, ctx.last_year, ctx.fmt.currency,
     )
-    deck.picture(slide, png, DeckTheme.MARGIN + 0.3, _TOP, DeckTheme.content_w() - 0.6, 4.9)
+    if ctx.data.scope.presentation_mode:
+        deck.picture(slide, png, DeckTheme.MARGIN + 0.3, _TOP, DeckTheme.content_w() - 0.6, 4.9)
+        return
+    for pos, key in enumerate(("revenue", "units", "ad_spend")):
+        metric = metrics.get(key)
+        if metric and metric.value is not None:
+            x = DeckTheme.MARGIN + pos * 4.15
+            deck.text(slide, x, 1.65, 3.9, 0.27, ctx.t(f"kpi_{key}"), size=13, color=DeckTheme.MUTED)
+            deck.text(slide, x, 1.94, 3.9, 0.5, format_value(ctx.fmt, metric.unit, metric.value), size=24, bold=True)
+    products = ctx.data.top_asins[:2]
+    deck.picture(slide, png, DeckTheme.MARGIN, 2.67, 8.15 if products else 10.1, 3.65)
+    if products:
+        findings = []
+        for row in products:
+            product = truncate(row.get("title") or row["asin"], 41)
+            share = row["revenue"] / revenue.value if revenue and revenue.value else None
+            mix = f" · {ctx.fmt.fraction(share)}" if share is not None and 0 <= share <= 1 else ""
+            findings.append(f"{product} · {ctx.fmt.currency(row['revenue'])}{mix}")
+        deck.callout(slide, 8.9, 2.65, 4.0, 3.8, "Cosa emerge" if it else "Key products", findings,
+                     accent=DeckTheme.STEEL_BLUE)
 
 
 def _asins(deck, ctx: _Context) -> None:
@@ -663,13 +708,13 @@ def _search_terms(deck, ctx: _Context) -> None:
     if not terms:
         _no_data(deck, _content_slide(deck, ctx.t("terms_title")), ctx)
         return
-    by_country: dict[str, list[dict]] = {}
+    by_country: dict[tuple, list[dict]] = {}
     for term in terms:
-        by_country.setdefault(term.get("country") or EMPTY, []).append(term)
+        by_country.setdefault((term.get("country") or EMPTY, term.get("week_start")), []).append(term)
     fmt = ctx.fmt
     headers = ["#", ctx.t("col_term"), ctx.t("col_rank"), ctx.t("col_top_asin"),
                ctx.t("col_top_share"), ctx.t("col_own_share")]
-    for country, rows in by_country.items():
+    for (country, _), rows in by_country.items():
         subtitle = ctx.t("terms_subtitle", country=country, start=_day(rows[0].get("week_start")),
                          end=_day(rows[0].get("week_end")))
         numbered = list(enumerate(rows, start=1))
@@ -695,7 +740,8 @@ def _competitors(deck, ctx: _Context) -> None:
     for chunk in _chunks(competitors):
         rows = []
         for comp in chunk:
-            name = " · ".join(part for part in (comp.get("brand"), comp.get("title")) if part)
+            brand, product = (comp.get("brand") or "").strip(), (comp.get("title") or "").strip()
+            name = product if product.casefold().startswith(brand.casefold()) else " · ".join(filter(None, (brand, product)))
             bsr_change = comp.get("bsr_change")
             rows.append([
                 comp["asin"], truncate(name, 34), comp.get("marketplace") or EMPTY,
@@ -709,28 +755,60 @@ def _competitors(deck, ctx: _Context) -> None:
 
 
 def _insights(deck, ctx: _Context) -> None:
-    insights = ctx.insights[:MAX_INSIGHTS]  # rule_insights and build_insights never return more
-    ai = any(insight.source == "ai" for insight in insights)
-    slide = _content_slide(deck, ctx.t("insights_title"),
-                           ctx.t("insights_subtitle_ai" if ai else "insights_subtitle_rules"))
-    if not insights:
-        _no_data(deck, slide, ctx)
+    """Close with up to three measurable findings, each paired with an action."""
+    from app.services.quarterly_report.insights import Insight
+
+    it = ctx.language == "it"
+    items = [item for item in ctx.insights if any(ch.isdigit() for ch in item.body)]
+    metrics = {m.key: m for m in ctx.data.kpis}
+    spend, roas = metrics.get("ad_spend"), metrics.get("roas")
+    if spend and spend.value and roas and roas.value is not None:
+        items.append(Insight(
+            "Efficienza pubblicitaria" if it else "Advertising efficiency",
+            f"{ctx.fmt.currency(spend.value)} · ROAS {ctx.fmt.number(roas.value, 2)}×",
+            "Verifica le parole chiave con spesa e zero ordini prima di modificare le offerte." if it else
+            "Review keywords with spend and no orders before adjusting bids.", "rules"))
+    if ctx.data.top_asins:
+        top = ctx.data.top_asins[0]
+        name = truncate(top.get("title") or top["asin"], 44)
+        items.append(Insight(
+            "Prodotto con più ricavi" if it else "Highest revenue product",
+            f"{name} · {top['asin']} · {ctx.fmt.currency(top['revenue'])}",
+            "Controlla disponibilità, prezzo e immagini della scheda prima della prossima promozione." if it else
+            "Check listing availability, price and images ahead of the next promotion.", "rules"))
+    total = ctx.data.catalogue.get("total", 0)
+    if total:
+        green = ctx.data.catalogue.get("states", {}).get("green", 0)
+        items.append(Insight(
+            "Qualità delle schede" if it else "Listing quality",
+            f"{green} schede su {total} con semaforo verde." if it else f"{green} green listings out of {total}.",
+            "Controlla le regole obbligatorie e ripeti la scansione dopo gli aggiornamenti." if it else
+            "Review mandatory listing rules and rescan after updating content.", "rules"))
+    coverage = ctx.data.current_coverage
+    if coverage and not coverage.retail_complete:
+        items.insert(0, Insight(
+            "Copertura delle vendite" if it else "Sales coverage",
+            ctx.data.coverage_note or f"{coverage.retail_days} / {coverage.required_days}",
+            "Recupera i giorni mancanti e riconcilia gli importi prima di confrontare le vendite." if it else
+            "Retrieve missing report days and reconcile sales before comparing periods.", "rules"))
+    if not items:
         return
-    gap, per_row = 0.3, 3
-    card_w = (DeckTheme.content_w() - gap * (per_row - 1)) / per_row
-    card_h = 2.6
-    for idx, insight in enumerate(insights):
-        row, col = divmod(idx, per_row)
-        x, y = DeckTheme.MARGIN + col * (card_w + gap), 1.6 + row * (card_h + 0.2)
-        # Like DeckBuilder.callout, with room for a two-line title.
-        deck.rect(slide, x, y + 0.07, card_w, card_h - 0.07, DeckTheme.SURFACE, line=DeckTheme.HAIRLINE)
-        deck.rect(slide, x, y, card_w, 0.07, DeckTheme.accent(idx))
-        deck.text(slide, x + 0.25, y + 0.2, card_w - 0.5, 0.5, truncate(insight.title, 72),
-                  size=DeckTheme.TYPE["body"], bold=True, color=DeckTheme.INK)
-        deck.bullets(slide, x + 0.25, y + 0.9, card_w - 0.5, card_h - 1.05,
-                     [truncate(insight.body, 300),
-                      f"{ctx.t('action_prefix')}: {truncate(insight.action, 170)}"],
-                     size=DeckTheme.TYPE["caption"] + 1)
+    slide = _content_slide(deck, "Spazio di lavoro" if it else ctx.t("insights_title"),
+                           "Cosa emerge e quale verifica fare per prima" if it else "Findings and next steps")
+    for idx, item in enumerate(items[:3]):
+        y = 1.65 + idx * 1.75
+        deck.rect(slide, DeckTheme.MARGIN, y, DeckTheme.content_w(), 1.55, DeckTheme.SURFACE)
+        deck.rect(slide, DeckTheme.MARGIN, y, 0.07, 1.55, DeckTheme.accent(idx))
+        deck.text(slide, 0.7, y + 0.12, 6.35, 0.35, truncate(item.title, 64), size=14, bold=True)
+        body = item.body
+        if len(body) > 172 and "; " in body:
+            body = body.split("; ", 1)[0].rstrip(".") + "."
+        if len(body) > 172:
+            body = body[:171].rsplit(" ", 1)[0].rstrip(",.") + "…"
+        deck.text(slide, 0.7, y + 0.53, 6.3, 0.92, body, size=12, color=DeckTheme.SUBTLE_INK)
+        deck.text(slide, 7.3, y + 0.12, 5.3, 0.33, ctx.t("action_prefix"), size=13, bold=True,
+                  color=DeckTheme.BRAND_PRIMARY)
+        deck.text(slide, 7.3, y + 0.53, 5.3, 0.92, truncate(item.action, 148), size=12)
 
 
 def _notes(deck, ctx: _Context) -> None:
@@ -744,12 +822,12 @@ def _notes(deck, ctx: _Context) -> None:
                  ctx.t("sources_heading"), sources, accent=DeckTheme.STEEL_BLUE)
 
 
-_SLIDES = (_cover, _kpis, _trend, _asins, _catalogue, _search_terms, _competitors, _insights, _notes)
+_SLIDES = (_cover, _kpis, _trend, _asins, _catalogue, _search_terms, _competitors, _notes, _insights)
 
 
 def build_quarterly_deck(data: "QuarterData", insights: list["Insight"]) -> bytes:
     """The quarterly review as PPTX bytes."""
-    from app.services.quarterly_report.data import presentation_figures, previous_quarter, quarter_bounds, quarter_label
+    from app.services.quarterly_report.data import presentation_figures, report_periods
 
     slides = _SLIDES
     presentation_filtered = data.scope.presentation_mode and data.scope.filtered
@@ -758,18 +836,39 @@ def build_quarterly_deck(data: "QuarterData", insights: list["Insight"]) -> byte
         insights = []
         slides = (_cover, _kpis, _trend, _catalogue)
     scope = data.scope
-    prev_year, prev_q = previous_quarter(scope.year, scope.quarter)
+    periods = report_periods(scope)
     ctx = _Context(
         data=data,
         insights=list(insights),
         fmt=Formatter(scope.language, data.currency_code),
-        current=quarter_label(scope.year, scope.quarter),
-        previous=quarter_label(prev_year, prev_q),
-        last_year=quarter_label(scope.year - 1, scope.quarter),
-        in_progress=quarter_bounds(scope.year, scope.quarter)[1] >= date.today(),
+        current=periods["current"][0],
+        previous=periods["previous"][0],
+        last_year=periods["last_year"][0],
+        in_progress=periods["current"][1][1] >= date.today(),
         presentation_filtered=presentation_filtered,
     )
-    deck = DeckBuilder(brand=" · ".join(part for part in (scope.brand, ctx.current) if part))
+    deck = DeckBuilder(brand=truncate(" · ".join(part for part in (scope.brand, ctx.current) if part), 42))
+    start, end = periods["current"][1]
+    dates = f"{_day(start)} – {_day(min(end, date.today()))}"
+    sources = {
+        _trend: "Amazon Seller / Vendor Central", _asins: "Amazon Seller / Vendor Central",
+        _catalogue: f"Catalog · {_day(data.catalogue.get('as_of'))}", _search_terms: "Amazon Brand Analytics",
+        _competitors: "Amazon Catalog & Pricing",
+    }
     for render in slides:
+        if (render == _competitors and not data.competitors) or (render == _search_terms and not data.search_terms):
+            continue
+        previous_count = len(deck.prs.slides)
         render(deck, ctx)
+        if render == _cover:
+            continue
+        source = sources.get(render, "Amazon Seller / Vendor Central · Amazon Ads")
+        method = ("Dati osservati" if ctx.language == "it" else "Reported data")
+        if render == _insights:
+            method = "Indicazioni operative sui dati osservati" if ctx.language == "it" else "Actions based on observations"
+        elif render == _kpis and any(m.provenance == "estimated" for m in data.kpis):
+            method = "Dati osservati e stime indicate" if ctx.language == "it" else "Reported data and labelled estimates"
+        for index in range(previous_count, len(deck.prs.slides)):
+            deck.text(deck.prs.slides[index], DeckTheme.MARGIN, 7.04, 11.6, 0.23,
+                      f"{source}   ·   {dates}   ·   {method}", size=10, color=DeckTheme.MUTED)
     return deck.to_bytes()

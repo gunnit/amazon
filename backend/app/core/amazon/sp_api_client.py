@@ -2527,6 +2527,14 @@ class SPAPIClient:
         return items
 
     @with_throttle_retry(max_retries=3, base_delay=2.0)
+    def search_product_types(self, query: str, locale: str) -> list[dict]:
+        """Localized product types available in this marketplace."""
+        response = self._product_type_definitions_api().search_definitions_product_types(
+            marketplaceIds=[self.marketplace.marketplace_id], keywords=query, locale=locale,
+        )
+        return (response.payload or {}).get("productTypes") or []
+
+    @with_throttle_retry(max_retries=3, base_delay=2.0)
     def get_product_type_definition(
         self, product_type: str, seller_id: Optional[str] = None, locale: str = "it_IT"
     ) -> Dict[str, Any]:

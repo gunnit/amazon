@@ -1030,6 +1030,10 @@ def _upload(client, data, name="catalogo.xlsx", mode="update", **extra):
 
 
 def _bulk_fakes(monkeypatch, products, contents):
+    async def _reserved(db, account_id, skus):
+        return set()
+
+    monkeypatch.setattr(api, "_reserved_skus", _reserved)
     async def _products_of(db, account_id):
         return products
 
@@ -1199,10 +1203,86 @@ def test_export_reads_live_content_a_chunk_at_a_time(monkeypatch, bulk_account):
 
 
 def _ptd(monkeypatch, required):
-    async def _required(db, account, product_type):
-        return required
+    from app.services.catalog_monitor.new_items import listing_definition
 
-    monkeypatch.setattr(api, "_product_type_required", _required)
+    async def _required(db, account, product_type):
+        if required is None:
+            return None
+        return listing_definition({"required": required, "properties": {
+            "brand": {}, "item_name": {}, "color": {},
+            "item_weight": {"items": {"properties": {"value": {}, "unit": {}, "marketplace_id": {}}}},
+        }})
+
+    monkeypatch.setattr(api, "_listing_definition", _required)
+
+
+def test_localized_product_type_search_excel_and_reupload(monkeypatch, bulk_account):
+    from app.services.catalog_monitor.new_items import listing_definition
+    _bulk_fakes(monkeypatch, [], {})
+
+    class Client:
+        def search_product_types(self, query, locale):
+            assert locale == "it_IT"
+            if query != "pasta":
+                return []
+            return [
+                {"name": "PASTA_MAKER", "displayName": "Macchina per la pasta"},
+                {"name": "GROCERY", "displayName": "Alimentari", "marketplaceIds": ["OTHER"]},
+                {"name": "PASTA", "displayName": "Pasta", "marketplaceIds": [MP]},
+            ]
+
+    async def organization(*args):
+        return ORG
+
+    async def definition(db, account, code):
+        assert account is bulk_account and code == "PASTA"
+        return listing_definition({"required": ["item_name", "item_weight"], "properties": {
+            "item_name": {"items": {"properties": {"value": {}, "language_tag": {}, "marketplace_id": {}}}},
+            "item_weight": {"items": {"required": ["value", "unit"], "properties": {
+                "value": {"type": "number"}, "unit": {"enum": ["grams", "kilograms"]}, "marketplace_id": {},
+            }}},
+            "ingredients": {},
+        }})
+
+    monkeypatch.setattr(api, "load_organization", organization)
+    monkeypatch.setattr(api, "default_client_factory", lambda *args: Client())
+    monkeypatch.setattr(api, "_listing_definition", definition)
+    client, _ = _client()
+    base = "/catalog-monitor/new-items/"
+    params = {"account_id": str(ACCOUNT_ID)}
+    for query in ("pasta", "pasta senza glutine"):
+        response = client.get(base + "product-types", params={**params, "query": query})
+        assert response.json() == [{"code": "PASTA", "label": "Pasta"}]
+    template = client.get(base + "template", params={**params, "product_type": "PASTA"})
+    book = load_workbook(io.BytesIO(template.content))
+    sheet = book["Nuovi articoli"]
+    assert [cell.value for cell in sheet[1]] == [
+        "sku", "product_type", "item_name", "item_weight.value", "item_weight.unit", "ingredients"
+    ]
+    assert sheet["B2"].value == "PASTA" and sheet.data_validations.count == 1
+    sheet["A2"], sheet["C2"], sheet["D2"], sheet["E2"] = "SKU1", "Fusilli", 250, "grams"
+    sheet.append(["SKU1", "PASTA", "Fusilli", 250, "grams"])
+    sheet.append(["SKU2", "PASTA", "Penne", "0,5", "kg"])
+    sheet.append(["SKU3", "PASTA", "Spaghetti", 500])
+
+    def upload():
+        file = io.BytesIO()
+        book.save(file)
+        return client.post(base + "upload", data=params, files={"file": ("pasta.xlsx", file.getvalue(), XLSX)}).json()
+
+    result = upload()
+    assert result["changes"] == 1 and [e["row"] for e in result["row_errors"]] == [3, 4, 5]
+    assert _BatchSvc.created[0].attributes["item_weight"] == [{"value": 250, "unit": "grams", "marketplace_id": MP}]
+
+    async def reserved(*args):
+        return {"SKU1"}
+
+    monkeypatch.setattr(api, "_reserved_skus", reserved)
+    sheet["E4"], sheet["E5"] = "kilograms", "grams"
+    sheet.delete_rows(3)
+    result = upload()
+    assert result["changes"] == 2 and "approvazione" in result["row_errors"][0]["message"]
+    assert _BatchSvc.created[0].attributes["item_weight"][0]["value"] == 0.5
 
 
 def test_new_item_template_has_sku_type_required_then_recommended(monkeypatch, bulk_account):

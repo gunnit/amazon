@@ -29,8 +29,7 @@ from app.services.quarterly_report.data import (
     Metric,
     QuarterData,
     point_change,
-    previous_quarter,
-    quarter_label,
+    report_periods,
     relative_change,
 )
 from app.services.quarterly_report.deck import (
@@ -78,11 +77,7 @@ class _Rules:
         self.data = data
         self.lang = scope.language
         self.fmt = Formatter(self.lang, data.currency_code)
-        self.labels = {
-            "current": quarter_label(scope.year, scope.quarter),
-            "previous": quarter_label(*previous_quarter(scope.year, scope.quarter)),
-            "last_year": quarter_label(scope.year - 1, scope.quarter),
-        }
+        self.labels = {key: pair[0] for key, pair in report_periods(scope).items()}
         ad_spend = self.metric("ad_spend")
         self.has_ads = ad_spend is not None and ad_spend.value is not None
 
@@ -90,7 +85,10 @@ class _Rules:
         return next((m for m in self.data.kpis if m.key == key), None)
 
     def t(self, key: str, **values) -> str:
-        return t(self.lang, key, **values)
+        value = t(self.lang, key, **values)
+        if self.data.scope.start_date:
+            return value.replace("trimestre", "periodo").replace("Trimestre", "Periodo").replace("quarter", "period")
+        return value
 
     def insight(self, title_key: str, body: str, action_key: str) -> Insight:
         return Insight(self.t(title_key), body, self.t(action_key), "rules")
@@ -295,10 +293,11 @@ def _anthropic_client(api_key: str):
 
 def _prompt(data: QuarterData, rules: list[Insight]) -> str:
     scope = data.scope
+    labels = report_periods(scope)
     payload = {
-        "quarter": quarter_label(scope.year, scope.quarter),
-        "previous_quarter": quarter_label(*previous_quarter(scope.year, scope.quarter)),
-        "same_quarter_last_year": quarter_label(scope.year - 1, scope.quarter),
+        "quarter": labels["current"][0],
+        "previous_quarter": labels["previous"][0],
+        "same_quarter_last_year": labels["last_year"][0],
         "scope": {
             "countries": sorted({a.get("country") for a in data.accounts if a.get("country")}),
             "brand": scope.brand,
@@ -359,7 +358,7 @@ def _parse(text: str) -> list[Insight]:
 def build_insights(data: QuarterData) -> list[Insight]:
     rules = rule_insights(data)
     api_key = settings.ANTHROPIC_API_KEY
-    if not api_key:
+    if not api_key or data.scope.start_date:  # quarterly prompt assumes calendar quarters
         return rules
     try:
         message = _anthropic_client(api_key).messages.create(

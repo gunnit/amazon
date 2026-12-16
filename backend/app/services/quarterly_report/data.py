@@ -17,12 +17,13 @@ from __future__ import annotations
 
 import calendar
 from dataclasses import dataclass, field, replace
-from datetime import date
+from datetime import date, timedelta
 from typing import Any, Literal, Optional
 from uuid import UUID
 
-from sqlalchemy import Text, and_, bindparam, func, literal_column, select
-from sqlalchemy.dialects.postgresql import ARRAY, JSONB
+from dateutil.relativedelta import relativedelta
+from sqlalchemy import Text, and_, func, literal_column, select
+from sqlalchemy.dialects.postgresql import JSONB
 
 from app.core.amazon.sp_api_client import MARKETPLACE_MAP
 from app.models.advertising import AdvertisingCampaign, AdvertisingMetrics, AdvertisingMetricsByAsin
@@ -74,6 +75,9 @@ class QuarterScope:
     asins: Optional[list[str]] = None
     language: Literal["it", "en"] = "it"
     presentation_mode: bool = False
+    start_date: date | None = None
+    end_date: date | None = None
+    competitor_asins: list[str] | None = None
 
     @property
     def filtered(self) -> bool:
@@ -136,12 +140,12 @@ class ReportCoverage:
 
 def presentation_figures(data: QuarterData) -> QuarterData:
     """Project only figures and fixed labels after the original account and product filters ran."""
-    scope = replace(data.scope, account_ids=[], brand=None, category=None, asins=None)
+    scope = replace(data.scope, account_ids=[], brand=None, category=None, asins=None, competitor_asins=None)
     countries = {account.get("country") for account in data.accounts}
     known_countries = sorted(countries.intersection(MARKETPLACE_MAP.keys() | EURO_MARKETPLACES))
     coverage = data.current_coverage
     if coverage and coverage.required_days > 0 and coverage.ads in {"full", "partial", "none"}:
-        coverage_note = t(scope.language, "gap_report_coverage", quarter=quarter_label(scope.year, scope.quarter),
+        coverage_note = t(scope.language, "gap_report_coverage", quarter=report_periods(scope)["current"][0],
                           observed=int(coverage.retail_days), required=int(coverage.required_days),
                           ads=t(scope.language, f"coverage_{coverage.ads}"))
     else:
@@ -158,7 +162,7 @@ def presentation_figures(data: QuarterData) -> QuarterData:
         scope=scope,
         kpis=[metric for metric in data.kpis
               if (metric.key, metric.unit) in allowed_metrics and metric.provenance in {"actual", "estimated"}],
-        monthly=[{key: row.get(key) for key in ("month", "revenue", "revenue_last_year")}
+        monthly=[{key: row.get(key) for key in ("month", "revenue", "revenue_last_year", "label")}
                  for row in data.monthly],
         catalogue={
             "states": {state: int(states.get(state, 0)) for state in QUALITY_STATES},
@@ -191,6 +195,26 @@ def previous_quarter(year: int, quarter: int) -> tuple[int, int]:
 
 def quarter_label(year: int, quarter: int) -> str:
     return f"Q{quarter} {year}"
+
+
+def report_periods(scope: QuarterScope):
+    """Calendar quarters or explicit dates, with the preceding window and last year."""
+    if not scope.start_date or not scope.end_date:
+        prev_year, prev_q = previous_quarter(scope.year, scope.quarter)
+        return {
+            key: (quarter_label(year, q), quarter_bounds(year, q))
+            for key, year, q in (("current", scope.year, scope.quarter), ("previous", prev_year, prev_q),
+                                 ("last_year", scope.year - 1, scope.quarter))
+        }
+    start, end = scope.start_date, scope.end_date
+    prev_end = start - timedelta(days=1)
+    prev_start = prev_end - (end - start)
+    if start.day == 1 and end.day == calendar.monthrange(end.year, end.month)[1]:
+        months = (end.year - start.year) * 12 + end.month - start.month + 1
+        prev_start = start - relativedelta(months=months)
+    ranges = {"current": (start, end), "previous": (prev_start, prev_end),
+              "last_year": (start - relativedelta(years=1), end - relativedelta(years=1))}
+    return {key: (f"{a:%d/%m/%y} – {b:%d/%m/%y}", (a, b)) for key, (a, b) in ranges.items()}
 
 
 def ratio(numerator: Optional[float], denominator: Optional[float]) -> Optional[float]:
@@ -339,12 +363,12 @@ async def fetch_asin_sales(db, account_ids: list[UUID], start: date, end: date,
 
 
 async def fetch_campaign_ads(db, account_ids: list[UUID], start: date,
-                             end: date) -> Optional[tuple[float, float]]:
+                             end: date) -> Optional[tuple[float, Optional[float]]]:
     """(spend, ad sales at Amazon campaign attribution window) over all campaigns; None without any metric row."""
     query = (
         select(
             func.sum(AdvertisingMetrics.cost).label("spend"),
-            func.sum(console_sales(AdvertisingMetrics)).label("sales"),
+            complete_sum(console_sales(AdvertisingMetrics)).label("sales"),
             func.count().label("rows"),
         )
         .select_from(AdvertisingMetrics)
@@ -358,7 +382,7 @@ async def fetch_campaign_ads(db, account_ids: list[UUID], start: date,
     row = (await db.execute(query)).one()
     if not row.rows:
         return None
-    return float(row.spend or 0), float(row.sales or 0)
+    return float(row.spend or 0), _float(row.sales)
 
 
 async def fetch_report_coverage(db, account_ids: list[UUID], start: date, end: date,
@@ -434,7 +458,7 @@ async def fetch_open_anomalies(db, account_ids: list[UUID], asins: Optional[list
 
 
 async def fetch_search_terms(db, account_ids: list[UUID], asins: Optional[list[str]],
-                             per_account: int) -> list:
+                             per_account: int, start: date, end: date) -> list:
     """Each account's most searched Brand Analytics terms of its own latest week.
 
     With ``asins``, only terms whose top clicked ASINs include one of them.
@@ -443,7 +467,8 @@ async def fetch_search_terms(db, account_ids: list[UUID], asins: Optional[list[s
         return []
     latest = (
         select(BrandSearchTerm.account_id, func.max(BrandSearchTerm.week_start).label("week"))
-        .where(BrandSearchTerm.account_id.in_(account_ids))
+        .where(BrandSearchTerm.account_id.in_(account_ids),
+               BrandSearchTerm.week_start >= start, BrandSearchTerm.week_end <= end)
         .group_by(BrandSearchTerm.account_id)
         .subquery()
     )
@@ -464,14 +489,18 @@ async def fetch_search_terms(db, account_ids: list[UUID], asins: Optional[list[s
         latest,
         and_(BrandSearchTerm.account_id == latest.c.account_id, BrandSearchTerm.week_start == latest.c.week),
     )
+    # Rank only terms tied to the selected account's products. Global bestsellers
+    # in the same country are not evidence of demand for this brand.
+    own = select(Product.account_id, func.array_agg(Product.asin.cast(Text)).label("asins")).where(
+        Product.account_id.in_(account_ids))
     if asins is not None:
-        # Lax jsonpath: a NULL or non-array top_clicked simply matches nothing.
-        clicked_asins = func.jsonb_path_query_array(
-            BrandSearchTerm.top_clicked, literal_column("'$[*].asin'::jsonpath"), type_=JSONB
-        )
-        ranked = ranked.where(
-            clicked_asins.has_any(bindparam("scope_asins", list(asins), type_=ARRAY(Text)))
-        )
+        own = own.where(Product.asin.in_(asins))
+    own = own.group_by(Product.account_id).subquery()
+    clicked_asins = func.jsonb_path_query_array(
+        BrandSearchTerm.top_clicked, literal_column("'$[*].asin'::jsonpath"), type_=JSONB
+    )
+    ranked = ranked.join(own, own.c.account_id == BrandSearchTerm.account_id).where(
+        clicked_asins.has_any(own.c.asins))
     ranked = ranked.subquery()
     query = (
         select(ranked)
@@ -544,7 +573,20 @@ def _quality_state(components: Any) -> str:
     return state if state in QUALITY_STATES else "grey"
 
 
-def _monthly(start: date, current_rows: list, last_year_rows: list) -> list[dict]:
+def _monthly(start: date, current_rows: list, last_year_rows: list, end: date | None = None) -> list[dict]:
+    if end:
+        # Up to twelve equal calendar-day buckets for a readable chart across year boundaries.
+        days = (end - start).days + 1
+        step = (days + 11) // 12
+        series = []
+        for offset in range(0, days, step):
+            left = start + timedelta(days=offset)
+            right = min(end, left + timedelta(days=step - 1))
+            now = [r for r in current_rows if left <= r.day <= right]
+            older = [r for r in last_year_rows if left <= r.day + relativedelta(years=1) <= right]
+            series.append({"month": left.month, "label": left.strftime("%d/%m" if days < 366 else "%m/%y"),
+                           "revenue": _sales_totals(now)[0], "revenue_last_year": _sales_totals(older)[0]})
+        return series
     def by_month(rows):
         sums: dict[int, dict[str, float]] = {}
         for row in rows:
@@ -672,7 +714,10 @@ def _kpi_gaps(lang: str, label: str, totals: PeriodTotals, filtered: bool) -> li
     elif totals.ads_complete:
         if not totals.ad_spend:
             gaps.append(t(lang, "gap_roas_zero_spend"))
-        if not totals.ad_sales:
+        if totals.ad_sales is None:
+            gaps.append("Vendite attribuite non disponibili nel periodo" if lang == "it"
+                        else "Attributed sales unavailable for this period")
+        elif not totals.ad_sales:
             gaps.append(t(lang, "gap_acos_zero_sales"))
         if totals.retail_complete and totals.revenue is not None and not totals.revenue:
             gaps.append(t(lang, "gap_tacos_zero_revenue"))
@@ -687,13 +732,8 @@ async def collect_quarter_data(db, scope: QuarterScope) -> QuarterData:
     Raises ValueError for a quarter outside 1-4 or a scope without accounts.
     """
     lang = scope.language
-    start, end = quarter_bounds(scope.year, scope.quarter)
-    prev_year, prev_q = previous_quarter(scope.year, scope.quarter)
-    periods = {
-        "current": (quarter_label(scope.year, scope.quarter), (start, end)),
-        "previous": (quarter_label(prev_year, prev_q), quarter_bounds(prev_year, prev_q)),
-        "last_year": (quarter_label(scope.year - 1, scope.quarter), quarter_bounds(scope.year - 1, scope.quarter)),
-    }
+    periods = report_periods(scope)
+    start, end = periods["current"][1]
 
     accounts = await fetch_accounts(db, scope.organization_id, scope.account_ids)
     if not accounts:
@@ -774,15 +814,15 @@ async def collect_quarter_data(db, scope: QuarterScope) -> QuarterData:
         kpis = [replace(metric, unit=currency) if metric.unit == "EUR" else metric for metric in kpis]
     data = QuarterData(
         scope=scope, kpis=kpis, currency_code=currency,
-        monthly=_monthly(start, daily["current"], daily["last_year"]) if currency else [], catalogue=catalogue,
+        monthly=_monthly(start, daily["current"], daily["last_year"], scope.end_date) if currency else [], catalogue=catalogue,
         accounts=accounts, data_gaps=gaps, current_coverage=current_coverage, coverage_note=current_coverage_note,
         top_asins=[], bottom_asins=[], search_terms=[], competitors=[],
     )
+    current = totals["current"]
+    if (current_coverage and current_coverage.ads == "partial" and currency
+            and current.ad_spend is not None and current.ad_sales is not None):
+        data.partial_ads_amounts = (current.ad_spend, current.ad_sales)
     if scope.presentation_mode:
-        current = totals["current"]
-        if (current_coverage and current_coverage.ads == "partial" and currency
-                and current.ad_spend is not None and current.ad_sales is not None):
-            data.partial_ads_amounts = (current.ad_spend, current.ad_sales)
         return data
 
     prev_start, prev_end = periods["previous"][1]
@@ -793,25 +833,33 @@ async def collect_quarter_data(db, scope: QuarterScope) -> QuarterData:
         )
 
     search_terms: list[dict] = []
+    related = set()
     sellers = [a["id"] for a in accounts if a["type"] == "seller"]
     if any(a["type"] == "vendor" for a in accounts):
         gaps.append(t(lang, "gap_search_terms_vendor"))
     if sellers:
-        rows = await fetch_search_terms(db, sellers, scope_asins, SEARCH_TERMS_PER_ACCOUNT)
+        rows = await fetch_search_terms(db, sellers, scope_asins, SEARCH_TERMS_PER_ACCOUNT, start, min(end, date.today()))
         clicked = {e.get("asin") for r in rows for e in r.top_clicked or [] if isinstance(e, dict)}
-        own = await fetch_owned_asins(db, sellers, (clicked & set(scope_asins)) if scope_asins is not None else clicked - {None})
+        own = await fetch_owned_asins(db, sellers, clicked - {None})
         countries = {a["id"]: a["country"] for a in accounts}
-        search_terms = _shape_search_terms(rows, countries, own)
+        for row in rows:
+            products = own.get(row.account_id, set())
+            rivals = {entry.get("asin") for entry in row.top_clicked or [] if isinstance(entry, dict)} - products
+            related.update((countries[row.account_id], asin) for asin in rivals if asin)
+        selected = {acc: values.intersection(scope_asins) for acc, values in own.items()} if scope_asins is not None else own
+        search_terms = _shape_search_terms(rows, countries, selected)
         if not search_terms:
             gaps.append(t(lang, "gap_search_terms_empty"))
 
     competitor_rows = await fetch_competitors(
         db, scope.organization_id, sorted({a["country"] for a in accounts})
     )
-    competitors = _shape_competitors(
-        competitor_rows,
-        await fetch_competitor_history(db, [c.id for c in competitor_rows], start, end),
-    )
+    explicit = {value.strip().upper() for value in scope.competitor_asins or [] if value.strip()}
+    competitor_rows = [c for c in competitor_rows if (c.asin in explicit if explicit else
+                                                        (c.marketplace, c.asin) in related)]
+    history = await fetch_competitor_history(db, [c.id for c in competitor_rows], start, end)
+    observed = {row.competitor_id for row in history}
+    competitors = _shape_competitors([row for row in competitor_rows if row.id in observed], history)
     if not competitors:
         gaps.append(t(lang, "gap_competitors_empty"))
 

@@ -499,6 +499,9 @@ export const reportsApi = {
 
   generateQuarterlyReport: async (data: {
     account_ids: string[]
+    start_date?: string
+    end_date?: string
+    competitor_asins?: string[]
     year: number
     quarter: number
     brand?: string
@@ -512,8 +515,10 @@ export const reportsApi = {
       api.post('/reports/quarterly', data, { responseType: 'blob', timeout: LONG_TIMEOUT_MS })
     )
     const suffix = data.presentation_mode ? '-presentation' : ''
-    const filename = `report-trimestrale-${data.year}-Q${data.quarter}${suffix}.pptx`
-    if (data.presentation_mode) {
+    const filename = data.start_date && data.end_date
+      ? `report-${data.start_date}-${data.end_date}${suffix}.pptx`
+      : `report-trimestrale-${data.year}-Q${data.quarter}${suffix}.pptx`
+    if (data.presentation_mode || data.start_date) {
       // An older API can ignore the new flag and return the full identified report.
       const disposition = String(response.headers['content-disposition'] ?? '')
       const serverFilename = disposition.match(/(?:^|;)\s*filename="([^"]+)"/i)?.[1]

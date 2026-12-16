@@ -181,6 +181,14 @@ class FixtureClient:
             if self._asin_of(item) in wanted
         ]
 
+    def search_product_types(self, query: str, locale: str) -> list[dict]:
+        return [
+            {"name": file.stem, "displayName": file.stem.replace("_", " ").title(),
+             "marketplaceIds": [self.marketplace_id]}
+            for file in sorted((self.root / "product_types").glob("*.json"))
+            if query.casefold() in file.stem.replace("_", " ").casefold()
+        ]
+
     def get_product_type_definition(
         self, product_type: str, seller_id: Optional[str] = None, locale: str = "it_IT"
     ) -> dict:

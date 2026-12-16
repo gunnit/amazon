@@ -51,6 +51,16 @@ type ScheduleConfig = {
   minute: number
 }
 
+type DeckScope = {
+  account_ids: string[]
+  brand?: string
+  category?: string
+  asins?: string[]
+  competitor_asins?: string[]
+  presentation_mode?: boolean
+  language: 'en' | 'it'
+}
+
 type FormState = {
   name: string
   report_types: ScheduledReportType[]
@@ -60,7 +70,7 @@ type FormState = {
   account_ids: string[]
   recipientsText: string
   sendDeckByEmail: boolean
-  parameters: ScheduledReportParameters
+  parameters: ScheduledReportParameters & Partial<Omit<DeckScope, 'account_ids'>>
   schedule_config: ScheduleConfig
   is_enabled: boolean
 }
@@ -108,7 +118,7 @@ function buildFormFromSchedule(schedule: ScheduledReport): FormState {
     timezone: schedule.timezone,
     account_ids: schedule.account_ids,
     recipientsText: schedule.recipients.join(', '),
-    sendDeckByEmail: schedule.frequency === 'quarterly' && schedule.recipients.length > 0,
+    sendDeckByEmail: schedule.format === 'pptx' && schedule.recipients.length > 0,
     parameters: { ...DEFAULT_PARAMETERS, ...schedule.parameters },
     schedule_config: {
       weekday: typeof config.weekday === 'number' ? config.weekday : 0,
@@ -165,8 +175,9 @@ function deliveryBadgeVariant(status: string | null): BadgeVariant {
   return 'secondary'
 }
 
-export function ScheduledReportsPanel() {
+export function ScheduledReportsPanel({ deck }: { deck?: DeckScope }) {
   const { t, language } = useTranslation()
+  const it = language === 'it'
   const locale = language === 'it' ? 'it-IT' : 'en-US'
   const { toast } = useToast()
   const queryClient = useQueryClient()
@@ -179,7 +190,8 @@ export function ScheduledReportsPanel() {
   const [historySchedule, setHistorySchedule] = useState<ScheduledReport | null>(null)
   const [scheduleToDelete, setScheduleToDelete] = useState<ScheduledReport | null>(null)
   const [formState, setFormState] = useState<FormState>(() => buildDefaultForm(defaultTimezone))
-  const downloadOnly = formState.frequency === 'quarterly' && !formState.sendDeckByEmail
+  const isDeck = formState.format === 'pptx'
+  const downloadOnly = isDeck && !formState.sendDeckByEmail
 
   useEffect(() => {
     if (!dialogOpen) {
@@ -202,7 +214,7 @@ export function ScheduledReportsPanel() {
   const schedulerActive = emailStatusError ? undefined : emailStatus?.worker_available
   const warnings: string[] = []
   const usesEmail = dialogOpen ? !downloadOnly : schedules.length === 0 ||
-    schedules.some((schedule) => schedule.frequency !== 'quarterly' || schedule.recipients.length > 0)
+    schedules.some((schedule) => schedule.format !== 'pptx' || schedule.recipients.length > 0)
   if (usesEmail && emailStatus && (!emailStatus.email_configured || emailStatus.sender_verified !== true || emailStatus.email_issue)) {
     warnings.push(...emailIssueDescriptions(t, emailStatus, emailStatus.email_status_message, !emailStatus.email_configured))
   }
@@ -239,9 +251,13 @@ export function ScheduledReportsPanel() {
         timezone: formState.timezone,
         account_ids: formState.account_ids,
         recipients,
-        parameters: formState.frequency === 'quarterly'
-          ? { ...DEFAULT_PARAMETERS, language: formState.parameters.language }
-          : formState.parameters,
+        parameters: isDeck ? {
+          ...formState.parameters,
+          brand: formState.parameters.brand?.trim() || undefined,
+          category: formState.parameters.category?.trim() || undefined,
+          asins: formState.parameters.asins?.filter(Boolean),
+          competitor_asins: formState.parameters.competitor_asins?.filter(Boolean),
+        } : formState.parameters,
         schedule_config:
           formState.frequency === 'weekly'
             ? {
@@ -321,6 +337,17 @@ export function ScheduledReportsPanel() {
     setDialogOpen(true)
   }
 
+  const createDeck = () => {
+    if (!deck) return
+    const { account_ids, ...params } = deck
+    setEditingSchedule(null)
+    setFormState({
+      ...buildDefaultForm(defaultTimezone), account_ids, frequency: 'monthly', format: 'pptx',
+      report_types: ['quarterly_review'], parameters: { ...DEFAULT_PARAMETERS, ...params },
+    })
+    setDialogOpen(true)
+  }
+
   const openEditDialog = (schedule: ScheduledReport) => {
     setEditingSchedule(schedule)
     setFormState(buildFormFromSchedule(schedule))
@@ -329,20 +356,9 @@ export function ScheduledReportsPanel() {
 
   const setFrequency = (frequency: ScheduledReportFrequency) => {
     setFormState((current) => {
-      const wasQuarterly = current.frequency === 'quarterly'
-      // The quarterly review is a deck of its own: it replaces the operational report types.
-      const report_types: ScheduledReportType[] =
-        frequency === 'quarterly'
-          ? ['quarterly_review']
-          : wasQuarterly
-            ? ['sales', 'inventory']
-            : current.report_types
-      return {
-        ...current, frequency, report_types,
-        format: frequency === 'quarterly' ? 'pptx' : wasQuarterly ? 'excel' : current.format,
-        recipientsText: wasQuarterly && !current.sendDeckByEmail ? '' : current.recipientsText,
-        sendDeckByEmail: frequency === 'quarterly' && current.recipientsText.trim().length > 0,
-      }
+      if (frequency !== 'quarterly' || current.format === 'pptx') return { ...current, frequency }
+      return { ...current, frequency, format: 'pptx', report_types: ['quarterly_review'],
+        parameters: { ...DEFAULT_PARAMETERS, language: current.parameters.language }, sendDeckByEmail: false }
     })
   }
 
@@ -366,7 +382,10 @@ export function ScheduledReportsPanel() {
             <CardTitle>{t('scheduledReports.title')}</CardTitle>
             <CardDescription>{t('scheduledReports.subtitle')}</CardDescription>
           </div>
-          <Button onClick={openCreateDialog}>
+          {deck && <Button onClick={createDeck} disabled={!deck.account_ids.length}>
+            {it ? 'Programma questo PowerPoint' : 'Schedule this PowerPoint'}
+          </Button>}
+          <Button variant="outline" onClick={openCreateDialog}>
             <Plus className="mr-2 h-4 w-4" />
             {t('scheduledReports.new')}
           </Button>
@@ -406,7 +425,7 @@ export function ScheduledReportsPanel() {
                             : t('scheduledReports.notRunYet')}
                         </Badge>
                         <Badge variant="secondary">
-                          {schedule.frequency === 'quarterly' ? 'PPTX' : schedule.format.toUpperCase()}
+                          {schedule.format.toUpperCase()}
                         </Badge>
                         <Badge variant="secondary">{t(`scheduledReports.${schedule.frequency}`)}</Badge>
                       </div>
@@ -414,7 +433,7 @@ export function ScheduledReportsPanel() {
                         {schedule.report_types
                           .map((rt) => t(`googleSheets.dataType.${rt}`))
                           .join(', ')}{' '}
-                        · {schedule.frequency === 'quarterly' && schedule.recipients.length === 0
+                        · {schedule.format === 'pptx' && schedule.recipients.length === 0
                           ? t('scheduledReports.delivery.download_only')
                           : `${schedule.recipients.length} ${t('scheduledReports.recipients')}`}
                       </p>
@@ -535,7 +554,13 @@ export function ScheduledReportsPanel() {
                 <Select
                   value={formState.format}
                   onValueChange={(value: ScheduledReportFormat) =>
-                    setFormState((current) => ({ ...current, format: value }))
+                    setFormState((current) => ({
+                      ...current, format: value,
+                      report_types: value === 'pptx' ? ['quarterly_review'] : current.format === 'pptx' ? ['sales', 'inventory'] : current.report_types,
+                      parameters: value === 'pptx' || current.format === 'pptx'
+                        ? { ...DEFAULT_PARAMETERS, language: current.parameters.language } : current.parameters,
+                      sendDeckByEmail: false,
+                    }))
                   }
                 >
                   <SelectTrigger>
@@ -544,18 +569,42 @@ export function ScheduledReportsPanel() {
                   <SelectContent>
                     <SelectItem value="excel">Excel</SelectItem>
                     <SelectItem value="pdf">PDF</SelectItem>
+                    <SelectItem value="pptx">PowerPoint</SelectItem>
                   </SelectContent>
                 </Select>
               </div>
               )}
             </div>
 
-            {formState.frequency === 'quarterly' ? (
+            {isDeck ? (
               <div className="grid gap-2">
                 <Label>{t('scheduledReports.reportTypes')}</Label>
                 <div className="rounded-lg border p-3 text-sm">
-                  <div className="font-medium">{t('googleSheets.dataType.quarterly_review')}</div>
-                  <div className="text-muted-foreground">{t('scheduledReports.quarterlyHint')}</div>
+                  <div className="font-medium">PowerPoint · {formState.frequency === 'quarterly'
+                    ? (it ? 'Trimestre precedente' : 'Previous quarter') : formState.frequency === 'monthly'
+                    ? (it ? 'Mese precedente' : 'Previous month') : (it ? 'Ultimi 7 giorni conclusi' : 'Last 7 complete days')}</div>
+                  <div className="grid gap-3 pt-3 sm:grid-cols-2">
+                    {(['brand', 'category'] as const).map(key => (
+                      <label key={key}>{t(`quarterlyReport.${key}`)}
+                        <Input value={formState.parameters[key] ?? ''} onChange={(e) => setFormState({
+                          ...formState, parameters: { ...formState.parameters, [key]: e.target.value || undefined }
+                        })} />
+                      </label>
+                    ))}
+                    {(['asins', 'competitor_asins'] as const).map(key => (
+                      <label key={key}>{key === 'asins' ? 'ASIN' : it ? 'ASIN concorrenti' : 'Competitor ASINs'}
+                        <Input value={formState.parameters[key]?.join(',') ?? ''} onChange={(e) => setFormState({
+                          ...formState, parameters: { ...formState.parameters, [key]: e.target.value.toUpperCase().split(/[\s,;]+/) }
+                        })} />
+                      </label>
+                    ))}
+                    <label className="flex items-center gap-2">
+                      <Switch checked={Boolean(formState.parameters.presentation_mode)} onCheckedChange={(checked) => setFormState({
+                        ...formState, parameters: { ...formState.parameters, presentation_mode: checked }
+                      })} />
+                      {t('quarterlyReport.presentationMode')}
+                    </label>
+                  </div>
                 </div>
               </div>
             ) : (
@@ -679,15 +728,15 @@ export function ScheduledReportsPanel() {
                         }))
                       }
                     />
-                    <span>{account.account_name}</span>
+                    <span>{account.account_name} ({account.marketplace_country})</span>
                   </label>
                 ))}
               </div>
-              <p className="text-xs text-muted-foreground">{t('scheduledReports.accountsHint')}</p>
+              <p className="text-xs text-muted-foreground">{t(isDeck ? 'quarterlyReport.accountsHint' : 'scheduledReports.accountsHint')}</p>
             </div>
 
             <div className="grid gap-2">
-              {formState.frequency === 'quarterly' && (
+              {isDeck && (
                 <div className="flex items-center justify-between gap-3 rounded-md border p-3">
                   <div className="space-y-1">
                     <Label htmlFor="send-quarterly-email">{t('scheduledReports.emailDeck')}</Label>
@@ -736,7 +785,7 @@ export function ScheduledReportsPanel() {
                   </Select>
                 </div>
 
-                {formState.frequency !== 'quarterly' ? (
+                {!isDeck ? (
                 <div className="grid gap-2">
                   <Label>{t('scheduledReports.groupBy')}</Label>
                   <Select
@@ -762,7 +811,7 @@ export function ScheduledReportsPanel() {
                 ) : null}
               </div>
 
-              {formState.frequency !== 'quarterly' ? (
+              {!isDeck ? (
               <>
               <label className="flex items-center justify-between gap-3 rounded-md border p-3 text-sm">
                 <div>
@@ -808,6 +857,7 @@ export function ScheduledReportsPanel() {
             <Button
               onClick={() => saveMutation.mutate()}
               disabled={saveMutation.isPending || !formState.name.trim() || formState.report_types.length === 0 ||
+                (isDeck && !formState.account_ids.length) ||
                 (!downloadOnly && parseRecipients(formState.recipientsText).length === 0)}
             >
               {saveMutation.isPending ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null}

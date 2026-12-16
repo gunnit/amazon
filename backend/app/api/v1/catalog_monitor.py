@@ -91,8 +91,6 @@ from app.services.catalog_monitor.bulk_io import (
     row_to_change_item,
     text_cell,
     upload_errors,
-    validate_new_item,
-    wrap_new_item_attributes,
 )
 from app.services.catalog_monitor.capabilities import check_account_capabilities, listing_seller_id
 from app.services.catalog_monitor.clients import default_client_factory, load_organization
@@ -110,7 +108,7 @@ from app.services.catalog_monitor.changes import (
 from app.services.catalog_monitor.content import content_from_dict
 from app.services.catalog_monitor.diff import diff_content
 from app.services.catalog_monitor.listing_health import health_needs_attention
-from app.services.catalog_monitor.ptd import ProductTypeDefinitionService
+from app.services.catalog_monitor.new_items import ListingDefinition, discover_types, fetch_listing_definition
 from app.services.catalog_monitor.repository import CatalogMonitorRepository
 from app.services.catalog_monitor.rules import DEFAULT_RULES, RULE_KEYS
 from app.services.catalog_monitor.scanner import (
@@ -1699,13 +1697,24 @@ async def _live_skus(db, account_id: UUID) -> set[str]:
     return await CatalogMonitorRepository(db).latest_skus(account_id)
 
 
-async def _product_type_required(db, account: Any, product_type: str) -> Optional[list[str]]:
-    """Required attributes of the product type for the account's marketplace; None if unknown."""
+async def _reserved_skus(db, account_id: UUID, skus: list[str]) -> set[str]:
+    # Serialize simultaneous uploads for the same account before reserving new SKUs.
+    await db.execute(select(AmazonAccount.id).where(AmazonAccount.id == account_id).with_for_update())
+    return set((await db.execute(select(CatalogChangeRequest.sku).where(
+        CatalogChangeRequest.account_id == account_id,
+        CatalogChangeRequest.kind == "new_item",
+        CatalogChangeRequest.status.in_(("pending", "valid", "approved", "file_only", "submitted", "accepted")),
+        CatalogChangeRequest.sku.in_(skus),
+    ))).scalars())
+
+
+async def _listing_definition(db, account: Any, product_type: str) -> Optional[ListingDefinition]:
+    """Fetch the enforced schema for this seller rather than a cross-seller required-field cache."""
     try:
         client = default_client_factory(account, await load_organization(db, account))
         seller_id = listing_seller_id(account, await _stored_capability(db, account.id))
-        return await ProductTypeDefinitionService(db).required_attributes(
-            client, account.marketplace_id, product_type, seller_id
+        return await asyncio.to_thread(
+            fetch_listing_definition, client, account.marketplace_id, product_type, seller_id
         )
     except Exception as exc:  # noqa: BLE001 - an unreachable definition is "unavailable"
         logger.warning("Product type %s definition failed: %s", product_type, type(exc).__name__)
@@ -1822,22 +1831,34 @@ async def upload_bulk(
     )
 
 
+@router.get("/new-items/product-types")
+async def search_new_item_types(
+    current_user: CurrentUser, organization: CurrentOrganization, db: DbSession,
+    account_id: UUID, query: str = Query(min_length=2, max_length=120),
+):
+    account = await _account_or_404(db, organization.id, account_id)
+    try:
+        client = default_client_factory(account, await load_organization(db, account))
+        return await asyncio.to_thread(discover_types, client, account.marketplace_id, query)
+    except Exception as exc:
+        logger.warning("Product type search failed for %s: %s", account.id, type(exc).__name__)
+        raise HTTPException(503, "Ricerca Amazon non disponibile. Verificate i permessi o riprovate.") from exc
+
+
 @router.get("/new-items/template")
 async def new_items_template(
     current_user: CurrentUser,
     organization: CurrentOrganization,
     db: DbSession,
     account_id: UUID,
-    product_type: str = Query(min_length=1),
+    product_type: str = Query(pattern=r"^[A-Z0-9_]{1,100}$"),
 ):
     """Empty new-item sheet for a product type: sku, product_type, required, recommended."""
     account = await _account_or_404(db, organization.id, account_id)
-    required = await _product_type_required(db, account, product_type)
-    if required is None:
+    definition = await _listing_definition(db, account, product_type)
+    if definition is None:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, _PTD_UNAVAILABLE)
-    await db.commit()  # keeps the definition cache row
-    recommended = list(DEFAULT_RULES["attributes"].params["recommended_attributes"])
-    content = await asyncio.to_thread(build_new_item_template, product_type, required, recommended)
+    content = await asyncio.to_thread(build_new_item_template, product_type, definition.required, [], definition)
     return _xlsx_response(content, f"nuovi-articoli-{product_type}.xlsx")
 
 
@@ -1853,9 +1874,13 @@ async def upload_new_items(
     account = await _account_or_404(db, organization.id, account_id)
     data, name = await _read_upload(file)
     parsed = await _parse_file(parse_new_items, data, name)
+    if not parsed:
+        raise HTTPException(422, "Compilate almeno una riga nel foglio Nuovi articoli.")
+    if len(parsed) > settings.CATALOG_UPLOAD_MAX_CHANGES:
+        raise HTTPException(422, too_many_changes(len(parsed)))
     existing_skus = {p.sku for p in await _account_products(db, account.id) if p.sku}
     existing_skus |= await _live_skus(db, account.id)
-    required_by_type: dict[str, Optional[list[str]]] = {}
+    definitions: dict[str, Optional[ListingDefinition]] = {}
     seen: set[str] = set()
     items: list[ChangeItem] = []
     errors: list[RowErrorOut] = []
@@ -1872,17 +1897,17 @@ async def upload_new_items(
             errors.append(row_error(row.row_number, "SKU ripetuto nel file", sku=row.sku))
             continue
         seen.add(row.sku)
-        if row.product_type not in required_by_type:
-            required_by_type[row.product_type] = await _product_type_required(
+        if row.product_type not in definitions:
+            definitions[row.product_type] = await _listing_definition(
                 db, account, row.product_type
             )
-        required = required_by_type[row.product_type]
-        if required is None:
+        definition = definitions[row.product_type]
+        if definition is None:
             errors.append(row_error(
                 row.row_number, f"{_PTD_UNAVAILABLE}: {row.product_type}", sku=row.sku
             ))
             continue
-        missing = validate_new_item(row, required)
+        attributes, missing = definition.validate(row.attributes, account.marketplace_id)
         if missing or not row.attributes:
             errors.append(row_error(
                 row.row_number, "; ".join(missing) or "nessun attributo compilato", sku=row.sku
@@ -1894,10 +1919,15 @@ async def upload_new_items(
             product_type=row.product_type,
             kind="new_item",
             operation="PUT",
-            attributes=wrap_new_item_attributes(row.attributes, account.marketplace_id),
+            attributes=attributes,
             summary={"fields": {k: {"before": None, "after": v} for k, v in row.attributes.items()}},
         ))
     batch_id, requests = None, []
+    if items:
+        reserved = await _reserved_skus(db, account.id, [item.sku for item in items])
+        errors.extend(row_error(row.row_number, "SKU già in approvazione o inviato", sku=row.sku)
+                      for row in parsed if row.sku in reserved)
+        items = [item for item in items if item.sku not in reserved]
     if items:
         service = ChangeRequestService(db)
         batch_id = uuidlib.uuid4()

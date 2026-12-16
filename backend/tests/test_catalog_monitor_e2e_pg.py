@@ -372,6 +372,7 @@ async def test_new_item_template_and_upload(stack):
         "item_name": "TESTBRAND Schiumarola in acciaio inox 35 cm",
         "bullet_point": "Schiumarola forata per fritture e verdure lesse",
         "item_type_keyword": "schiumarole", "material": "Acciaio inox", "color": "Argento",
+        "externally_assigned_product_identifier": "TEST-101", "list_price": "19.90",
     }
     workbook = Workbook()
     sheet = workbook.active
@@ -390,6 +391,12 @@ async def test_new_item_template_and_upload(stack):
     assert (body["changes"], body["row_errors"]) == (1, [])
     [request] = body["requests"]
     assert (request["kind"], request["operation"], request["status"]) == ("new_item", "PUT", "valid"), request
+    duplicate = await stack.client.post(
+        "/api/v1/catalog-monitor/new-items/upload", data={"account_id": stack.seller_id},
+        files={"file": ("nuovi.xlsx", filled.getvalue(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+    )
+    assert duplicate.json()["changes"] == 0
+    assert "approvazione" in duplicate.json()["row_errors"][0]["message"]
     [submitted] = await stack.approve_and_submit([request["id"]])
     assert submitted["status"] == "accepted", submitted
 
@@ -406,7 +413,7 @@ async def test_quarterly_report_and_dashboard_brand_filter(stack):
     year, quarter = _last_full_quarter(date.today())
     response = await stack.client.post("/api/v1/reports/quarterly", json={
         "account_ids": [stack.seller_id, stack.vendor_id], "year": year, "quarter": quarter,
-        "language": "it",
+        "language": "it", "competitor_asins": ["B0TEST0901"],
     })
     assert response.status_code == 200, response.text
     assert response.headers["content-type"] == PPTX
@@ -421,6 +428,7 @@ async def test_quarterly_report_and_dashboard_brand_filter(stack):
     assert revenue[1].startswith("€") and revenue[2] != "—"  # vs the previous quarter
     asins = {row[0] for table in tables if table[0][0] == "ASIN" for row in table[1:]}
     assert {"B0TEST0001", "B0TEST0901"} <= asins  # own top ASINs and tracked competitors
+    assert "B0TEST0902" not in asins  # unrelated tracked competitor from the same marketplace
 
     end = date.today() - timedelta(days=1)
     params = {"start_date": (end - timedelta(days=29)).isoformat(), "end_date": end.isoformat(),
