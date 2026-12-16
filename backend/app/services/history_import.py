@@ -107,7 +107,8 @@ def parse_export(raw, account, source, today):
             total = batch.get(DAILY_TOTAL_ASIN)
             if not total:
                 raise ValueError(f"{day}: daily total missing")
-            for metric in ("sales", "units"):
+            metrics = ("sales", "units", "order_items") if source == "seller" else ("sales", "units")
+            for metric in metrics:
                 if len(batch) > 1 and sum(r[metric] for k, r in batch.items() if k != DAILY_TOTAL_ASIN) != total[metric]:
                     raise ValueError(f"{day}: ASIN {metric} do not reconcile with daily total")
     return rows
@@ -130,8 +131,9 @@ async def _retail(db, account, day, batch):
     if len(batch) == 1 and set(stored) - {DAILY_TOTAL_ASIN}:
         total = batch[DAILY_TOTAL_ASIN]
         children = [r for key, r in stored.items() if key != DAILY_TOTAL_ASIN]
-        for field, attr in (("sales", "shipped_revenue" if vendor else "ordered_product_sales"),
-                            ("units", "shipped_units" if vendor else "units_ordered")):
+        metrics = ({"sales": "shipped_revenue", "units": "shipped_units"} if vendor else
+                   {"sales": "ordered_product_sales", "units": "units_ordered", "order_items": "total_order_items"})
+        for field, attr in metrics.items():
             if (any(r.currency != total["currency"] or getattr(r, attr) is None for r in children)
                     or sum(getattr(r, attr) for r in children) != total[field]):
                 raise ValueError(f"{day}: existing ASIN {field} do not reconcile with daily total")
@@ -231,6 +233,8 @@ async def import_archive(db, account, source, raw, *, confirm=None):
         raise ValueError("The reviewed file has changed")
     rows = parse_export(raw, account, source, date.today())
     scope = f"ads-apply:{account.id}:{account.advertising_profile_id}" if source in AD_REPORTS else f"history:{account.id}"
+    if source == "seller":
+        scope = f"seller-asin:{account.id}"
     await db.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:scope,0))"), {"scope": scope})
     from app.services.history_evidence import HistoryEvidence
     previous = await db.scalar(select(HistoryEvidence).where(HistoryEvidence.account_id == account.id,
@@ -246,6 +250,16 @@ async def import_archive(db, account, source, raw, *, confirm=None):
         elif source in AD_REPORTS:
             await _ads(db, account, source, rows, digest)
         else:
+            if source == "vendor_sourcing":
+                from app.models.vendor_sales_report import PENDING_SALES_STATUSES, VendorSalesReportRequest as Vendor
+                pending = await db.execute(select(Vendor.start_date, Vendor.end_date).where(
+                    Vendor.account_id == account.id, Vendor.marketplace_id == account.marketplace_id,
+                    Vendor.report_period == "DAY", Vendor.distributor_view == "SOURCING",
+                    Vendor.retired_by_candidate_id.is_(None), Vendor.status.in_(PENDING_SALES_STATUSES),
+                    Vendor.start_date <= max(rows), Vendor.end_date >= min(rows),
+                ))
+                if any(start <= d <= end for start, end in pending for d in rows):
+                    raise ValueError("A matching Vendor report is pending. Recheck after it finishes.")
             for day, batch in rows.items():
                 await _retail(db, account, day, batch)
         await db.flush()

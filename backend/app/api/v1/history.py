@@ -67,7 +67,7 @@ async def import_history(account_id: UUID, source: str, file: UploadFile,
     raw = await file.read(16000001)
     account = await db.scalar(select(AmazonAccount).where(
         AmazonAccount.id == account_id, AmazonAccount.organization_id == organization.id,
-        AmazonAccount.is_active.is_(True)).with_for_update())
+        AmazonAccount.is_active.is_(True)).with_for_update(key_share=True))
     if not account:
         raise HTTPException(404, "Account unavailable")
     try:

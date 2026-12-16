@@ -90,6 +90,8 @@ async def test_archive_reconciles_and_preserves_existing_totals(scope):
         parse_export(raw + raw.splitlines(keepends=True)[1], seller, "seller", TODAY)
     with pytest.raises(ValueError, match="not reconcile"):
         parse_export(export(seller, "seller", [data[0], dict(data[1], sales=1)]), seller, "seller", TODAY)
+    with pytest.raises(ValueError, match="order_items do not reconcile"):
+        parse_export(export(seller, "seller", [data[0], dict(data[1], order_items=1)]), seller, "seller", TODAY)
     with pytest.raises(ValueError, match="mismatch"):
         parse_export(raw.replace(str(seller.id).encode(), str(vendor.id).encode()), seller, "seller", TODAY)
     row = dict(date="2024-01-02", asin=DAILY_TOTAL_ASIN, currency="EUR", sales="100.00", units=2)
@@ -237,6 +239,15 @@ async def test_protect_pending_and_verified_empty_days(scope):
     await db.flush()
     with pytest.raises(ValueError, match="verified"):
         await apply(db, seller, "sp_campaigns", [row])
+    from app.models.vendor_sales_report import VendorSalesReportRequest
+    pending = VendorSalesReportRequest(account_id=vendor.id, marketplace_id=vendor.marketplace_id, report_id="src",
+                                       start_date=DAY, end_date=DAY, distributor_view="SOURCING")
+    db.add(pending)
+    await db.flush()
+    with pytest.raises(ValueError, match="Vendor report is pending"):
+        await apply(db, vendor, "vendor_sourcing", [dict(date=DAY, currency="EUR", asin=DAILY_TOTAL_ASIN, sales=120, units=4)])
+    pending.status = "failed"
+    await db.flush()
     # Vendor totals alone must not qualify missing ASINs as measured zero.
     await apply(db, vendor, "vendor_sourcing", [dict(date=DAY, currency="EUR", asin=DAILY_TOTAL_ASIN, sales=120, units=4)])
     service = AnalyticsService(db)
