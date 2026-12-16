@@ -2486,6 +2486,7 @@ const it: Record<string, string> = {
 
   // Advertising page
   'nav.advertising': 'Pubblicità',
+  'nav.adsAutomation': 'Automazioni Ads',
   'advertising.title': 'Pubblicità',
   'advertising.subtitle': 'Performance delle campagne e insight su tutti gli account',
   'advertising.subtitleAccount': 'Performance delle campagne e insight per l\'account selezionato',

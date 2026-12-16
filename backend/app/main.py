@@ -78,6 +78,12 @@ async def lifespan(app: FastAPI):
             )
 
             scheduler = BackgroundScheduler(timezone="UTC")
+            if settings.ADS_AUTOMATION_REVIEW:
+                from app.services.ads_automation.scheduler import run_review_schedule
+                scheduler.add_job(
+                    run_review_schedule, IntervalTrigger(minutes=1), id="ads-review",
+                    max_instances=1, coalesce=True, misfire_grace_time=60,
+                )
             scheduler.add_job(
                 run_daily_sync_all,
                 CronTrigger(

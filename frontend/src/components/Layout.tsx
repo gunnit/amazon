@@ -8,6 +8,7 @@ import {
   LineChart,
   TrendingUp,
   Megaphone,
+  SlidersHorizontal,
   Globe,
   Presentation,
   Target,
@@ -46,6 +47,9 @@ const navGroups: { key: string; items: NavItemDef[] }[] = [
       { key: 'nav.dashboard', href: '/', icon: LayoutDashboard },
       { key: 'nav.performance', href: '/performance', icon: LineChart },
       { key: 'nav.advertising', href: '/advertising', icon: Megaphone },
+      ...(import.meta.env.VITE_ADS_AUTOMATION_REVIEW === 'true'
+        ? [{ key: 'nav.adsAutomation', href: '/ads-automation', icon: SlidersHorizontal }]
+        : []),
       { key: 'nav.forecasts', href: '/forecasts', icon: TrendingUp },
     ],
   },
