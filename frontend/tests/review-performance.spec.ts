@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { expect, test, type Page } from '@playwright/test'
 
 const id = '10000000-0000-4000-8000-000000000022'
@@ -170,5 +171,160 @@ test('missing conversions stay unknown in campaign rows, format totals and ASINs
     [asin, /.+/, '—', '1', '125,00 €', '—', '—', '—', '—'])
   await expect(page.getByRole('row', { name: /B0EXAMPLE2/ })).toContainText('0,00×')
   await expect(page.locator('main')).not.toContainText('NaN')
+  expect(errors).toEqual([])
+})
+
+const source = 'sp_campaigns'
+const windowStart = '2026-12-03'
+const windowEnd = '2026-12-05'
+
+async function openHistory(page: Page, role: 'admin' | 'member' = 'admin') {
+  const errors = await setup(page)
+  const queries: Record<string, string>[] = []
+  const actions: string[] = []
+  await page.route('**/api/v1/auth/organization', route => route.fulfill({
+    json: { id, name: 'Test', my_role: role, timezone: 'Europe/Rome' },
+  }))
+  await page.route('**/api/v1/history/**', async route => {
+    const req = route.request()
+    const { pathname, searchParams } = new URL(req.url())
+    if (pathname !== '/api/v1/history/coverage' || req.method() !== 'GET') {
+      actions.push(req.method() + ' ' + pathname)
+      if (pathname.endsWith('/recover')) {
+        expect(Object.fromEntries(searchParams)).toEqual({ source, start: windowStart, end: windowEnd })
+        return route.fulfill({ json: [{ start: windowStart, end: windowEnd, processed: 0 }] })
+      }
+      return route.fallback()
+    }
+    queries.push(Object.fromEntries(searchParams))
+    const pending = actions.includes('POST /api/v1/history/' + id + '/recover')
+    const expected = searchParams.has('start') ? 16 : 1081
+    return route.fulfill({ json: [{
+      account_id: id, name: 'Test Italia', market: 'IT', kind: 'seller', can_import: true,
+      ads_connected: true, missing_sku: 0, spend: 125, spend_days: 10, expected, currency: 'EUR',
+      sections: [{
+        source, expected, observed: expected - 5, pending: pending ? 3 : 0, recent: 0,
+        missing_conversions: 2, next_window: pending ? null : [windowStart, windowEnd],
+        recoverable: pending ? [] : [[windowStart, windowEnd]],
+        archive: searchParams.has('start') ? [] : [['2024-01-03', '2024-01-04']],
+      }],
+    }] })
+  })
+  await page.goto('/performance')
+  const history = page.locator('summary').filter({ hasText: 'Copertura dello storico' })
+  await expect(history).toBeVisible()
+  expect(queries).toEqual([])
+  await history.click()
+  const account = page.locator('summary').filter({ hasText: 'Test Italia · IT · seller' })
+  await expect(account).toBeVisible()
+  expect(queries).toEqual([{ account_ids: id }])
+  return { errors, actions, queries, account }
+}
+
+test('history recheck uses the selected period and recovery requires confirmation of one exact window', async ({ page }) => {
+  const { errors, actions, queries, account } = await openHistory(page)
+  const selected = { account_ids: id, start, end }
+  await page.getByRole('checkbox', { name: /Limita al periodo selezionato/ }).check()
+  await expect(account).toBeVisible()
+  await page.getByRole('button', { name: 'Aggiorna copertura' }).click()
+  await expect.poll(() => queries).toEqual([{ account_ids: id }, selected, selected])
+  await account.click()
+  await expect(page.getByText(/Spesa Ads osservata.*125,00.*10\/16/)).toBeVisible()
+  await page.getByText('SP · Campagne · 11/16 giorni').click()
+  await expect(page.getByText('2 giorni con attribuzione incompleta')).toBeVisible()
+  const recover = page.getByRole('button', { name: /^Recupera ·/ })
+  for (const accept of [false, true]) {
+    const prompts: string[] = []
+    page.once('dialog', async dialog => {
+      prompts.push(dialog.type() + ' ' + dialog.message())
+      if (accept) await dialog.accept()
+      else await dialog.dismiss()
+    })
+    await recover.click()
+    expect(prompts).toEqual([
+      'confirm Richiedere ad Amazon questo report? Test Italia · SP · Campagne · ' + windowStart + ' – ' + windowEnd,
+    ])
+    if (!accept) expect(actions).toEqual([])
+  }
+  await expect(page.getByText(/Richiesta eseguita/)).toBeVisible()
+  await expect(page.getByText(/In elaborazione 3/)).toBeVisible()
+  await expect(recover).toHaveCount(0)
+  expect(actions).toEqual(['POST /api/v1/history/' + id + '/recover'])
+  expect(queries).toEqual([{ account_ids: id }, selected, selected, selected])
+  expect(errors).toEqual([])
+})
+
+test('history archive previews a CSV and only imports the reviewed file after confirmation', async ({ page }) => {
+  const { errors, account, queries } = await openHistory(page)
+  const headers = ['account_id', 'marketplace', 'date', 'currency', 'profile_id', 'campaign_id', 'campaign_name',
+    'window', 'impressions', 'clicks', 'cost', 'sales', 'units', 'orders']
+  const rows = [
+    headers.join(','),
+    id + ',IT,2024-01-03,EUR,1234,987,Test,7d,50,5,10,20,1,1',
+    id + ',IT,2024-01-04,EUR,1234,__EMPTY_REPORT__,,7d,,,,,,',
+  ].join('\r\n')
+  const updated = rows.replace(',Test,', ',Revised,')
+  const digest = (csv: string) => createHash('sha256').update(csv).digest('hex')
+  const uploads: Record<string, string>[] = []
+  await page.route('**/api/v1/history/' + id + '/archive*', async route => {
+    const req = route.request()
+    if (req.method() === 'GET') {
+      return route.fulfill({ json: {
+        seller: ['account_id', 'marketplace', 'date', 'currency', 'asin', 'sales', 'units', 'order_items'],
+        [source]: headers,
+      } })
+    }
+    expect(req.method()).toBe('POST')
+    expect(req.headers()['content-type']).toMatch(/^multipart\/form-data; boundary=/)
+    const csv = uploads.length === 0 ? rows : updated
+    expect(req.postDataBuffer()?.toString()).toContain(csv)
+    const sha256 = digest(csv)
+    const params = new URL(req.url()).searchParams
+    uploads.push(Object.fromEntries(params))
+    return route.fulfill({ json: {
+      sha256, source, applied: params.get('confirm') === sha256, duplicate: false,
+      rows: 1, days: 2, empty_days: 1, start: '2024-01-03', end: '2024-01-04',
+    } })
+  })
+  await account.click()
+  await page.getByText('Recupera dati da export Amazon').click()
+  await page.getByRole('combobox', { name: 'Fonte' }).selectOption(source)
+  await expect(page.getByText('window = 7d', { exact: true })).toBeVisible()
+  await expect(page.getByText(/__EMPTY_REPORT__.*Non usarlo per i giorni mancanti/)).toBeVisible()
+  const template = page.getByRole('link', { name: 'Scarica intestazioni CSV' })
+  await expect(template).toHaveAttribute('download', 'sp_campaigns.csv')
+  expect(decodeURIComponent(await template.getAttribute('href') ?? '')).toContain(headers.join(','))
+  const check = page.getByRole('button', { name: 'Verifica file' })
+  const confirm = page.getByRole('button', { name: 'Confermo i dati completi e importo' })
+  await expect(check).toBeDisabled()
+  for (const csv of [rows, updated]) {
+    await page.locator('input[type=file][accept=".csv"]').setInputFiles({
+      name: 'campaigns.csv', mimeType: 'text/csv', buffer: Buffer.from(csv),
+    })
+    await expect(confirm).toHaveCount(0)
+    await check.click()
+    await expect(page.getByText(/giorno dichiarato senza attività/)).toBeVisible()
+    await expect(page.getByText('1 riga · 2024-01-03 – 2024-01-04')).toBeVisible()
+    await expect(confirm).toBeEnabled()
+  }
+  expect(uploads).toEqual([{ source }, { source }])
+  await confirm.click()
+  await expect(page.getByText('File già acquisito')).toBeVisible()
+  await expect(confirm).toHaveCount(0)
+  expect(uploads).toEqual([{ source }, { source }, { source, confirm: digest(updated) }])
+  await expect.poll(() => queries.length).toBe(2)
+  expect(errors).toEqual([])
+})
+
+test('members can recheck history but cannot request recovery or access CSV imports', async ({ page }) => {
+  const { errors, account, actions, queries } = await openHistory(page, 'member')
+  await account.click()
+  await page.getByText(/SP · Campagne ·/).click()
+  await expect(page.getByText(/Serve un export storico/)).toBeVisible()
+  await expect(page.getByText('Recupera dati da export Amazon')).toHaveCount(0)
+  await expect(page.getByRole('button', { name: /^Recupera ·/ })).toHaveCount(0)
+  await page.getByRole('button', { name: 'Aggiorna copertura' }).click()
+  await expect.poll(() => queries.length).toBe(2)
+  expect(actions).toEqual([])
   expect(errors).toEqual([])
 })
