@@ -6,6 +6,8 @@ repository neither duplicates anomalies nor versions across scans. The scan
 commits, so the test deletes its organisation (cascading to everything it
 created) and its image and product-type cache rows at the end.
 """
+import asyncio
+from datetime import datetime, timedelta, timezone
 import copy
 import io
 import json
@@ -28,6 +30,7 @@ from app.models.product import Product
 from app.models.user import Organization
 from app.services.catalog_monitor.content import content_from_catalog
 from app.services.catalog_monitor.repository import CatalogMonitorRepository
+from app.services.catalog_monitor import scanner
 from app.services.catalog_monitor.scanner import CatalogScanService
 
 pytestmark = pytest.mark.skipif(
@@ -217,3 +220,70 @@ async def test_catalog_missing_without_baseline_is_persistent_and_only_resolves_
     assert (successful.scanned, successful.new_versions, successful.anomalies_resolved) == (1, 0, 1)
     assert not await rows("content_changed")
     assert (await rows("catalog_missing", status="resolved"))[0].id == alert.id
+
+
+@pytest.mark.asyncio
+async def test_two_instances_only_read_each_product_once(account, session_factory, monkeypatch):
+    acc, _ = account
+    seen = []
+    first_started, release = asyncio.Event(), asyncio.Event()
+
+    async def record(self, account, asins):
+        seen.append(asins)
+        first_started.set()
+        await release.wait()
+        day = datetime.now(timezone.utc).date()
+        for asin in ("B0TEST0001", "B0TEST0002", "B0TEST0003"):
+            self.db.add(ListingQualitySnapshot(account_id=acc.id, asin=asin, snapshot_date=day, score=75))
+            await self.db.commit()
+        return scanner.ScanSummary(account_id=account.id, scanned=3)
+
+    monkeypatch.setattr(scanner.CatalogScanService, "scan_account", record)
+    one = asyncio.create_task(scanner._scan_account_by_id(acc.id, session_factory, scheduled=True))
+    await asyncio.wait_for(first_started.wait(), timeout=5)
+    two = asyncio.create_task(scanner._scan_account_by_id(acc.id, session_factory, scheduled=True))
+    try:
+        # A different account can still be scanned while this account is busy.
+        async with scanner._account_scan_lock(uuid.uuid4(), session_factory):
+            await asyncio.sleep(.1)
+            assert seen == [None] and not two.done()
+    finally:
+        release.set()
+    results = await asyncio.wait_for(asyncio.gather(one, two), timeout=5)
+    assert [r.scanned for r in results] == [3, 0]
+    assert seen == [None]
+
+
+@pytest.mark.asyncio
+async def test_partial_progress_and_manual_rescan(account, session_factory, monkeypatch):
+    acc, _ = account
+    today = datetime.now(timezone.utc).date()
+    async with session_factory() as db:
+        for i, day in [(1, today), (2, today - timedelta(days=1))]:
+            db.add(ListingQualitySnapshot(account_id=acc.id, asin=f"B0TEST000{i}", snapshot_date=day, score=50))
+        await db.commit()
+    calls = []
+
+    async def record(self, account, asins):
+        calls.append(asins)
+        return scanner.ScanSummary(account_id=account.id)
+
+    monkeypatch.setattr(scanner.CatalogScanService, "scan_account", record)
+    await scanner._scan_account_by_id(acc.id, session_factory, scheduled=True)
+    await scanner._scan_account_by_id(acc.id, session_factory)
+    await scanner._scan_account_by_id(acc.id, session_factory, ["B0TEST0001"])
+    assert calls == [["B0TEST0002", "B0TEST0003"], None, ["B0TEST0001"]]
+
+
+@pytest.mark.asyncio
+async def test_lock_released_after_exception(session_factory):
+    aid = uuid.uuid4()
+    with pytest.raises(RuntimeError):
+        async with scanner._account_scan_lock(aid, session_factory):
+            raise RuntimeError("interrupted worker")
+
+    async def reacquire():
+        async with scanner._account_scan_lock(aid, session_factory):
+            pass
+
+    await asyncio.wait_for(reacquire(), timeout=5)

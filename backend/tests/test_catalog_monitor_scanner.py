@@ -829,7 +829,7 @@ def test_start_account_scan_refuses_a_second_run_and_records_the_summary(monkeyp
     account_id = uuid4()
     started, release = threading.Event(), threading.Event()
 
-    async def fake_scan(aid, session_factory, asins=None):
+    async def fake_scan(aid, session_factory, asins=None, *, scheduled=False):
         started.set()
         release.wait(5)
         return ScanSummary(account_id=aid, scanned=3)
@@ -859,7 +859,7 @@ def test_start_account_scan_refuses_a_second_run_and_records_the_summary(monkeyp
 def test_failed_background_scan_is_recorded_not_raised(monkeypatch):
     account_id = uuid4()
 
-    async def broken_scan(aid, session_factory, asins=None):
+    async def broken_scan(aid, session_factory, asins=None, *, scheduled=False):
         raise RuntimeError("database unavailable")
 
     monkeypatch.setattr(scanner, "_scan_account_by_id", broken_scan)
@@ -888,7 +888,7 @@ def test_scheduled_scan_skips_an_account_already_scanning(monkeypatch):
     account_id = uuid4()
     calls = []
 
-    async def fake_scan(aid, session_factory, asins=None):
+    async def fake_scan(aid, session_factory, asins=None, *, scheduled=False):
         calls.append(aid)
         return ScanSummary(account_id=aid, scanned=1)
 
@@ -1052,7 +1052,7 @@ async def test_batch_scan_only_reuses_complete_expected_rows_and_reports_progres
 def test_scan_now_works_with_the_daily_scan_off(monkeypatch):
     account_id = uuid4()
 
-    async def fake_scan(aid, session_factory, asins=None):
+    async def fake_scan(aid, session_factory, asins=None, *, scheduled=False):
         return ScanSummary(account_id=aid, scanned=2)
 
     monkeypatch.setattr(settings, "CATALOG_SCAN_ENABLED", False)
