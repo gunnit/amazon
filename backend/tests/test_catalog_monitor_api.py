@@ -1260,6 +1260,7 @@ def test_localized_product_type_search_excel_and_reupload(monkeypatch, bulk_acco
         "sku", "product_type", "item_name", "item_weight.value", "item_weight.unit", "ingredients"
     ]
     assert sheet["B2"].value == "PASTA" and sheet.data_validations.count == 1
+    assert sheet.column_dimensions["C"].width >= 40  # Leave room for a full product name next to a filled cell.
     sheet["A2"], sheet["C2"], sheet["D2"], sheet["E2"] = "SKU1", "Fusilli", 250, "grams"
     sheet.append(["SKU1", "PASTA", "Fusilli", 250, "grams"])
     sheet.append(["SKU2", "PASTA", "Penne", "0,5", "kg"])

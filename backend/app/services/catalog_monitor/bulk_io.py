@@ -563,7 +563,8 @@ def build_new_item_template(
     ws = wb.create_sheet(NEW_ITEMS_SHEET)
     headers = ["sku", "product_type"] + attributes
     for index, header in enumerate(headers, start=1):
-        ws.column_dimensions[get_column_letter(index)].width = max(16, min(len(header) + 4, 40))
+        width = 48 if header in ("item_name", "item_name.value") else max(16, min(len(header) + 4, 40))
+        ws.column_dimensions[get_column_letter(index)].width = width
     ws.freeze_panes = "A2"
     ws.append([text_cell(ws, header, Font(bold=True, color="A33811" if header in headers[:2]
                or header.split(".")[0] in required else "16436B")) for header in headers])
