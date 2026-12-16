@@ -18,8 +18,6 @@ Il menu a sinistra è diviso in tre gruppi: **Analytics** (i numeri), **Intellig
 
 **Analisi Brand** — L'analisi approfondita del brand, che produce anche la presentazione da portare al cliente.
 
-**Brand Intelligence settimanale** — Il punto della settimana: cosa è cambiato negli ultimi sette giorni e cosa merita attenzione ora.
-
 **Raccomandazioni** — I suggerimenti operativi generati dalla piattaforma, in ordine di priorità. Risponde a: se ho tempo per tre cose questa settimana, quali faccio.
 
 ## Operazioni

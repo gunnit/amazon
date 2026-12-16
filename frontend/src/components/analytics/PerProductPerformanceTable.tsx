@@ -82,7 +82,7 @@ export function PerProductPerformanceTable({ dateRange, accountIds, enabled }: P
   const showRating = items.some((item) => item.rating != null)
   const showBuyBox = items.some((item) => item.buy_box_owned != null)
   const showMargin = items.some((item) => item.net_margin_pct != null || item.estimated_fees != null)
-  const columnCount = 8 + [showOrders, showBsr, showRating, showBuyBox, showMargin].filter(Boolean).length
+  const columnCount = 9 + [showOrders, showBsr, showRating, showBuyBox, showMargin].filter(Boolean).length
   const page = Math.floor(offset / limit) + 1
   const lastPage = total === 0 ? 1 : Math.ceil(total / limit)
 
@@ -120,6 +120,8 @@ export function PerProductPerformanceTable({ dateRange, accountIds, enabled }: P
           <p>{t('analytics.perProduct.sdAttribution')}</p>
         </details>
         <SellerReportCoverage data={query.data} />
+        {items.some(item => item.ad_sales == null || item.ad_spend == null) &&
+          <p className="text-xs text-muted-foreground">{t('analytics.incompleteAttribution')}</p>}
         {items.length > 0 && !currency && (
           <p className="text-xs text-muted-foreground">{t('comparison.unavailable.mixed_currency')}</p>
         )}
@@ -213,6 +215,7 @@ export function PerProductPerformanceTable({ dateRange, accountIds, enabled }: P
                   {t('analytics.perProduct.col.adSpend')}
                   {sortIcon('ad_spend')}
                 </TableHead>
+                <TableHead className="text-right">{t('campaign.sales')}</TableHead>
                 <TableHead
                   className="text-right cursor-pointer select-none"
                   onClick={() => toggleSort('acos')}
@@ -294,22 +297,15 @@ export function PerProductPerformanceTable({ dateRange, accountIds, enabled }: P
                     {money(item.ad_spend)}
                   </TableCell>
                   <TableCell className="text-right tabular-nums">
-                    {(item.ad_spend ?? 0) > 0 && item.ad_sales != null && item.ad_sales <= 0 ? (
-                      <span className="text-destructive">{t('reports.acosNoSales')}</span>
-                    ) : item.acos != null ? (
-                      `${formatDecimal(item.acos, 1)}%`
-                    ) : (
-                      '—'
-                    )}
+                    {money(item.ad_sales)}
                   </TableCell>
                   <TableCell className="text-right tabular-nums">
-                    {(item.ad_spend ?? 0) > 0 && item.ad_sales != null && item.ad_sales <= 0 ? (
-                      <span className="text-destructive">{t('reports.acosNoSales')}</span>
-                    ) : item.roas != null ? (
-                      formatDecimal(item.roas)
-                    ) : (
-                      '—'
-                    )}
+                    {item.ad_spend != null && item.ad_sales != null && item.ad_sales > 0 && item.acos != null
+                      ? formatDecimal(Number(item.acos), 1) + '%' : '—'}
+                  </TableCell>
+                  <TableCell className="text-right tabular-nums">
+                    {item.ad_spend != null && item.ad_spend > 0 && item.ad_sales != null && item.roas != null
+                      ? formatDecimal(Number(item.roas)) + '×' : '—'}
                   </TableCell>
                   {showBsr && <TableCell className="text-right tabular-nums">
                     {item.current_bsr != null ? item.current_bsr.toLocaleString() : '—'}

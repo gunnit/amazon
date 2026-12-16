@@ -45,7 +45,7 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 import { accountsApi, analyticsApi, catalogApi, reportsApi } from '@/services/api'
-import { formatChangePercent, formatCurrency, formatLocalizedDate, formatNumber, formatTrendPercent } from '@/lib/utils'
+import { formatChangePercent, formatCurrency, formatDecimal, formatLocalizedDate, formatNumber, formatTrendPercent } from '@/lib/utils'
 import {
   AREA_FILL,
   BAR_H_FILL,
@@ -63,7 +63,6 @@ import {
 import { useFilterStore, getFilterDateRange } from '@/store/filterStore'
 import { useTranslation } from '@/i18n'
 import { ExportModal } from '@/components/ExportModal'
-import { ScheduledReportsPanel } from '@/components/ScheduledReportsPanel'
 import { QuarterlyReportCard } from '@/components/QuarterlyReportCard'
 import {
   granularityForSelection,
@@ -79,6 +78,9 @@ import ProductTrendBadge from '@/components/analytics/ProductTrendBadge'
 import ProductTrendSparkline from '@/components/analytics/ProductTrendSparkline'
 import TrendInsightsCard from '@/components/analytics/TrendInsightsCard'
 import { PerProductPerformanceTable } from '@/components/analytics/PerProductPerformanceTable'
+import { ComparableSales } from '@/components/analytics/ComparableSales'
+import { HistoryCoverage } from '@/components/analytics/HistoryCoverage'
+import { knownReturnDetail, returnDetails } from '@/lib/returnDetails'
 import { ReturnsCoverageNote } from '@/components/analytics/ReturnsCoverageNote'
 import { VendorReportPanel } from '@/components/analytics/VendorReportPanel'
 import type {
@@ -375,6 +377,21 @@ interface TabProps {
   accountIds: string[]
 }
 
+function useSalesSplit({ active, dateRange, accountIds }: TabProps, asin = ALL_ASINS_VALUE) {
+  const { language } = useTranslation()
+  const { analyticsGroupBy } = useFilterStore()
+  return useQuery<AdsVsOrganicResponse>({
+    queryKey: ['ads-vs-organic', dateRange, accountIds, analyticsGroupBy, asin, language],
+    queryFn: () => analyticsApi.getAdsVsOrganic({
+      date_from: dateRange.start, date_to: dateRange.end, group_by: analyticsGroupBy,
+      account_ids: accountIds.length ? accountIds : undefined,
+      language, asin: asin === ALL_ASINS_VALUE ? undefined : asin,
+    }),
+    enabled: active,
+  })
+}
+
+
 // ── Panoramica: org sales KPI/trend + analytics overview ─────────────────────
 
 interface PanoramicaTabProps extends TabProps {
@@ -468,7 +485,8 @@ function PanoramicaTab({
     enabled: active,
   })
 
-  const { data: ordersByHour, isLoading: hourlyLoading } = useQuery<HourlyOrdersData[]>({
+  const salesSplit = useSalesSplit({ active, dateRange, accountIds })
+  const { data: ordersByHour, isLoading: hourlyLoading, isError: hourlyError, refetch: retryHourly } = useQuery<HourlyOrdersData[]>({
     queryKey: ['orders-by-hour', dateRange, accountIds],
     queryFn: () => analyticsApi.getOrdersByHour({
       start_date: dateRange.start,
@@ -477,6 +495,12 @@ function PanoramicaTab({
     }),
     enabled: active,
   })
+  const hourlyCoverage = ordersByHour?.[0]?.coverage
+  const hasHourlySeller = hasSeller && ordersByHour?.some(row => row.orders != null)
+  const hasHourlyVendor = hasVendor && ordersByHour?.some(row => row.vendor_purchase_orders != null)
+  const hourlyAvailable = hourlyCoverage !== 'none' && (hasHourlySeller || hasHourlyVendor)
+    && (hourlyCoverage === 'full' || ordersByHour?.some(row => (row.orders ?? 0) > 0 || (row.vendor_purchase_orders ?? 0) > 0))
+  const timezone = ordersByHour?.[0]?.timezone
 
   const { data: kpis, isLoading: kpisLoading } = useQuery({
     queryKey: ['dashboard-kpis-analytics', dateRange, accountIds],
@@ -783,6 +807,10 @@ function PanoramicaTab({
         </Card>}
       </div>
 
+      {salesSplit.isError ? <QueryError message={t('analytics.revenueSplitError')} retry={salesSplit.refetch} />
+        : salesSplit.isLoading ? <p role="status">{t('common.loading')}</p>
+        : salesSplit.data && <ComparableSales data={salesSplit.data} requestedDays={requestedDays} />}
+
       <Card>
         <CardHeader className="pb-3">
           <div className="flex items-start justify-between gap-2">
@@ -1051,29 +1079,35 @@ function PanoramicaTab({
       <Card>
         <CardHeader>
           <CardTitle>{t('analytics.ordersByHour')}</CardTitle>
-          <CardDescription>{t('analytics.ordersByHourDesc')}</CardDescription>
+          <CardDescription>
+            {t('analytics.ordersByHourDesc')}{timezone && !vendorOnly && ' · ' + (timezone === 'marketplace' ? t('analytics.hourly.marketplace') : timezone)}
+          </CardDescription>
         </CardHeader>
         <CardContent>
-          <div className="h-[300px]">
-            {ordersByHour && ordersByHour.some((d) => d.orders > 0) ? (
+          {hourlyError ? <QueryError message={t('analytics.hourly.error')} retry={retryHourly} />
+            : hourlyAvailable ? (
+            <div className="space-y-2">
+              {hourlyCoverage !== 'full' && <p className="text-sm text-muted-foreground">{t('analytics.hourly.partial')}</p>}
+              {isMixed && !hasHourlyVendor && <p className="text-sm text-muted-foreground">{t('analytics.hourly.vendorUnavailable')}</p>}
+              {hasHourlyVendor && <p className="text-sm text-muted-foreground">{t('analytics.hourly.vendorNote')}</p>}
+              <div className="h-[300px]">
               <ResponsiveContainer width="100%" height="100%">
                 <BarChart data={ordersByHour}>
                   <CartesianGrid strokeDasharray="3 3" />
                   <XAxis dataKey="hour" tickFormatter={(hour) => `${String(hour).padStart(2, '0')}:00`} />
-                  <YAxis />
+                  <YAxis allowDecimals={false} />
                   <Tooltip
                     labelFormatter={(hour) => `${String(hour).padStart(2, '0')}:00`}
-                    formatter={(value: number) => [formatNumber(value), t('common.orders')]}
+                    formatter={(value: number, name: string) => [formatNumber(value), name]}
                   />
-                  <Bar dataKey="orders" fill={BAR_V_FILL} radius={[4, 4, 0, 0]} maxBarSize={32} />
+                  <Legend />
+                  {hasHourlySeller && <Bar name={t('analytics.hourly.seller')} dataKey="orders" fill={BAR_V_FILL} radius={[4, 4, 0, 0]} maxBarSize={32} />}
+                  {hasHourlyVendor && <Bar name={t('analytics.hourly.vendor')} dataKey="vendor_purchase_orders" fill={VENDOR_COLOR} radius={[4, 4, 0, 0]} maxBarSize={32} />}
                 </BarChart>
               </ResponsiveContainer>
-            ) : (
-              <div className="h-full flex items-center justify-center text-sm text-muted-foreground">
-                {t('analytics.ordersByHourEmpty')}
               </div>
-            )}
-          </div>
+            </div>
+          ) : <p className="text-sm text-muted-foreground">{t(vendorOnly ? 'analytics.hourly.vendorUnavailable' : 'analytics.ordersByHourEmpty')}</p>}
         </CardContent>
       </Card>
 
@@ -1095,17 +1129,17 @@ function PanoramicaTab({
             <div className="space-y-2">
               <p className="text-sm text-muted-foreground">{t('analytics.conversionRate')}</p>
               <p className="text-2xl font-bold">
-                {kpis?.conversion_rate.is_available
-                  ? `${(kpis.conversion_rate.value || 0).toFixed(1)}%`
-                  : 'N/A'}
+                {kpis?.conversion_rate.is_available && kpis.conversion_rate.value != null
+                  ? formatPercentValue(kpis.conversion_rate.value)
+                  : unavailable}
               </p>
             </div>
             <div className="space-y-2">
               <p className="text-sm text-muted-foreground">{t('analytics.returnRate')}</p>
               <p className="text-2xl font-bold">
-                {kpis?.return_rate.is_available
-                  ? `${(kpis.return_rate.value || 0).toFixed(1)}%`
-                  : 'N/A'}
+                {kpis?.return_rate.is_available && kpis.return_rate.value != null
+                  ? formatPercentValue(kpis.return_rate.value)
+                  : unavailable}
               </p>
             </div>
             <div className="space-y-2">
@@ -1452,6 +1486,7 @@ function PanoramicaTab({
           }
         />
       )}
+      <HistoryCoverage accountIds={accountIds} />
     </div>
   )
 }
@@ -1473,10 +1508,7 @@ function ResiTab({ active, dateRange, accountIds }: TabProps) {
     enabled: active,
   })
 
-  const returnReasonChartData = (returnsAnalytics?.reason_breakdown || []).slice(0, 6).map((entry) => ({
-    ...entry,
-    reason: entry.reason === 'Unknown' ? t('analytics.returns.unknownReason') : entry.reason,
-  }))
+  const { reasons: returnReasonChartData, topReason, showReason, showDisposition, showRate } = returnDetails(returnsAnalytics)
   const returnAsinChartData = (returnsAnalytics?.top_asins_by_returns || []).slice(0, 8).map((item) => ({
     ...item,
     displayLabel: truncateLabel(item.asin, 16),
@@ -1510,7 +1542,7 @@ function ResiTab({ active, dateRange, accountIds }: TabProps) {
 
   return (
     <div className="space-y-6">
-      <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-4">
+      <div className="grid gap-4 sm:grid-cols-[repeat(auto-fit,minmax(210px,1fr))]">
         <div className="rounded-lg border p-4">
           <p className="text-sm text-muted-foreground">{t('analytics.returns.totalReturns')}</p>
           <p className="mt-2 text-2xl font-bold">
@@ -1524,43 +1556,28 @@ function ResiTab({ active, dateRange, accountIds }: TabProps) {
             {formatOptionalPercent(returnsAnalytics?.summary.return_rate)}
           </p>
         </div>
-        <div className="rounded-lg border p-4">
+        {topReason && <div className="rounded-lg border p-4">
           <p className="text-sm text-muted-foreground">{t('analytics.returns.topReason')}</p>
-          <p className="mt-2 text-2xl font-bold">
-            {!returnsAnalytics?.summary.total_returns
-              ? '—'
-              : returnsAnalytics.summary.top_reason &&
-                returnsAnalytics.summary.top_reason !== 'Unknown'
-              ? returnsAnalytics.summary.top_reason
-              : t('analytics.returns.unknownReason')}
-          </p>
-        </div>
-        <div className="rounded-lg border p-4">
+          <p className="mt-2 text-2xl font-bold">{topReason}</p>
+        </div>}
+        {highestReturnRateAsin && <div className="rounded-lg border p-4">
           <p className="text-sm text-muted-foreground">{t('analytics.returns.highestRateAsin')}</p>
-          {highestReturnRateAsin ? (
-            <>
-              <p className="mt-2 text-2xl font-bold">{highestReturnRateAsin.asin}</p>
-              <p className="mt-1 text-sm text-muted-foreground">
-                {formatOptionalPercent(highestReturnRateAsin.return_rate)}
-              </p>
-            </>
-          ) : (
-            <p className="mt-2 text-2xl font-bold">{t('analytics.returns.highestRateEmpty')}</p>
-          )}
-        </div>
+          <p className="mt-2 text-2xl font-bold">{highestReturnRateAsin.asin}</p>
+          <p className="mt-1 text-sm text-muted-foreground">{formatOptionalPercent(highestReturnRateAsin.return_rate)}</p>
+        </div>}
       </div>
 
       <ReturnsCoverageNote summary={returnsAnalytics?.summary} />
 
-      <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
-        <Card>
+      {(returnReasonChartData.length > 0 || returnAsinChartData.length > 0) && (
+      <div className="grid gap-4 xl:grid-flow-col xl:auto-cols-fr">
+        {returnReasonChartData.length > 0 && <Card>
           <CardHeader>
             <CardTitle>{t('analytics.returns.reasonBreakdown')}</CardTitle>
             <CardDescription>{t('analytics.returns.reasonBreakdownDesc')}</CardDescription>
           </CardHeader>
           <CardContent>
             <div className="h-[320px]">
-              {returnReasonChartData.length > 0 ? (
                 <ResponsiveContainer width="100%" height="100%">
                   <PieChart>
                     <Pie
@@ -1589,23 +1606,17 @@ function ResiTab({ active, dateRange, accountIds }: TabProps) {
                     <Legend />
                   </PieChart>
                 </ResponsiveContainer>
-              ) : (
-                <div className="flex h-full items-center justify-center text-sm text-muted-foreground">
-                  {t('analytics.returns.noReasonData')}
-                </div>
-              )}
             </div>
           </CardContent>
-        </Card>
+        </Card>}
 
-        <Card>
+        {returnAsinChartData.length > 0 && <Card>
           <CardHeader>
             <CardTitle>{t('analytics.returns.topReturnedAsins')}</CardTitle>
             <CardDescription>{t('analytics.returns.topReturnedAsinsDesc')}</CardDescription>
           </CardHeader>
           <CardContent>
             <div className="h-[320px]">
-              {returnAsinChartData.length > 0 ? (
                 <ResponsiveContainer width="100%" height="100%">
                   <BarChart
                     data={returnAsinChartData}
@@ -1642,24 +1653,19 @@ function ResiTab({ active, dateRange, accountIds }: TabProps) {
                     />
                   </BarChart>
                 </ResponsiveContainer>
-              ) : (
-                <div className="flex h-full items-center justify-center text-sm text-muted-foreground">
-                  {t('analytics.returns.noAsinData')}
-                </div>
-              )}
             </div>
           </CardContent>
-        </Card>
+        </Card>}
       </div>
+      )}
 
-      <Card>
+      {returnTrendChartData.length > 0 && <Card>
         <CardHeader>
           <CardTitle>{t('analytics.returns.trend')}</CardTitle>
           <CardDescription>{t('analytics.returns.trendDesc')}</CardDescription>
         </CardHeader>
         <CardContent>
           <div className="h-[320px]">
-            {returnTrendChartData.length > 0 ? (
               <ResponsiveContainer width="100%" height="100%">
                 <LineChart
                   key={`${returnTrendChartData.length}_${returnTrendChartData[0]?.date ?? ''}_${returnTrendChartData[returnTrendChartData.length - 1]?.date ?? ''}`}
@@ -1702,31 +1708,25 @@ function ResiTab({ active, dateRange, accountIds }: TabProps) {
                   />
                 </LineChart>
               </ResponsiveContainer>
-            ) : (
-              <div className="flex h-full items-center justify-center text-sm text-muted-foreground">
-                {t('analytics.returns.noData')}
-              </div>
-            )}
           </div>
         </CardContent>
-      </Card>
+      </Card>}
 
-      <Card>
+      {!!returnsAnalytics?.top_asins_by_returns?.length && <Card>
         <CardHeader>
           <CardTitle>{t('analytics.returns.detailTitle')}</CardTitle>
           <CardDescription>{t('analytics.returns.detailDesc')}</CardDescription>
         </CardHeader>
         <CardContent>
-          {returnsAnalytics?.top_asins_by_returns?.length ? (
             <div className="overflow-x-auto">
               <table className="w-full text-sm">
                 <thead>
                   <tr className="border-b">
                     <th className="px-2 py-3 text-left font-medium">{t('reports.asin')}</th>
                     <th className="px-2 py-3 text-right font-medium">{t('analytics.returns.quantityReturned')}</th>
-                    <th className="px-2 py-3 text-left font-medium">{t('analytics.returns.primaryReason')}</th>
-                    <th className="px-2 py-3 text-left font-medium">{t('analytics.returns.disposition')}</th>
-                    <th className="px-2 py-3 text-right font-medium">{t('analytics.returns.overallRate')}</th>
+                    {showReason && <th className="px-2 py-3 text-left font-medium">{t('analytics.returns.primaryReason')}</th>}
+                    {showDisposition && <th className="px-2 py-3 text-left font-medium">{t('analytics.returns.disposition')}</th>}
+                    {showRate && <th className="px-2 py-3 text-right font-medium">{t('analytics.returns.overallRate')}</th>}
                   </tr>
                 </thead>
                 <tbody>
@@ -1741,27 +1741,22 @@ function ResiTab({ active, dateRange, accountIds }: TabProps) {
                       <td className="px-2 py-3 text-right align-top">
                         {formatNumber(item.quantity_returned)}
                       </td>
-                      <td className="px-2 py-3 align-top">
-                        {item.primary_reason || t('analytics.returns.unknownReason')}
-                      </td>
-                      <td className="px-2 py-3 align-top">
-                        {item.disposition || t('analytics.returns.unavailable')}
-                      </td>
-                      <td className="px-2 py-3 text-right align-top">
+                      {showReason && <td className="px-2 py-3 align-top">
+                        {knownReturnDetail(item.primary_reason) ?? t('analytics.returns.unavailable')}
+                      </td>}
+                      {showDisposition && <td className="px-2 py-3 align-top">
+                        {knownReturnDetail(item.disposition) ?? t('analytics.returns.unavailable')}
+                      </td>}
+                      {showRate && <td className="px-2 py-3 text-right align-top">
                         {formatOptionalPercent(item.return_rate)}
-                      </td>
+                      </td>}
                     </tr>
                   ))}
                 </tbody>
               </table>
             </div>
-          ) : (
-            <div className="flex min-h-[180px] items-center justify-center text-sm text-muted-foreground">
-              {t('analytics.returns.noAsinData')}
-            </div>
-          )}
         </CardContent>
-      </Card>
+      </Card>}
     </div>
   )
 }
@@ -1788,18 +1783,8 @@ function AdsVsOrganicTab({
   const [campaignPage, setCampaignPage] = useState(0)
   const { hash } = useLocation()
 
-  const { data: adsVsOrganicData, isLoading: adsVsOrganicLoading, isError: adsVsOrganicError } = useQuery<AdsVsOrganicResponse>({
-    queryKey: ['ads-vs-organic', dateRange, trendAccountIds, analyticsGroupBy, selectedAsin, language],
-    queryFn: () => analyticsApi.getAdsVsOrganic({
-      date_from: dateRange.start,
-      date_to: dateRange.end,
-      group_by: analyticsGroupBy,
-      account_ids: trendAccountIds.length > 0 ? trendAccountIds : undefined,
-      language,
-      ...(selectedAsin !== ALL_ASINS_VALUE ? { asin: selectedAsin } : {}),
-    }),
-    enabled: active,
-  })
+  const { data: adsVsOrganicData, isLoading: adsVsOrganicLoading, isError: adsVsOrganicError } =
+    useSalesSplit({ active, dateRange, accountIds: trendAccountIds }, selectedAsin)
 
   const { data: accountsList = [] } = useQuery<AmazonAccount[]>({
     queryKey: ['accounts'],
@@ -1837,7 +1822,7 @@ function AdsVsOrganicTab({
   const ads = adsVsOrganicData?.ads_coverage
   const hasRetailReports = retail === 'full' || retail === 'partial'
   const hasAdsReports = ads === 'full' || ads === 'partial'
-  const fullCoverage = retail === 'full' && ads === 'full'
+  const fullCoverage = adsVsOrganicData?.granularity !== 'mixed' && retail === 'full' && ads === 'full' && !!currency && (adsVsOrganicData?.currencies?.length ?? 0) <= 1
   const hasAdsSplit = fullCoverage && adsVsOrganicData?.summary.organic_sales.value != null
   const hasAdsShare = hasAdsSplit && (adsVsOrganicData?.summary.total_sales.value ?? 0) > 0
   const periodLabel = t('analytics.vsPreviousPeriod')
@@ -1854,7 +1839,6 @@ function AdsVsOrganicTab({
   const currentCampaignPage = Math.min(campaignPage, lastCampaignPage)
   const campaignOffset = currentCampaignPage * CAMPAIGN_PAGE_SIZE
   const visibleCampaigns = campaignTotals.slice(campaignOffset, campaignOffset + CAMPAIGN_PAGE_SIZE)
-  const hasCampaignSales = campaignTotals.some((campaign) => Number(campaign.sales) > 0)
 
   const adsEffectiveGroupBy = adsVsOrganicData?.group_by ?? analyticsGroupBy
   const adsChartData = hasAdsSplit ? (adsVsOrganicData?.time_series || []).flatMap(point => {
@@ -1894,7 +1878,9 @@ function AdsVsOrganicTab({
 
   return (
     <div className="space-y-6">
-      {showNoAdsBanner && (
+      {campaignTotals.some(row => row.sales == null) &&
+        <Alert><AlertDescription>{t('analytics.incompleteAttribution')}</AlertDescription></Alert>}
+      {showNoAdsBanner && !hasAdsReports && !adsDataFrom && !advertisingData?.campaigns?.length && (
         <Alert variant="warning">
           <AlertTriangle className="h-4 w-4" />
           <AlertTitle>{t('advertising.noAdsConnectionsTitle')}</AlertTitle>
@@ -1906,10 +1892,14 @@ function AdsVsOrganicTab({
           </AlertDescription>
         </Alert>
       )}
+      {adsVsOrganicData && <ComparableSales data={adsVsOrganicData} compact
+        requestedDays={1 + Math.round((Date.parse(dateRange.end) - Date.parse(dateRange.start)) / 86400000)} />}
       {adsVsOrganicData && !hasAdsSplit && (
         <Alert>
           <AlertDescription>
-            <p>{t(fullCoverage ? 'analytics.splitIncomparable' : 'analytics.splitRequiresReports')}</p>
+            <p>{t(adsVsOrganicData.granularity === 'mixed' ? 'analytics.commonDays.mixed'
+              : adsVsOrganicData.comparable_summary && !fullCoverage ? 'analytics.commonDays.partial'
+              : fullCoverage ? 'analytics.splitIncomparable' : 'analytics.splitRequiresReports')}</p>
             {retail !== 'full' && (
               <p>
                 {t(`analytics.retailCoverage.${retail || 'unknown'}`)}{' '}
@@ -2109,9 +2099,7 @@ function AdsVsOrganicTab({
                       <th className="text-right py-3 px-4 font-medium">{t('reports.clicks')}</th>
                       <th className="text-right py-3 px-4 font-medium">{t('reports.ctr')}</th>
                       <th className="text-right py-3 px-4 font-medium">{t('reports.acos')}</th>
-                      {hasCampaignSales && (
-                        <th className="text-right py-3 px-4 font-medium">{t('reports.roas')}</th>
-                      )}
+                      <th className="text-right py-3 px-4 font-medium">{t('reports.roas')}</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -2121,28 +2109,21 @@ function AdsVsOrganicTab({
                           <CampaignLink accountId={campaign.account_id} campaignId={campaign.campaign_id} name={campaign.campaign_name} dateRange={dateRange} />
                         </td>
                         <td className="py-3 px-4 text-right">{formatCurrency(Number(campaign.spend), campaign.currency)}</td>
-                        <td className="py-3 px-4 text-right">{campaign.sales == null ? '-' : formatCurrency(Number(campaign.sales), campaign.currency)}</td>
+                        <td className="py-3 px-4 text-right">{campaign.sales == null ? '—' : formatCurrency(Number(campaign.sales), campaign.currency)}</td>
                         <td className="py-3 px-4 text-right">{formatNumber(campaign.impressions)}</td>
                         <td className="py-3 px-4 text-right">{formatNumber(campaign.clicks)}</td>
                         <td className="py-3 px-4 text-right">
-                          {campaign.impressions > 0
-                            ? `${Number(campaign.ctr).toFixed(2)}%`
-                            : '-'}
+                          {campaign.ctr != null && campaign.impressions > 0
+                            ? formatDecimal(Number(campaign.ctr)) + '%' : '—'}
                         </td>
                         <td className="py-3 px-4 text-right">
-                          {Number(campaign.sales) > 0 ? (
-                            `${Number(campaign.acos).toFixed(1)}%`
-                          ) : Number(campaign.spend) > 0 ? (
-                            <span className="text-destructive">{t('reports.acosNoSales')}</span>
-                          ) : (
-                            '-'
-                          )}
+                          {campaign.sales != null && Number(campaign.sales) > 0 && campaign.acos != null
+                            ? formatDecimal(Number(campaign.acos), 1) + '%' : '—'}
                         </td>
-                        {hasCampaignSales && (
-                          <td className="py-3 px-4 text-right">
-                            {Number(campaign.spend) > 0 ? Number(campaign.roas).toFixed(2) : '-'}
-                          </td>
-                        )}
+                        <td className="py-3 px-4 text-right">
+                          {campaign.sales != null && Number(campaign.spend) > 0 && campaign.roas != null
+                            ? formatDecimal(Number(campaign.roas)) + '×' : '—'}
+                        </td>
                       </tr>
                     ))}
                   </tbody>
@@ -2162,7 +2143,7 @@ function AdsVsOrganicTab({
                 </div>
               )}
             </div>
-          ) : !showNoAdsBanner && adsDataFrom ? (
+          ) : adsDataFrom ? (
             <div className="py-8 text-center text-muted-foreground space-y-1">
               <p>{t('advertising.noDataInPeriodTitle')}</p>
               <p className="text-sm">
@@ -2378,8 +2359,7 @@ function ExportTab({ accountIds }: { accountIds: string[] }) {
           </Button>
         </CardContent>
       </Card>
-      <QuarterlyReportCard />
-      <ScheduledReportsPanel />
+      <QuarterlyReportCard key={accountIds.join(',')} initialAccountIds={accountIds} />
       {exportModalOpen && (
         <ExportModal
           key={accountIds.join(',')}

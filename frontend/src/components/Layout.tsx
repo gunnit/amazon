@@ -10,7 +10,6 @@ import {
   Megaphone,
   Globe,
   Presentation,
-  Newspaper,
   Target,
   Bell,
   BookOpen,
@@ -55,7 +54,6 @@ const navGroups: { key: string; items: NavItemDef[] }[] = [
     items: [
       { key: 'nav.marketResearch', href: '/market-research', icon: Globe },
       { key: 'nav.brandAnalysis', href: '/brand-analysis', icon: Presentation },
-      { key: 'nav.brandIntelligence', href: '/brand-intelligence', icon: Newspaper },
       { key: 'nav.recommendations', href: '/recommendations', icon: Target },
     ],
   },

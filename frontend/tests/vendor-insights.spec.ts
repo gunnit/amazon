@@ -87,12 +87,9 @@ test('Vendor requests are manual, scoped to active Vendor accounts and polled by
   expect(csv).not.toContain('Totale Amazon')
 })
 
-test('daily ranges require 1 to 15 days, forecast has no dates, account and report changes isolate results', async ({ page }) => {
-  const calls = await setup(page, 'admin', ({ id, params }) => {
+test('daily ranges require 1 to 15 days, demand forecasts are hidden, account and report changes isolate results', async ({ page }) => {
+  const calls = await setup(page, 'admin', ({ id }) => {
     if (id === second) return { status: 'error', error: 'PRIVATE_EXCEPTION customer-identifier' }
-    if (params.kind === 'forecast') return { status: 'ready', rows: [
-      { ...day, asin: 'B0FORECAST', end_date: '2026-12-09', generated_on: '2026-12-01', mean: 45.5, p70: 52, p80: null, p90: 74 },
-    ] }
     return { status: 'ready', rows: [{ ...day, asin: 'B0MARGIN00', net_ppm: -1.25 }] }
   }, 'en')
   await page.goto(url + '&account_id=' + vendor)
@@ -116,20 +113,14 @@ test('daily ranges require 1 to 15 days, forecast has no dates, account and repo
   expect(calls.at(-1)?.params).toEqual({ kind: 'margin', ...dateRange, start_date: '2026-11-25' })
   await start.fill(dateRange.end_date)
   await expect(page.getByText('-1.25%')).toBeVisible()
-  await page.getByRole('button', { name: 'Forecast' }).click()
-  await expect(start).toHaveCount(0)
-  await expect(page.getByText('Issued by Amazon · 2026-12-01')).toBeVisible()
-  await expect(page.getByRole('row', { name: /B0FORECAST/ }).getByRole('cell')).toHaveText([
-    '2026-12-03 – 2026-12-09', '45.5', '52', '—', '74',
-  ])
-  expect(calls.at(-1)?.params).toEqual({ kind: 'forecast' })
+  await expect(page.getByRole('button', { name: 'Forecast' })).toHaveCount(0)
   await page.getByRole('button', { name: 'Request from Amazon' }).click()
-  await expect.poll(() => calls.at(-1)).toEqual({ id: vendor, method: 'POST', params: { kind: 'forecast' } })
+  await expect.poll(() => calls.at(-1)).toEqual({ id: vendor, method: 'POST', params: { kind: 'margin', ...dateRange, start_date: dateRange.end_date } })
   await page.getByRole('combobox', { name: 'Vendor account' }).selectOption(second)
   await expect(page.getByText(/Report unavailable/)).toBeVisible()
-  await expect(page.getByText('B0FORECAST')).toHaveCount(0)
+  await expect(page.getByText('B0MARGIN00')).toHaveCount(0)
   expect(await page.locator('main').innerHTML()).not.toContain('PRIVATE_EXCEPTION')
-  expect(calls.at(-1)).toEqual({ id: second, method: 'GET', params: { kind: 'forecast' } })
+  expect(calls.at(-1)).toEqual({ id: second, method: 'GET', params: { kind: 'margin', ...dateRange, start_date: dateRange.end_date } })
   expect(calls.filter(call => call.method === 'POST')).toHaveLength(1)
 })
 

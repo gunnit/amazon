@@ -18,7 +18,6 @@ const ProductAnalytics = lazy(() => import('@/pages/ProductAnalytics'))
 const Forecasts = lazy(() => import('@/pages/Forecasts'))
 const MarketResearch = lazy(() => import('@/pages/MarketResearch'))
 const BrandAnalysis = lazy(() => import('@/pages/BrandAnalysis'))
-const BrandIntelligence = lazy(() => import('@/pages/BrandIntelligence'))
 const Catalog = lazy(() => import('@/pages/Catalog'))
 const Recommendations = lazy(() => import('@/pages/Recommendations'))
 const Settings = lazy(() => import('@/pages/Settings'))
@@ -122,16 +121,8 @@ function App() {
                 </ErrorBoundary>
               }
             />
-            <Route
-              path="brand-intelligence"
-              element={
-                <ErrorBoundary>
-                  <BrandIntelligence />
-                </ErrorBoundary>
-              }
-            />
-            {/* Old Brand Pulse path redirects to the repositioned reader. */}
-            <Route path="brand-pulse" element={<Navigate to="/brand-intelligence" replace />} />
+            <Route path="brand-intelligence" element={<Navigate to="/performance" replace />} />
+            <Route path="brand-pulse" element={<Navigate to="/performance?tab=ads-vs-organic" replace />} />
             <Route path="catalog" element={<Catalog />} />
             <Route path="recommendations" element={<Recommendations />} />
             <Route path="alerts" element={<Alerts />} />

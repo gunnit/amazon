@@ -255,7 +255,7 @@ export function VendorReportPanel({ accounts, selectedIds }: { accounts: AmazonA
               </select>
             </label>
             <div className="flex flex-wrap gap-1 rounded-md bg-muted p-1" role="group" aria-label="Report">
-              {(['traffic', 'margin', 'forecast'] as const).map(item =>
+              {(['traffic', 'margin'] as const).map(item =>
                 <Button key={item} size="sm" className="h-8 px-3" aria-pressed={kind === item}
                   variant={kind === item ? 'default' : 'ghost'} onClick={() => setKind(item)}>{names[item]}</Button>)}
             </div>

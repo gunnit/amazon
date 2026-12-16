@@ -13,12 +13,6 @@ from reportlab.lib.units import cm
 from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
 
-def _fmt_number(value: Optional[float], digits: int = 2) -> str:
-    if value is None:
-        return "N/A"
-    return f"{value:,.{digits}f}"
-
-
 def _fmt_eur(value: Optional[float]) -> str:
     if value is None:
         return "N/A"
@@ -127,7 +121,6 @@ class ForecastInsightsPdfBuilder:
                 "type": "Tipo previsione",
                 "model": "Modello",
                 "horizon": "Orizzonte",
-                "confidence": "Confidenza",
                 "generated": "Generato il",
                 "summary": "Executive Summary",
                 "kpis": "Forecast KPIs",
@@ -146,8 +139,6 @@ class ForecastInsightsPdfBuilder:
                 "avg_period": "Media mensile" if self.is_monthly else "Media giornaliera",
                 "peak_period": "Mese di picco" if self.is_monthly else "Giorno di picco",
                 "peak_value": "Fatturato di picco",
-                "mape": "MAPE",
-                "rmse": "RMSE",
             }
         return {
             "account": "Account",
@@ -155,7 +146,6 @@ class ForecastInsightsPdfBuilder:
             "type": "Forecast Type",
             "model": "Model",
             "horizon": "Horizon",
-            "confidence": "Confidence",
             "generated": "Generated At",
             "summary": "Executive Summary",
             "kpis": "Forecast KPIs",
@@ -174,8 +164,6 @@ class ForecastInsightsPdfBuilder:
             "avg_period": "Average Monthly" if self.is_monthly else "Average Daily",
             "peak_period": "Peak Month" if self.is_monthly else "Peak Day",
             "peak_value": "Peak Revenue",
-            "mape": "MAPE",
-            "rmse": "RMSE",
         }
 
     def _horizon_label(self) -> str:
@@ -208,7 +196,6 @@ class ForecastInsightsPdfBuilder:
             [labels["type"], self.forecast_type],
             [labels["model"], self.model_used],
             [labels["horizon"], self._horizon_label()],
-            [labels["confidence"], f"{int(self.confidence_interval * 100)}%"],
             [
                 labels["generated"],
                 self.generated_at.strftime("%Y-%m-%d %H:%M") if self.generated_at else "N/A",
@@ -239,14 +226,11 @@ class ForecastInsightsPdfBuilder:
         elements.append(Paragraph(self.analysis.get("summary", ""), self.styles["body"]))
 
         elements.append(Paragraph(labels["kpis"], self.styles["section"]))
-        mape_val = self.metrics.get("mape")
         kpi_rows = [
             [labels["total_forecast"], _fmt_eur(self.metrics.get("total_predicted"))],
             [labels["avg_period"], _fmt_eur(self.metrics.get("avg_daily"))],
             [labels["peak_period"], str(self.metrics.get("peak_day") or "N/A")],
             [labels["peak_value"], _fmt_eur(self.metrics.get("peak_value"))],
-            [labels["mape"], f"{_fmt_number(mape_val)}%" if mape_val is not None else "N/A"],
-            [labels["rmse"], _fmt_eur(self.metrics.get("rmse"))],
         ]
         kpi_table = Table(kpi_rows, colWidths=[5.0 * cm, 10.8 * cm])
         kpi_table.setStyle(
