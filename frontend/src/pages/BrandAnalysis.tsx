@@ -471,9 +471,14 @@ export default function BrandAnalysis() {
     [accounts, selectedAccount],
   )
 
+  const [reruns, setReruns] = useState<Record<string, string>>({})
+  const rerunId = selectedJobId && reruns[selectedJobId]
   const jobsQuery = useQuery<BrandAnalysisListItem[]>({
     queryKey: ['brand-analysis'],
     queryFn: () => brandAnalysisApi.list(),
+    refetchInterval: (query) =>
+      rerunId && query.state.data?.some(job => job.id === rerunId && runningStatuses.includes(job.status))
+        ? 5000 : false,
   })
 
   const selectedJobQuery = useQuery<BrandAnalysisJob>({
@@ -506,6 +511,7 @@ export default function BrandAnalysis() {
     const marker = `${selectedJob.id}:${selectedJob.status}`
     if (notifiedRef.current === marker) return
     notifiedRef.current = marker
+    void queryClient.invalidateQueries({ queryKey: ['brand-analysis'], exact: true })
     toast({
       variant: outcome.variant,
       title: t(outcome.titleKey),
@@ -514,7 +520,7 @@ export default function BrandAnalysis() {
           ? `${selectedJob.brand_name} — ${t('brandAnalysis.toast.completedWithLimitationsBody')}`
           : selectedJob.brand_name,
     })
-  }, [selectedJob, t, toast])
+  }, [selectedJob, t, toast, queryClient])
 
   const selectedJobFromList = jobsQuery.data?.find((job) => job.id === selectedJobId)
   const selectedJobDataSource = modeToDataSource(selectedJob?.mode)
@@ -523,6 +529,8 @@ export default function BrandAnalysis() {
   const sourceYears = new Set(selectedJob?.source_files.map((file) => file.year) || [])
   const hasBothManualFiles = sourceYears.has(2024) && sourceYears.has(2025)
   const isRunning = isJobInFlight(selectedJob)
+  const isRerun = selectedJob?.status === 'completed' || selectedJob?.status === 'completed_with_limitations'
+  const rerunPending = rerunId && jobsQuery.data?.some(job => job.id === rerunId && runningStatuses.includes(job.status))
   const isWaitingForUser = selectedJob?.status === 'waiting_for_user_action'
   const canStart =
     !!selectedJob &&
@@ -597,6 +605,20 @@ export default function BrandAnalysis() {
     },
   })
 
+  // The upload panel, the main button and automatic starts can target the same report.
+  const starts = useRef(new Map<string, Promise<BrandAnalysisJob>>())
+  const startOnce = (id: string) => {
+    const pending = starts.current.get(id)
+    if (pending) return pending
+    const request = brandAnalysisApi.start(id).then(job => {
+      queryClient.setQueryData(['brand-analysis', job.id], job)
+      if (job.id !== id) setReruns(previous => ({ ...previous, [id]: job.id }))
+      return job
+    }).finally(() => starts.current.delete(id))
+    starts.current.set(id, request)
+    return request
+  }
+
   // "Crea da Helium 10": one Market Tracker 360 market becomes a prospect
   // deck; the brand field picks the brand's rows when the market mixes brands.
   const helium10Mutation = useMutation({
@@ -609,7 +631,7 @@ export default function BrandAnalysis() {
         helium10_market_id: market.id,
       })
       setSelectedJobId(job.id)
-      return brandAnalysisApi.start(job.id)
+      return startOnce(job.id)
     },
     onSuccess: (job) => {
       setSelectedJobId(job.id)
@@ -635,7 +657,7 @@ export default function BrandAnalysis() {
   }
 
   const startMutation = useMutation({
-    mutationFn: (id: string) => brandAnalysisApi.start(id),
+    mutationFn: startOnce,
     onSuccess: (job) => {
       setSelectedJobId(job.id)
       queryClient.invalidateQueries({ queryKey: ['brand-analysis'] })
@@ -1396,6 +1418,10 @@ export default function BrandAnalysis() {
                 </p>
               </div>
 
+              {isRerun && selectedJob?.download_ready ? (
+                <p className="max-w-xl text-sm text-muted-foreground">{t('brandAnalysis.cta.rerunHint')}</p>
+              ) : null}
+
               {/* Compact at-a-glance progress; the stepper below carries step detail */}
               {isRunning ? (
                 <div className="flex max-w-2xl items-center gap-3 pt-1">
@@ -1418,7 +1444,7 @@ export default function BrandAnalysis() {
               <Button
                 type="button"
                 onClick={() => selectedJobId && startMutation.mutate(selectedJobId)}
-                disabled={!canStart || isRunning || startMutation.isPending}
+                disabled={!canStart || isRunning || !!rerunPending || startMutation.isPending || helium10Mutation.isPending}
                 variant={selectedJob?.download_ready ? 'outline' : 'default'}
                 className={selectedJob?.download_ready ? ghostButton : inkButton}
               >
@@ -1427,7 +1453,7 @@ export default function BrandAnalysis() {
                 ) : (
                   <RefreshCw className="mr-2 h-4 w-4" />
                 )}
-                {selectedJob?.status === 'completed'
+                {isRerun
                   ? t('brandAnalysis.cta.rerun')
                   : t('brandAnalysis.cta.start')}
               </Button>
@@ -1740,7 +1766,7 @@ export default function BrandAnalysis() {
                         ? t('brandAnalysis.upload.allFilesReady')
                         : t('brandAnalysis.upload.filesProgress', { count: sourceYears.size })}
                     </p>
-                    {hasBothManualFiles && !isRunning ? (
+                    {hasBothManualFiles && !isRunning && !isRerun ? (
                       <Button
                         size="sm"
                         className={inkButton}
@@ -1878,10 +1904,9 @@ export default function BrandAnalysis() {
                     {job.download_ready ? (
                       <Button
                         variant="ghost"
-                        size="icon"
-                        className="h-8 w-8"
+                        size="sm"
+                        className="h-8 gap-1 px-2"
                         onClick={() => {
-                          setSelectedJobId(job.id)
                           brandAnalysisApi
                             .download(job.id)
                             .then((blob) =>
@@ -1893,7 +1918,7 @@ export default function BrandAnalysis() {
                         }}
                         aria-label={t('brandAnalysis.history.downloadRow', { brand: job.brand_name })}
                       >
-                        <Download className="h-4 w-4" />
+                        <Download className="h-4 w-4" /> PPTX
                       </Button>
                     ) : null}
                     {(job.status === 'failed' || job.status === 'cancelled') ? (

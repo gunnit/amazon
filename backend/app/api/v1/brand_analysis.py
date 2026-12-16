@@ -184,7 +184,7 @@ def _download_ready(job) -> bool:
     """A job is downloadable when it is completed and bytes can be located."""
     if job.status not in {"completed", "completed_with_limitations"}:
         return False
-    if job.artifact_data:
+    if job.has_artifact:
         return True
     ref = StorageRef.from_dict(job.storage_ref)
     return bool(ref and ref.backend == "s3" and ref.key)
@@ -298,11 +298,6 @@ async def upload_brand_analysis_export(
     if year not in {2024, 2025}:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Year must be 2024 or 2025")
 
-    service = BrandAnalysisService(db)
-    job = await service.get_job(job_id, organization.id)
-    if not job:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Brand analysis job not found")
-
     data = await file.read()
     max_bytes = settings.BRAND_ANALYSIS_MAX_UPLOAD_MB * 1024 * 1024
     if len(data) > max_bytes:
@@ -311,7 +306,12 @@ async def upload_brand_analysis_export(
             detail=f"File exceeds {settings.BRAND_ANALYSIS_MAX_UPLOAD_MB} MB upload limit",
         )
 
+    service = BrandAnalysisService(db)
+    job = await _editable_job(service, job_id, organization.id)
     try:
+        if _download_ready(job):
+            job = await service.copy_for_rerun(job, current_user.id, replacing_year=year)
+            job_id = job.id
         await service.save_source_file(
             job=job,
             year=year,
@@ -332,6 +332,15 @@ async def upload_brand_analysis_export(
     return _job_to_response(job)
 
 
+async def _editable_job(service: BrandAnalysisService, job_id: UUID, org_id: UUID):
+    job = await service.get_job_for_update(job_id, org_id)
+    if not job:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Brand analysis job not found")
+    if job.status in RUNNING_STATUSES or (job.status == "pending" and job.progress_step == "Queued"):
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=f"Job is already running ({job.status})")
+    return job
+
+
 @router.post("/{job_id}/start", response_model=BrandAnalysisJobResponse)
 async def start_brand_analysis_processing(
     job_id: UUID,
@@ -341,11 +350,7 @@ async def start_brand_analysis_processing(
 ):
     """Start deterministic analysis and PPTX generation."""
     service = BrandAnalysisService(db)
-    job = await service.get_job(job_id, organization.id)
-    if not job:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Brand analysis job not found")
-    if job.status in RUNNING_STATUSES:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=f"Job is already running ({job.status})")
+    job = await _editable_job(service, job_id, organization.id)
 
     from app.services.brand_analysis_service import _canonical_mode
 
@@ -370,6 +375,9 @@ async def start_brand_analysis_processing(
             detail="Internal data mode requires a connected Amazon account",
         )
 
+    if _download_ready(job):
+        job = await service.copy_for_rerun(job, current_user.id)
+        job_id = job.id
     job.status = "pending"
     job.progress_step = "Queued"
     job.progress_pct = 0
@@ -379,16 +387,14 @@ async def start_brand_analysis_processing(
     job.next_retry_at = None
     job.cancel_requested = False
     job.celery_task_id = None
-    job.started_at = None
+    job.started_at = job.heartbeat_at = job.updated_at = datetime.utcnow()
+    job.completed_at = None
     await db.commit()
-
-    import threading
 
     from app.services.brand_analysis_service import process_brand_analysis_job
 
     def _run_inline() -> None:
-        job.started_at = datetime.utcnow()
-        thread = threading.Thread(target=process_brand_analysis_job, args=(str(job.id),), daemon=True)
+        thread = threading.Thread(target=process_brand_analysis_job, args=(str(job_id),), daemon=True)
         thread.start()
 
     if settings.run_tasks_inline:
@@ -396,12 +402,10 @@ async def start_brand_analysis_processing(
         # job is dispatched deterministically (a blocking .delay() inside an
         # async route can stall the event loop).
         _run_inline()
-        await db.commit()
     else:
         try:
-            async_result = process_brand_analysis.delay(str(job.id))
+            async_result = process_brand_analysis.delay(str(job_id))
             job.celery_task_id = async_result.id
-            job.started_at = datetime.utcnow()
             await db.commit()
         except Exception:
             logger.exception(
@@ -410,7 +414,6 @@ async def start_brand_analysis_processing(
             )
             await db.rollback()
             _run_inline()
-            await db.commit()
 
     job = await service.get_job(job_id, organization.id)
     return _job_to_response(job)

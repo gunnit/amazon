@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import io
 import json
 import logging
 import math
 import re
+import threading
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -16,7 +18,7 @@ from uuid import UUID
 import pandas as pd
 from sqlalchemy import and_, delete, func, select, text as sa_text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import defer, selectinload
 
 from app.config import settings
 from app.models.amazon_account import AmazonAccount
@@ -2899,6 +2901,7 @@ class BrandAnalysisService:
         result = await self.db.execute(
             select(BrandAnalysisJob)
             .options(selectinload(BrandAnalysisJob.source_files))
+            .execution_options(populate_existing=True)
             .where(
                 BrandAnalysisJob.id == job_id,
                 BrandAnalysisJob.organization_id == org_id,
@@ -2906,10 +2909,46 @@ class BrandAnalysisService:
         )
         return result.scalar_one_or_none()
 
+    async def get_job_for_update(self, job_id: UUID, org_id: UUID) -> Optional[BrandAnalysisJob]:
+        return await self.db.scalar(
+            select(BrandAnalysisJob)
+            .where(BrandAnalysisJob.id == job_id, BrandAnalysisJob.organization_id == org_id)
+            .options(selectinload(BrandAnalysisJob.source_files))
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+
+    async def copy_for_rerun(
+        self, job: BrandAnalysisJob, user_id: UUID, *, replacing_year: Optional[int] = None,
+    ) -> BrandAnalysisJob:
+        """Keep finished downloads immutable. Only carry inputs into the new attempt."""
+        new = BrandAnalysisJob(
+            organization_id=job.organization_id, created_by_id=user_id, account_id=job.account_id,
+            brand_name=job.brand_name, language=job.language, mode=job.mode,
+            market_type=job.market_type, market_query=job.market_query, asin_list=job.asin_list,
+            source_files=[
+                BrandAnalysisSourceFile(
+                    organization_id=job.organization_id, uploaded_by_id=source.uploaded_by_id,
+                    year=source.year, filename=source.filename, content_type=source.content_type,
+                    file_size=source.file_size, file_data=source.file_data, row_count=source.row_count,
+                    columns=source.columns, column_validation=source.column_validation,
+                )
+                for source in job.source_files if source.year != replacing_year
+            ],
+        )
+        self.db.add(new)
+        await self.db.flush()
+        return new
+
     async def list_jobs(self, org_id: UUID, limit: int = 50, offset: int = 0) -> list[BrandAnalysisJob]:
         result = await self.db.execute(
             select(BrandAnalysisJob)
-            .options(selectinload(BrandAnalysisJob.source_files))
+            .options(
+                selectinload(BrandAnalysisJob.source_files).load_only(BrandAnalysisSourceFile.year),
+                defer(BrandAnalysisJob.metrics), defer(BrandAnalysisJob.narrative),
+                defer(BrandAnalysisJob.metric_provenance), defer(BrandAnalysisJob.data_coverage),
+                defer(BrandAnalysisJob.artifact_data),
+            )
             .where(BrandAnalysisJob.organization_id == org_id)
             .order_by(BrandAnalysisJob.created_at.desc())
             .offset(offset)
@@ -3210,7 +3249,19 @@ def _emit_terminal_notification_factory(session_factory):
     return _emit
 
 
+# Inline jobs share the web process's memory budget and Matplotlib state.
+_BRAND_WORKER_LOCK = threading.Lock()
+
+
 def process_brand_analysis_job(job_id: str) -> None:
+    with _BRAND_WORKER_LOCK:
+        try:
+            _process_brand_analysis_job(job_id)
+        finally:
+            gc.collect()
+
+
+def _process_brand_analysis_job(job_id: str) -> None:
     """Process a brand analysis job in a background worker or thread."""
     from app.db.session import db_url as _db_url
     from app.services.brand_analysis_sources import (
@@ -3244,7 +3295,8 @@ def process_brand_analysis_job(job_id: str) -> None:
                         "UPDATE brand_analysis_jobs "
                         "SET status = :status, progress_step = :step, progress_pct = :pct, "
                         "updated_at = :updated_at, heartbeat_at = :updated_at "
-                        "WHERE id = :rid"
+                        "WHERE id = :rid AND NOT cancel_requested "
+                        "AND status NOT IN ('completed', 'completed_with_limitations', 'failed', 'cancelled')"
                     ),
                     {
                         "status": status_,
@@ -3269,11 +3321,11 @@ def process_brand_analysis_job(job_id: str) -> None:
             async with _LocalSession() as pdb:
                 row = (
                     await pdb.execute(
-                        sa_text("SELECT cancel_requested FROM brand_analysis_jobs WHERE id = :rid"),
+                        sa_text("SELECT cancel_requested, status FROM brand_analysis_jobs WHERE id = :rid"),
                         {"rid": job_id},
                     )
                 ).first()
-            if row is None:
+            if row is None or row[1] in TERMINAL_STATUSES:
                 return None
             return True, bool(row[0])
         except Exception as exc:
@@ -3305,7 +3357,7 @@ def process_brand_analysis_job(job_id: str) -> None:
         """
         state = await _job_state()
         if state is None:
-            logger.info("Brand analysis job %s deleted mid-run; aborting", job_id)
+            logger.info("Brand analysis job %s removed or finalized mid-run; aborting", job_id)
             return True
         _, cancel_requested = state
         if cancel_requested:
@@ -3376,6 +3428,8 @@ def process_brand_analysis_job(job_id: str) -> None:
             job = result.scalar_one_or_none()
             if not job:
                 logger.error("Brand analysis job %s not found", job_id)
+                return
+            if job.status in TERMINAL_STATUSES or await _cancel_or_deleted():
                 return
 
             try:
@@ -3588,6 +3642,7 @@ def process_brand_analysis_job(job_id: str) -> None:
                         rows_2024, rows_2025, brand_name=job.brand_name
                     )
                     metrics["prospect"]["source"] = source
+                    del rows_2024, rows_2025
                 completeness = assess_data_completeness(parsed_2024, parsed_2025)
                 metrics["data_completeness"] = completeness
                 metrics["capability_matrix"] = capability_matrix
@@ -3621,6 +3676,9 @@ def process_brand_analysis_job(job_id: str) -> None:
                     source_name,
                 )
                 validate_metric_provenance_for_deck(metrics, provenance)
+                del parsed_2024, parsed_2025, adapter, source_by_year
+                db.expire(job, ["source_files"])
+                gc.collect()
 
                 if await _cancel_or_deleted():
                     return
@@ -3666,14 +3724,18 @@ def process_brand_analysis_job(job_id: str) -> None:
                 # delete or cancel that landed mid-run cannot be resurrected by
                 # writing the completed artifact back onto a vanished/cancelled row.
                 guard = await db.execute(
-                    select(BrandAnalysisJob).where(BrandAnalysisJob.id == UUID(job_id)).with_for_update()
+                    select(BrandAnalysisJob).where(BrandAnalysisJob.id == UUID(job_id))
+                    .with_for_update().execution_options(populate_existing=True)
                 )
                 fresh_job = guard.scalar_one_or_none()
                 if fresh_job is None:
                     logger.info("Brand analysis job %s deleted before completion; discarding artifact", job_id)
                     await db.rollback()
                     return
-                if fresh_job.cancel_requested or fresh_job.status in TERMINAL_STATUSES:
+                if fresh_job.status in TERMINAL_STATUSES:
+                    await db.rollback()
+                    return
+                if fresh_job.cancel_requested:
                     logger.info("Brand analysis job %s cancelled before completion; finalizing", job_id)
                     await db.rollback()
                     await _finalize_cancel()
@@ -3713,9 +3775,11 @@ def process_brand_analysis_job(job_id: str) -> None:
                 await db.rollback()
                 notify_args: Optional[dict] = None
                 async with _LocalSession() as fdb:
-                    fail_result = await fdb.execute(select(BrandAnalysisJob).where(BrandAnalysisJob.id == UUID(job_id)))
+                    fail_result = await fdb.execute(
+                        select(BrandAnalysisJob).where(BrandAnalysisJob.id == UUID(job_id)).with_for_update()
+                    )
                     failed_job = fail_result.scalar_one_or_none()
-                    if failed_job:
+                    if failed_job and failed_job.status not in TERMINAL_STATUSES:
                         # A delete or cancel that landed mid-run wins over the failure.
                         if failed_job.cancel_requested:
                             failed_job.status = "cancelled"

@@ -5,6 +5,7 @@ import logging
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import select
+from sqlalchemy.orm import load_only
 
 from workers.celery_app import celery_app
 from workers.tasks.scheduled_reports import run_async
@@ -36,13 +37,16 @@ def _is_stuck_brand_analysis_job(job, cutoff: datetime) -> bool:
 
     if job.status not in RUNNING_STATUSES and job.status not in RECOVERABLE_JOB_STATUSES:
         return False
-    activity_at = (
-        _as_utc_naive(getattr(job, "heartbeat_at", None))
-        or _as_utc_naive(getattr(job, "started_at", None))
-        or _as_utc_naive(getattr(job, "updated_at", None))
-        or _as_utc_naive(getattr(job, "created_at", None))
+    if job.status == "pending" and getattr(job, "progress_step", None) in {
+        "Waiting for source data", "Waiting for processing",
+    }:
+        return False
+    timestamps = (
+        _as_utc_naive(getattr(job, attr, None))
+        for attr in ("heartbeat_at", "started_at", "updated_at", "created_at")
     )
-    return bool(activity_at and activity_at <= _as_utc_naive(cutoff))
+    activity_at = max((value for value in timestamps if value is not None), default=None)
+    return activity_at is not None and activity_at <= _as_utc_naive(cutoff)
 
 
 @celery_app.task(bind=True, max_retries=1)
@@ -79,9 +83,14 @@ async def _recover_stuck_jobs(session_factory) -> dict:
     failed = 0
     async with session_factory() as db:
         result = await db.execute(
-            select(BrandAnalysisJob).where(
-                BrandAnalysisJob.status.in_(tuple(RUNNING_STATUSES) + RECOVERABLE_JOB_STATUSES),
-            )
+            select(BrandAnalysisJob)
+            .options(load_only(
+                BrandAnalysisJob.status, BrandAnalysisJob.progress_step, BrandAnalysisJob.cancel_requested,
+                BrandAnalysisJob.heartbeat_at, BrandAnalysisJob.started_at, BrandAnalysisJob.updated_at,
+                BrandAnalysisJob.created_at,
+            ))
+            .where(BrandAnalysisJob.status.in_(tuple(RUNNING_STATUSES) + RECOVERABLE_JOB_STATUSES))
+            .with_for_update(skip_locked=True)
         )
         for job in result.scalars().all():
             if not _is_stuck_brand_analysis_job(job, cutoff):
