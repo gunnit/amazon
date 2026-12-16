@@ -9,7 +9,7 @@ from sqlalchemy import select
 
 from app.api.deps import AdminOrganization, CurrentOrganization, DbSession
 from app.models.amazon_account import AmazonAccount
-from app.services.history_coverage import audit, AD_REPORTS
+from app.services.history_coverage import audit, AD_REPORTS, SELLER_REPORTS
 from app.services.history_repair import plan
 from app.config import settings
 from app.core.exceptions import AmazonAPIError
@@ -38,7 +38,7 @@ async def coverage(organization: CurrentOrganization, db: DbSession, account_ids
             src = section["source"]
             connected = (account.advertising_refresh_token_encrypted and account.advertising_profile_id
                          if src in AD_REPORTS else account.sp_api_refresh_token_encrypted)
-            if connected and not settings.DEV_FIXTURE_AMAZON_DIR:
+            if connected and src not in SELLER_REPORTS and not settings.DEV_FIXTURE_AMAZON_DIR:
                 section["next_window"] = next(iter(plan(report, src, 1)), None)
         report["can_import"] = not settings.DEV_FIXTURE_AMAZON_DIR
         result.append(report)
@@ -62,6 +62,8 @@ async def archive_format(account_id: UUID, organization: AdminOrganization, db: 
 @router.post("/{account_id}/archive")
 async def import_history(account_id: UUID, source: str, file: UploadFile,
                          organization: AdminOrganization, db: DbSession, confirm: str | None = None):
+    if settings.DEV_FIXTURE_AMAZON_DIR:
+        raise HTTPException(403, "Historical imports are disabled for simulated data")
     raw = await file.read(16000001)
     account = await db.scalar(select(AmazonAccount).where(
         AmazonAccount.id == account_id, AmazonAccount.organization_id == organization.id,

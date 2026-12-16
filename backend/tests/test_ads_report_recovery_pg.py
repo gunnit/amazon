@@ -457,3 +457,25 @@ async def test_locked_deferred_format_does_not_block_completed_report_download(a
     assert await resume(sessions, first, client) == 1
     locked.assert_awaited_once()
     assert await costs(sessions, first) == {day: 5}
+
+
+async def test_manual_single_report_failure_does_not_leave_phantom_pending_request(accounts, monkeypatch):
+    from app.services.history_repair import recover
+    sessions, ids = accounts
+    client = AmazonReports()
+
+    def cancel(**kwargs):
+        raise AmazonAPIError("Cancelled", error_code="REPORT_CANCELLED")
+
+    client.download_report_if_ready = cancel
+    monkeypatch.setattr(DataExtractionService, "_create_advertising_api_client",
+                        lambda _, account, organization: (client, account.advertising_profile_id))
+    day = date.today() - timedelta(days=8)
+    async with sessions() as db:
+        account = await db.get(AmazonAccount, ids[0])
+        with pytest.raises(ValueError, match="could not be completed"):
+            await recover(db, account, "sp_campaigns", [[day, day]])
+    async with sessions() as db:
+        from app.models.advertising import AdvertisingReportRequest
+        receipt = await db.scalar(select(AdvertisingReportRequest).where(AdvertisingReportRequest.account_id == ids[0]))
+        assert receipt.status == "failed" and receipt.last_error_code == "REPORT_CANCELLED"

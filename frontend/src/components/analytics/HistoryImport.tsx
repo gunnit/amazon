@@ -6,7 +6,7 @@ import { useAuthStore } from '@/store/authStore'
 import { Button } from '@/components/ui/button'
 import api from '@/services/api'
 
-type Review = { sha256: string; applied: boolean; rows: number; days: number; start: string; end: string; duplicate: boolean }
+type Review = { sha256: string; applied: boolean; rows: number; days: number; empty_days: number; start: string; end: string; duplicate: boolean }
 
 export function HistoryImport({ account, market, vendor }: { account: string; market: string; vendor: boolean }) {
   const { language } = useTranslation()
@@ -57,6 +57,9 @@ export function HistoryImport({ account, market, vendor }: { account: string; ma
         : 'Normalized UTF-8 comma-separated CSV. Use complete days only, YYYY-MM-DD dates and decimal points. Existing values are protected.'}</p>
       {source.startsWith('sp_') && <p>window = {vendor ? '14d' : '7d'}</p>}
       {/^s[bd]_/.test(source) && <p>window = native</p>}
+      {/^[a-z]{2}_/.test(source) && <p className="text-muted-foreground">{it
+        ? 'Solo se Amazon conferma un report vuoto, indica __EMPTY_REPORT__ in campaign_id e lascia vuoti nome, dimensioni e metriche. Non usarlo per i giorni mancanti.'
+        : 'Only for a confirmed empty report, enter __EMPTY_REPORT__ as campaign_id and leave the name, dimensions and metrics blank. Never use it for missing days.'}</p>}
       {['seller', 'vendor_sourcing'].includes(source) && <p>{it ? 'Riga totale giornaliera obbligatoria' : 'Required daily total row'} · asin = __DAILY_TOTAL__</p>}
       <p className="break-all font-mono text-xs">account_id = {account} · marketplace = {market}</p>
       <a className="block underline" download={source + '.csv'}
@@ -71,7 +74,10 @@ export function HistoryImport({ account, market, vendor }: { account: string; ma
       </Button>
       {error && <p role="alert" className="text-destructive">{error}</p>}
       {result && <div role="status" className="space-y-2">
-        <p>{result.rows} {it ? 'righe' : 'rows'} · {result.start} – {result.end}</p>
+        {result.empty_days > 0 && <p className="font-medium">{result.empty_days} {it
+          ? (result.empty_days === 1 ? 'giorno dichiarato' : 'giorni dichiarati') + ' senza attività. Verifica gli originali prima di confermare.'
+          : (result.empty_days === 1 ? 'day' : 'days') + ' declared empty. Verify the source reports before confirming.'}</p>}
+        <p>{result.rows} {it ? (result.rows === 1 ? 'riga' : 'righe') : (result.rows === 1 ? 'row' : 'rows')} · {result.start} – {result.end}</p>
         {result.duplicate || result.applied ? <p>{it ? 'File già acquisito' : 'File imported'}</p>
           : <Button type="button" size="sm" disabled={busy} onClick={() => send(result.sha256)}>
             {it ? 'Confermo i dati completi e importo' : 'Confirm full data and import'}

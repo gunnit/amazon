@@ -1,6 +1,7 @@
 """Plan bounded gap repair from observations, never from first/last campaign dates."""
 from collections import defaultdict
-from datetime import date, timedelta
+from datetime import date, datetime, time, timedelta
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import func, or_, select
 
@@ -12,11 +13,12 @@ from app.models.product import Product
 from app.models.sales_data import SalesData
 from app.models.vendor_sales_report import VendorSalesReportRequest as VendorReceipt
 from app.services.catalog_service import _marketplace_currency
-from app.services.data_extraction import (ADS_LOOKBACK_DAYS, ADS_REPORTS_BY_PRODUCT, DAILY_TOTAL_ASIN,
+from app.services.data_extraction import (ADS_LOOKBACK_DAYS, ADS_REPORTS_BY_PRODUCT,
                                           VENDOR_REPORT_LAG_DAYS)
-from app.services.seller_product_reports import current_seller_day
+from app.services.analytics_service import AnalyticsService
 
 ONE = timedelta(days=1)
+SELLER_REPORTS = ["orders", "returns"]
 AD_REPORTS = [kind for kinds in ADS_REPORTS_BY_PRODUCT.values() for kind in kinds]
 
 
@@ -66,21 +68,34 @@ async def audit(db, account, first, last, today=None):
     ).join(Campaign, Campaign.id == AdvertisingMetrics.campaign_id).where(
         Campaign.account_id == account.id, AdvertisingMetrics.date.between(first, last)
     ))).one()
-    daily = (await db.execute(select(
-        SalesData.date, SalesData.ordered_product_sales, SalesData.shipped_revenue,
-        SalesData.shipped_units, current_seller_day(SalesData)
-    ).where(SalesData.account_id == account.id, SalesData.date.between(first, last),
-            SalesData.asin == DAILY_TOTAL_ASIN))).all()
-    for day, ordered, shipped, units, reported in daily:
-        if (vendor and shipped is not None and units is not None) or (not vendor and ordered is not None):
-            valid["retail"].add(day)
-            if reported and not vendor:
-                valid["asin"].add(day)
-    if vendor:
-        valid["asin"] = set(await db.scalars(select(SalesData.date).where(
+    currency = _marketplace_currency(account.marketplace_country)
+    service = AnalyticsService(db)
+    for src in ("retail", "asin"):
+        valid[src] = set(await db.scalars(select(SalesData.date).where(
             SalesData.account_id == account.id, SalesData.date.between(first, last),
-            SalesData.asin != DAILY_TOTAL_ASIN, SalesData.shipped_revenue.is_not(None)
-        ).distinct()))
+            service._retail_proof([account.id], first, last, src == "asin", currency),
+            *([SalesData.shipped_units.is_not(None)] if vendor else []),
+        )))
+    if not vendor:
+        from app.services.history_evidence import HistoryEvidence, covers, seller_return_days, utc
+        from app.services.order_hours import _ZONES
+        valid["returns"] = {day for _, day in await seller_return_days(db, [account.id], first, last)}
+        zone = ZoneInfo(_ZONES.get(account.marketplace_country.upper(), "UTC"))
+        def midnight(day):
+            return utc(datetime.combine(day, time.min, zone))
+        proof = (await db.execute(select(HistoryEvidence.start_at, HistoryEvidence.end_at).where(
+            HistoryEvidence.account_id == account.id, HistoryEvidence.source == "orders",
+            HistoryEvidence.start_at < midnight(last + ONE), HistoryEvidence.end_at > midnight(first)
+        ).order_by(HistoryEvidence.start_at))).all()
+        # Merge overlapping incremental syncs once before testing local calendar days.
+        intervals = []
+        for lower, upper in proof:
+            if intervals and lower <= intervals[-1][1]:
+                intervals[-1][1] = max(upper, intervals[-1][1])
+            else:
+                intervals.append([lower, upper])
+        valid["orders"] = {d for d in days if covers(intervals, midnight(d), midnight(d + ONE))}
+    if vendor:
         for row in (await db.scalars(select(VendorReceipt).where(
             VendorReceipt.account_id == account.id, VendorReceipt.marketplace_id == account.marketplace_id,
             VendorReceipt.distributor_view == "SOURCING", VendorReceipt.retired_by_candidate_id.is_(None),
@@ -121,7 +136,10 @@ async def audit(db, account, first, last, today=None):
         incomplete[src] = set(await db.scalars(query))
         valid[src] -= incomplete[src]
     sections = []
-    for src in ["retail", "asin", *AD_REPORTS]:
+    sources = ["retail", "asin", *AD_REPORTS]
+    if not vendor:
+        sources.extend(SELLER_REPORTS)
+    for src in sources:
         lo, hi = horizons(account, src, today)
         sections.append(dict(source=src, earliest=lo, settled=hi, error=latest_error.get(src),
                              missing_conversions=len(incomplete[src]), **partition(

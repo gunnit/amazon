@@ -8,12 +8,13 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from sqlalchemy import select, text, null
 
+from app.config import settings
 from app.models.amazon_account import AccountType
 from app.models.advertising import (AdvertisingReportRequest as Receipt, AdvertisingCampaign as Campaign,
     AdvertisingMetrics, AdvertisingMetricsByAsin, AdvertisingKeywordMetrics)
 from app.models.product import Product
 from app.models.sales_data import SalesData
-from app.services.catalog_service import _marketplace_currency
+from app.services.catalog_service import _CURRENCY_BY_MARKETPLACE
 from app.services.data_extraction import ADS_CAMPAIGN_TYPES, DAILY_TOTAL_ASIN
 from app.services.history_coverage import AD_REPORTS
 from app.services.history_evidence import record_interval
@@ -46,6 +47,7 @@ def parse_export(raw, account, source, today):
     if sorted(reader.fieldnames or []) != sorted(columns(source, vendor)):
         raise ValueError("Expected columns: " + ",".join(columns(source, vendor)))
     seen = set()
+    empty_days = set()
     rows = defaultdict(dict)
     for index, row in enumerate(reader, 2):
         def check(ok, field):
@@ -55,7 +57,7 @@ def parse_export(raw, account, source, today):
         row = {k: v.strip() for k, v in row.items()}
         check(row["account_id"] == str(account.id) and row["marketplace"] == account.marketplace_country,
               "account or marketplace mismatch")
-        if "asin" in row:
+        if "asin" in row and row.get("campaign_id") != "__EMPTY_REPORT__":
             check(re.fullmatch(r"[A-Z0-9]{10}", row["asin"]) or
                   (source in ("seller", "vendor_sourcing") and row["asin"] == DAILY_TOTAL_ASIN), "invalid ASIN")
         if source == "vendor_sku":
@@ -67,8 +69,20 @@ def parse_export(raw, account, source, today):
             continue
         check(re.fullmatch(r"\d{4}-\d{2}-\d{2}", row["date"]), "use YYYY-MM-DD")
         day = date.fromisoformat(row["date"])
-        check(day < today and row["currency"] == _marketplace_currency(account.marketplace_country),
+        check(day < today and row["currency"] == _CURRENCY_BY_MARKETPLACE.get(account.marketplace_country),
               "currency mismatch or day not closed")
+        if source in AD_REPORTS:
+            window = ("14d" if vendor else "7d") if source.startswith("sp_") else "native"
+            check(row["window"] == window and row["profile_id"] and row["profile_id"] == account.advertising_profile_id,
+                  "attribution window or profile mismatch")
+            check(day not in empty_days, "data conflicts with an explicitly empty report")
+            if row["campaign_id"] == "__EMPTY_REPORT__":
+                scope = {"account_id", "marketplace", "date", "currency", "profile_id", "window", "campaign_id"}
+                check(day not in rows and all(not row[key] for key in row.keys() - scope),
+                      "empty reports must have no campaign metrics or dimension fields")
+                rows[day] = {}
+                empty_days.add(day)
+                continue
         for field in ("sales7d", "orders7d", "units7d", "sales", "cost", "impressions", "clicks", "units", "orders", "order_items"):
             if field not in row:
                 continue
@@ -77,9 +91,6 @@ def parse_export(raw, account, source, today):
                   f"invalid {field}, use nonnegative amounts in decimal point notation")
             row[field] = Decimal(row[field]) if money else int(row[field])
         if source in AD_REPORTS:
-            window = ("14d" if vendor else "7d") if source.startswith("sp_") else "native"
-            check(row["window"] == window and row["profile_id"] and row["profile_id"] == account.advertising_profile_id,
-                  "attribution window or profile mismatch")
             check(re.fullmatch(r"[0-9]{1,50}", row["campaign_id"]) and 0 < len(row["campaign_name"]) <= 255,
                   "invalid campaign")
             if "keyword" in row:
@@ -116,6 +127,14 @@ async def _retail(db, account, day, batch):
     vendor = account.account_type == AccountType.VENDOR
     stored = {r.asin: r for r in (await db.scalars(select(SalesData).where(
         SalesData.account_id == account.id, SalesData.date == day).with_for_update())).all()}
+    if len(batch) == 1 and set(stored) - {DAILY_TOTAL_ASIN}:
+        total = batch[DAILY_TOTAL_ASIN]
+        children = [r for key, r in stored.items() if key != DAILY_TOTAL_ASIN]
+        for field, attr in (("sales", "shipped_revenue" if vendor else "ordered_product_sales"),
+                            ("units", "shipped_units" if vendor else "units_ordered")):
+            if (any(r.currency != total["currency"] or getattr(r, attr) is None for r in children)
+                    or sum(getattr(r, attr) for r in children) != total[field]):
+                raise ValueError(f"{day}: existing ASIN {field} do not reconcile with daily total")
     if len(batch) > 1 and set(stored) - batch.keys():
         raise ValueError(f"{day}: missing existing ASIN in this snapshot")
     for asin, row in batch.items():
@@ -180,7 +199,8 @@ async def _ads(db, account, source, rows, digest):
             campaign, asin, keyword, match = key
             values = dict(impressions=row["impressions"], clicks=row["clicks"], cost=row["cost"])
             if vendor_sp:
-                values.update(attributed_sales_14d=row["sales"], attributed_units_ordered_14d=row["units"],
+                values.update(attributed_sales_7d=row["sales7d"], attributed_units_ordered_7d=row["units7d"],
+                              attributed_orders=row["orders7d"], attributed_sales_14d=row["sales"], attributed_units_ordered_14d=row["units"],
                               attributed_orders_14d=row["orders"])
             else:
                 values.update(attributed_sales_7d=row["sales"], attributed_units_ordered_7d=row["units"],
@@ -196,17 +216,16 @@ async def _ads(db, account, source, rows, digest):
                     values.update(account_id=account.id, asin=asin)
                 if keyword:
                     values.update(keyword=keyword, match_type=match)
-                if vendor_sp:
-                    values.update(attributed_sales_7d=row["sales7d"], attributed_units_ordered_7d=row["units7d"],
-                                  attributed_orders=row["orders7d"])
                 db.add(model(campaign_id=campaigns[campaign].id, date=day, **values))
         if day not in provider_days:
             db.add(Receipt(account_id=account.id, profile_id=profile, report_type=source, status="completed",
-                           report_id=f"csv:{digest}:{day}", start_date=day, end_date=day))
+                           report_id=f"csv:{source}:{digest}:{day}", start_date=day, end_date=day))
 
 
 async def import_archive(db, account, source, raw, *, confirm=None):
     """Call inside a dedicated transaction. Preview validates the same writes in a rolled-back savepoint."""
+    if settings.DEV_FIXTURE_AMAZON_DIR:
+        raise ValueError("Historical imports are disabled for simulated data")
     digest = hashlib.sha256(raw).hexdigest()
     if confirm is not None and confirm != digest:
         raise ValueError("The reviewed file has changed")
@@ -217,6 +236,7 @@ async def import_archive(db, account, source, raw, *, confirm=None):
     previous = await db.scalar(select(HistoryEvidence).where(HistoryEvidence.account_id == account.id,
         HistoryEvidence.source == source, HistoryEvidence.digest == digest))
     result = dict(sha256=digest, source=source, rows=sum(map(len, rows.values())), days=len(rows),
+                  empty_days=sum(not batch for batch in rows.values()),
                   start=min(rows), end=max(rows), applied=False, duplicate=previous is not None)
     if previous:
         return result

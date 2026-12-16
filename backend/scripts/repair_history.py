@@ -9,7 +9,7 @@ from sqlalchemy import select
 from app.db.session import AsyncSessionLocal
 from app.models.amazon_account import AmazonAccount
 from app.services.history_repair import plan, recover
-from app.services.history_coverage import AD_REPORTS, audit
+from app.services.history_coverage import AD_REPORTS, SELLER_REPORTS, audit
 
 
 async def repair(args):
@@ -34,7 +34,7 @@ if __name__ == "__main__":
     parser.add_argument("--account", type=UUID, required=True)
     parser.add_argument("--start", type=date.fromisoformat, default=date(2024, 1, 1))
     parser.add_argument("--end", type=date.fromisoformat, default=date.today())
-    parser.add_argument("--source", choices=["retail", "asin", *AD_REPORTS], required=True)
+    parser.add_argument("--source", choices=["retail", "asin", *AD_REPORTS, *SELLER_REPORTS], required=True)
     parser.add_argument("--limit", type=int, default=3, choices=range(1, 21))
     parser.add_argument("--apply", action="store_true")
     args = parser.parse_args()

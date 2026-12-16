@@ -14,7 +14,7 @@ async def attach_comparable(service, response, account_ids, start, end, asin, ad
     common = set((await service.db.scalars(valid)).all()) & ads_days
     if not common:
         return
-    series = await service._fetch_ads_vs_organic_series(account_ids, start, end, "day", asin)
+    series = await service._fetch_ads_vs_organic_series(account_ids, start, end, "day", asin, response["currency"])
     aligned = [row for row in series if row["date"] in common and row.get("ad_sales", 0) is not None]
     if not aligned:
         return

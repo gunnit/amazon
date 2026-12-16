@@ -3,12 +3,16 @@ import asyncio
 
 from app.models.amazon_account import AccountType
 from app.services.data_extraction import DataExtractionService
-from app.services.history_coverage import AD_REPORTS, runs, span
+from app.services.history_coverage import AD_REPORTS, SELLER_REPORTS, runs, span
 
 
 def plan(report, source, limit):
-    section = next(row for row in report["sections"] if row["source"] == source)
+    section = next((row for row in report["sections"] if row["source"] == source), None)
+    if not section:
+        raise ValueError("Source unavailable for this account")
     size = 31 if source in AD_REPORTS else 15 if report["kind"] == "vendor" else 1 if source == "asin" else 30
+    if source == "orders":
+        size = 1
     gaps = {day for start, end in section["recoverable"] for day in span(start, end)}
     # Oldest recoverable days expire first. Never span a completed or pending day.
     return runs(gaps, size)[:limit]
@@ -27,6 +31,8 @@ async def recover(db, account, source, windows):
         raise ValueError("Connect this account's Ads profile before recovery")
     if not ads and not account.sp_api_refresh_token_encrypted:
         raise ValueError("Connect this account before recovery")
+    if vendor and source in SELLER_REPORTS:
+        raise ValueError("Seller source unavailable for Vendor")
     if not ads and vendor:
         from app.core.amazon.sp_api_client import resolve_marketplace
         if resolve_marketplace(account.marketplace_country).marketplace_id != account.marketplace_id:
@@ -44,6 +50,18 @@ async def recover(db, account, source, windows):
                     # receipt errors so the separate request journal can retry.
                     await db.commit()
                     raise ValueError("Report could not be completed. Inspect request status before retrying.")
+            elif source == "orders":
+                from datetime import datetime, time, timezone
+                from zoneinfo import ZoneInfo
+                from app.services.order_hours import _ZONES
+                zone = ZoneInfo(_ZONES.get(account.marketplace_country.upper(), "UTC"))
+                # The existing idempotent backfill consumes UTC calendar days.
+                # Include both boundaries of the selected marketplace day.
+                first = datetime.combine(start, time.min, zone).astimezone(timezone.utc).date()
+                last = datetime.combine(end, time.max, zone).astimezone(timezone.utc).date()
+                count = await service.backfill_orders_history(account, org, start_date=first, end_date=last)
+            elif source == "returns":
+                count = await service.backfill_returns_history(account, org, start_date=start, end_date=end)
             elif vendor:
                 count = await service.sync_vendor_sales_data(account, org, start_date=start, end_date=end,
                                                              wait_for_reports=False)

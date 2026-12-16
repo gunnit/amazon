@@ -83,6 +83,8 @@ export function HistoryCoverage({ accountIds, dateRange }: { accountIds: string[
   const names: Record<string, string> = {
     retail: it ? 'Vendite giornaliere' : 'Daily sales',
     asin: it ? 'Vendite per ASIN' : 'ASIN sales',
+    orders: it ? 'Ordini Seller per ora' : 'Hourly Seller orders',
+    returns: it ? 'Resi Seller · FBA e MFN' : 'Seller returns · FBA and MFN',
     campaigns: it ? 'Campagne' : 'Campaigns',
     advertised_product: 'ASIN',
     keyword_targeting: it ? 'Parole chiave' : 'Keywords',
@@ -123,6 +125,8 @@ export function HistoryCoverage({ accountIds, dateRange }: { accountIds: string[
               {r.error && <p>{it ? 'Ultimo errore registrato' : 'Last error'} · {r.error}</p>}
               {!!r.missing_conversions && <p>{r.missing_conversions} {it ? 'giorni con attribuzione incompleta' : 'days with incomplete attribution'}</p>}
               {!!r.recoverable.length && <p>{it ? 'Da verificare su Amazon' : 'Check on Amazon'} · {intervals(r.recoverable, language)}</p>}
+              {['orders', 'returns'].includes(r.source) && !!r.recoverable.length &&
+                <p>{it ? 'Per questa fonte chiedi all’operatore il recupero dello storico Seller.' : 'Ask the operator to recover this Seller history.'}</p>}
               {admin && r.next_window && <Button type="button" variant="outline" size="sm" disabled={busy} onClick={() => recover(a, r)}>
                 {it ? 'Recupera' : 'Recover'} · {intervals([r.next_window], language)}
               </Button>}

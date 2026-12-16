@@ -479,14 +479,22 @@ class AnalyticsService:
             from sqlalchemy import tuple_
             vendors = select(AmazonAccount.id).where(AmazonAccount.account_type == AccountType.VENDOR)
             # A total-only archive never proves which ASINs were shipped.
-            children = select(SalesData.account_id, SalesData.date).where(
-                SalesData.account_id.in_(account_ids), SalesData.date.between(start, end),
-                SalesData.asin != DAILY_TOTAL_ASIN, SalesData.shipped_revenue.is_not(None),
-                *([SalesData.currency == currency] if currency else []),
-            ).correlate(None)
-            vendor_detail = (SalesData.account_id.in_(vendors) &
-                             tuple_(SalesData.account_id, SalesData.date).in_(children))
+            scope = [SalesData.account_id.in_(account_ids), SalesData.date.between(start, end),
+                     SalesData.asin != DAILY_TOTAL_ASIN]
+            children = select(SalesData.account_id, SalesData.date, func.sum(SalesData.shipped_revenue),
+                              func.sum(SalesData.shipped_units)).where(*scope).group_by(
+                SalesData.account_id, SalesData.date
+            ).having(func.count(SalesData.shipped_revenue) == func.count(),
+                     func.count(SalesData.shipped_units) == func.count()).correlate(None)
+            vendor_detail = (SalesData.account_id.in_(vendors) & tuple_(
+                SalesData.account_id, SalesData.date, SalesData.shipped_revenue, SalesData.shipped_units
+            ).in_(children))
             seller_detail = (~SalesData.account_id.in_(vendors)) & current_seller_day(SalesData)
+            if currency:
+                mismatch = select(SalesData.account_id, SalesData.date).where(
+                    *scope, SalesData.currency.is_distinct_from(currency)
+                ).correlate(None)
+                source = source & ~tuple_(SalesData.account_id, SalesData.date).in_(mismatch)
             source = source & (vendor_detail | seller_detail)
         if currency:
             source = source & (SalesData.currency == currency)
@@ -552,12 +560,14 @@ class AnalyticsService:
         if granularity == Granularity.MONTHLY and group_by != "month":
             group_by = "month"
 
+        market_currency = currencies[0] if len(currencies) == 1 else None
         current_series = await self._fetch_ads_vs_organic_series(
             account_ids=account_ids,
             date_from=date_from,
             date_to=date_to,
             group_by=group_by,
             asin=asin,
+            currency=market_currency,
         )
 
         prev_start, prev_end = self._previous_period(date_from, date_to)
@@ -567,6 +577,7 @@ class AnalyticsService:
             date_to=prev_end,
             group_by=group_by,
             asin=asin,
+            currency=market_currency,
         )
 
         ads_data_from, ads_data_until = await self._ads_coverage(account_ids)
@@ -577,7 +588,7 @@ class AnalyticsService:
         expected_days = len(set(account_ids)) * ((date_to - date_from).days + 1)
         retail_days, previous_retail_days = await self.retail_period_day_counts(
             account_ids, date_from, date_to, prev_start, by_asin=asin is not None,
-            currency=currencies[0] if len(currencies) == 1 else None,
+            currency=market_currency,
         )
         retail_coverage = self._coverage_status(retail_days, expected_days)
         previous_retail_coverage = self._coverage_status(previous_retail_days, expected_days)
@@ -650,7 +661,7 @@ class AnalyticsService:
             response["asin_breakdown"] = await self._fetch_asin_breakdown(
                 account_ids=account_ids,
                 date_from=date_from,
-                date_to=date_to,
+                date_to=date_to, currency=market_currency,
             )
 
         if not mixed_currency and granularity != Granularity.MIXED and covered_dates and retail_days:
@@ -669,6 +680,7 @@ class AnalyticsService:
         date_to: date,
         group_by: str,
         asin: Optional[str],
+        currency: str | None = None,
     ) -> List[Dict[str, Any]]:
         """Fetch aligned sales and ad sales for each account/date bucket."""
         if date_from > date_to:
@@ -683,7 +695,7 @@ class AnalyticsService:
                 account_ids=account_ids,
                 date_from=date_from,
                 date_to=date_to,
-                group_by=group_by,
+                group_by=group_by, currency=currency,
                 asin=asin,
             )
         else:
@@ -691,7 +703,7 @@ class AnalyticsService:
                 account_ids=account_ids,
                 date_from=date_from,
                 date_to=date_to,
-                group_by=group_by,
+                group_by=group_by, currency=currency,
             )
 
         return [{"date": bucket, **totals_by_bucket.get(bucket, {})} for bucket in bucket_dates]
@@ -702,6 +714,7 @@ class AnalyticsService:
         date_from: date,
         date_to: date,
         group_by: str,
+        currency: str | None = None,
     ) -> Dict[date, Dict[str, float]]:
         """Per-bucket account-level sales (sentinel rows) and campaign ad sales."""
         sales_bucket = self._bucket_expression(SalesData.date, group_by).label("bucket_date")
@@ -714,6 +727,7 @@ class AnalyticsService:
             .where(
                 SalesData.account_id.in_(account_ids),
                 has_display_sale(),
+                *([SalesData.currency == currency] if currency else []),
                 SalesData.asin == DAILY_TOTAL_ASIN,
                 SalesData.date >= date_from,
                 SalesData.date <= date_to,
@@ -774,6 +788,7 @@ class AnalyticsService:
         date_to: date,
         group_by: str,
         asin: str,
+        currency: str | None = None,
     ) -> Dict[date, Dict[str, float]]:
         """Per-bucket sales and ad sales for a single ASIN.
 
@@ -794,6 +809,7 @@ class AnalyticsService:
                 .where(
                     SalesData.account_id.in_(account_ids),
                     has_display_sale(),
+                    *([SalesData.currency == currency] if currency else []),
                     SalesData.asin == asin,
                     SalesData.date >= date_from,
                     SalesData.date <= date_to,
@@ -838,6 +854,7 @@ class AnalyticsService:
         account_ids: List[UUID],
         date_from: date,
         date_to: date,
+        currency: str | None = None,
     ) -> List[Dict[str, Any]]:
         """Return the top-25 sales breakdown by ASIN for the current period.
 
@@ -848,7 +865,7 @@ class AnalyticsService:
 
         contributions = {
             row.asin: self._as_float(row.total_sales)
-            for row in await self._sum_asin_sales(account_ids, date_from, date_to)
+            for row in await self._sum_asin_sales(account_ids, date_from, date_to, currency)
         }
         if not contributions:
             return []
@@ -867,7 +884,7 @@ class AnalyticsService:
             for asin, value in ranked
         ]
 
-    async def _sum_asin_sales(self, account_ids, date_from: date, date_to: date):
+    async def _sum_asin_sales(self, account_ids, date_from: date, date_to: date, currency=None):
         """Sum per-ASIN sales for the given accounts and date range."""
         query = (
             select(
@@ -877,6 +894,7 @@ class AnalyticsService:
             .where(
                 SalesData.account_id.in_(account_ids),
                 has_display_sale(),
+                *([SalesData.currency == currency] if currency else []),
                 SalesData.asin != DAILY_TOTAL_ASIN,
                 SalesData.date >= date_from,
                 SalesData.date <= date_to,
