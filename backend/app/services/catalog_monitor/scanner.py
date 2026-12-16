@@ -41,6 +41,7 @@ from uuid import UUID
 from sqlalchemy import select
 
 from app.config import settings
+from app.core.exceptions import AmazonAPIError
 from app.models.amazon_account import AmazonAccount
 from app.services.catalog_monitor.baselines import SOURCE_LIVE
 from app.services.catalog_monitor.capabilities import listing_seller_id
@@ -84,10 +85,25 @@ MAX_RECORDED_ERRORS = 50
 _CATALOG_SCAN_LOCK = threading.Lock()
 CATALOG_BATCH_SIZE = 20
 CONTENT_CHANGED = "content_changed"
+CATALOG_MISSING = "catalog_missing"
+CATALOG_ITEM_FIELD = "catalog_item"
 VARIATION_KINDS = frozenset(
     {"child_detached", "family_broken", "unexpected_child", "theme_changed"}
 )
 _FIELD_MAX_LENGTH = 80  # catalog_anomalies.field
+
+
+class CatalogItemNotFound(LookupError):
+    """A single-ASIN Catalog Items request explicitly returned NOT_FOUND."""
+
+
+def _confirmed_missing(exc: AmazonAPIError) -> bool:
+    # The SP-API wrapper carries the HTTP status, the SDK cause carries Amazon's
+    # error code. A generic HTTP 404 (e.g. a bad endpoint) is not sufficient.
+    code = str(exc.error_code)
+    if code in {"NOT_FOUND", "NotFound"}:
+        return True
+    return code == "404" and getattr(exc.__cause__, "amzn_code", None) in {"NOT_FOUND", "NotFound"}
 
 
 def family_field(parent_asin: str) -> str:
@@ -335,7 +351,24 @@ class CatalogScanService:
         writing = False
         try:
             await self.db.commit()  # no transaction stays open while Amazon answers
-            fetched = self._fetch_live(run, product, prefetched)
+            try:
+                fetched = self._fetch_live(run, product, prefetched)
+            except CatalogItemNotFound as exc:
+                # Preserve all earlier content, scores, family evidence and alerts.
+                # This observation is independent of operator-approved baselines.
+                writing = True
+                async with self.db.begin_nested():
+                    _, created = await self.repo.open_or_touch_anomaly(
+                        run.account.id, asin, CATALOG_MISSING, CATALOG_ITEM_FIELD, None,
+                        {"code": "NOT_FOUND", "marketplace_id": run.marketplace_id}, run.now,
+                    )
+                await self.db.commit()
+                run.summary.anomalies_opened += int(created)
+                run.summary.failed += 1
+                run.summary.record_error(asin, exc)
+                run.live[asin] = None
+                logger.warning("Catalog item %s not found for account %s", asin, run.account.id)
+                return
             async with self.db.begin_nested():
                 content = await self._with_previous(run, asin, fetched)
                 lookups = await self._lookups(run, asin, content)
@@ -389,7 +422,12 @@ class CatalogScanService:
         if self._catalog_calls:
             self.sleep(settings.CATALOG_SCAN_REQUEST_INTERVAL_S)
         self._catalog_calls += 1
-        payload = client.get_catalog_item_full(asin)
+        try:
+            payload = client.get_catalog_item_full(asin)
+        except AmazonAPIError as exc:
+            if _confirmed_missing(exc):
+                raise CatalogItemNotFound(asin) from exc
+            raise
         if not payload or payload.get("asin") != asin:
             raise LookupError("Catalog Items returned no matching ASIN")
         return payload
@@ -401,6 +439,8 @@ class CatalogScanService:
         summaries = payload.get("summaries") or []
         if summaries and not any(s.get("marketplaceId") == run.marketplace_id for s in summaries):
             raise LookupError("Catalog Items returned another marketplace")
+        if not summaries and (CATALOG_MISSING, CATALOG_ITEM_FIELD) in run.open.get(asin, {}):
+            raise LookupError("Missing item recovery requires a matching marketplace summary")
         relationships_known = _relationships_known(payload, run.marketplace_id)
         content = content_from_catalog(payload, run.marketplace_id)
         del payload
@@ -534,7 +574,8 @@ class CatalogScanService:
         for (kind, name), anomaly in list(rows.items()):
             if name == "aplus" and skip_aplus:
                 continue
-            if kind == CONTENT_CHANGED and name not in current:
+            if ((kind, name) == (CATALOG_MISSING, CATALOG_ITEM_FIELD)
+                    or (kind == CONTENT_CHANGED and name not in current)):
                 await self.repo.resolve_anomaly(anomaly, run.now)
                 del rows[(kind, name)]
                 resolved += 1

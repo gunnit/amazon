@@ -5,6 +5,7 @@ from app.models.helium10 import Helium10RefreshGrant
 from app.models.sales_data import SalesData
 from app.models.vendor_sales_report import VendorSalesReportRequest
 from app.models.vendor_inventory_report import VendorInventoryReportRequest
+from app.models.vendor_insight import VendorInsight
 from app.models.vendor_reconnect import VendorReconnectCandidate
 from app.models.inventory import InventoryData
 from app.models.advertising import AdvertisingCampaign, AdvertisingMetrics
@@ -56,6 +57,7 @@ __all__ = [
     "SalesData",
     "InventoryData",
     "VendorInventoryReportRequest",
+    "VendorInsight",
     "AdvertisingCampaign",
     "AdvertisingMetrics",
     "Order",

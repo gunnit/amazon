@@ -421,6 +421,38 @@ async def test_scan_continues_after_one_failed_asin():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [
+    AmazonAPIError("NOT_FOUND", error_code="FORBIDDEN"),
+    AmazonAPIError("NOT_FOUND", error_code=404),
+    AmazonAPIError("NOT_FOUND", error_code="THROTTLED"),
+    TimeoutError("NOT_FOUND"),
+])
+async def test_only_explicit_catalog_not_found_opens_or_refreshes_a_missing_item(failure):
+    asin = "B0TEST0001"
+    account = _account(AccountType.VENDOR, seller_id=None)
+    repo = FakeRepo([_product(asin)])
+    client = FakeClient({})
+    service = _service(repo, client)
+    missing = client.get_catalog_item_full
+
+    def fail(_):
+        raise failure
+
+    client.get_catalog_item_full = fail
+    assert (await service.scan_account(account)).failed == 1
+    assert not repo.open_rows()
+    client.get_catalog_item_full = missing
+    assert (await service.scan_account(account)).anomalies_opened == 1
+    [alert] = repo.open_rows()
+    before = alert.last_seen_at
+    client.get_catalog_item_full = fail
+    assert (await service.scan_account(account)).failed == 1
+    assert repo.open_rows() == [alert] and alert.last_seen_at == before
+    assert repo.snapshots == {}
+
+
+
+@pytest.mark.asyncio
 async def test_catalog_calls_are_spaced_and_work_is_committed_per_product():
     account = _account()
     asins = [f"B0TEST{1000 + i}" for i in range(30)]

@@ -19,6 +19,8 @@ from PIL import Image
 from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from app.api.v1.catalog_monitor import _list_anomalies, anomaly_out
+from app.core.exceptions import AmazonAPIError
 from app.models.amazon_account import AccountType, AmazonAccount
 from app.models.catalog_monitor import ImageCheck, ProductTypeDefinitionCache
 from app.models.listing_quality import ListingQualitySnapshot
@@ -158,3 +160,60 @@ async def test_scan_on_postgres_isolates_a_failing_product_and_keeps_anomalies_u
     assert list(open_) == [("B0TEST0001", "content_changed", "title")]
     assert sorted(snapshots) == ["B0TEST0001", "B0TEST0003"]
     assert image_rows == 1
+
+
+@pytest.mark.asyncio
+async def test_catalog_missing_without_baseline_is_persistent_and_only_resolves_on_verified_return(
+    session_factory, account
+):
+    acc, tag = account
+    asin = "B0TEST0001"
+    original = _item(asin, tag)
+    client = Client({asin: original})
+
+    async def scan():
+        async with session_factory() as db:
+            return await _service(db, client).scan_account(acc, [asin])
+
+    async def rows(kind, status="open", search=asin):
+        async with session_factory() as db:
+            return [anomaly_out(a, title) for a, title in await _list_anomalies(
+                db, acc.id, kind, (status,), search,
+            )]
+
+    async def verified():
+        async with session_factory() as db:
+            versions = await CatalogMonitorRepository(db).versions(acc.id, asin)
+            snapshot = await db.scalar(select(ListingQualitySnapshot).where(
+                ListingQualitySnapshot.account_id == acc.id, ListingQualitySnapshot.asin == asin,
+            ))
+            return [v.id for v in versions], snapshot.created_at, snapshot.components
+
+    assert (await scan()).scanned == 1
+    prior = await verified()
+
+    def missing(_asin):
+        sdk_error = Exception()
+        sdk_error.amzn_code = "NOT_FOUND"
+        raise AmazonAPIError("not found", error_code=404) from sdk_error
+
+    client.get_catalog_item_full = missing
+    first = await scan()
+    assert (first.failed, first.scanned, first.anomalies_opened) == (1, 0, 1)
+    [alert] = await rows("content_changed")
+    assert (alert.kind, alert.field, alert.change) == ("catalog_missing", "catalog_item", "missing")
+    assert alert.live_value == {"code": "NOT_FOUND", "marketplace_id": MKT}
+    assert (await scan()).anomalies_opened == 0
+    [again] = await rows("catalog_missing")
+    assert again.id == alert.id and again.last_seen_at >= alert.last_seen_at
+    assert not await rows("catalog_missing", search="B0TEST0002")
+    client.get_catalog_item_full = lambda _: {"asin": asin}
+    assert (await scan()).failed == 1
+    assert (await rows("catalog_missing"))[0].id == alert.id
+    assert await verified() == prior
+
+    client.get_catalog_item_full = lambda _: original
+    successful = await scan()
+    assert (successful.scanned, successful.new_versions, successful.anomalies_resolved) == (1, 0, 1)
+    assert not await rows("content_changed")
+    assert (await rows("catalog_missing", status="resolved"))[0].id == alert.id

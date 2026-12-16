@@ -162,7 +162,7 @@ export const canRestoreAnomaly = (a: CatalogAnomaly) =>
   (a.status === 'open' ||
     a.status === 'acknowledged' ||
     (a.status === 'restore_requested' && !restoreInProgress(a))) &&
-  a.field !== 'aplus'
+  a.field !== 'aplus' && a.kind !== 'catalog_missing' && a.field !== 'catalog_item'
 
 /** The approvals list returns at most this many requests, newest first (backend _MAX_REQUESTS). */
 export const CHANGES_LIST_CAP = 500

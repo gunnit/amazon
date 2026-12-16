@@ -1484,6 +1484,7 @@ export interface CatalogCapabilities {
 
 export type AnomalyKind =
   | 'content_changed'
+  | 'catalog_missing'
   | 'child_detached'
   | 'unexpected_child'
   | 'family_broken'

@@ -113,7 +113,13 @@ from app.services.catalog_monitor.listing_health import health_needs_attention
 from app.services.catalog_monitor.ptd import ProductTypeDefinitionService
 from app.services.catalog_monitor.repository import CatalogMonitorRepository
 from app.services.catalog_monitor.rules import DEFAULT_RULES, RULE_KEYS
-from app.services.catalog_monitor.scanner import scan_account_allowlist, scan_state, start_account_scan
+from app.services.catalog_monitor.scanner import (
+    CATALOG_MISSING,
+    CONTENT_CHANGED,
+    scan_account_allowlist,
+    scan_state,
+    start_account_scan,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -655,6 +661,8 @@ def anomaly_change(kind: str, baseline: Any, live: Any) -> Optional[str]:
     list of texts (bullets, image URLs) with the same items; otherwise modified.
     Variation anomalies have no change type.
     """
+    if kind == CATALOG_MISSING:
+        return "missing"
     if kind != "content_changed":
         return None
     if _is_empty(live) or (isinstance(live, dict) and "fingerprint" in live and live.get("document_count") == 0):
@@ -1008,7 +1016,11 @@ async def _list_anomalies(
         .where(CatalogAnomaly.account_id == account_id, CatalogAnomaly.status.in_(statuses))
         .order_by(CatalogAnomaly.detected_at.desc(), CatalogAnomaly.id)
     )
-    if kind:
+    if kind == CONTENT_CHANGED:
+        # The protection tab asks for content alerts. A missing item belongs
+        # there too, but is never a restorable content field.
+        stmt = stmt.where(CatalogAnomaly.kind.in_((CONTENT_CHANGED, CATALOG_MISSING)))
+    elif kind:
         stmt = stmt.where(CatalogAnomaly.kind == kind)
     if search:
         like = f"%{search.strip()}%"
@@ -1233,6 +1245,8 @@ async def accept_anomaly_route(
     if not found:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Anomaly not found")
     anomaly = found[0]
+    if anomaly.kind == CATALOG_MISSING:
+        raise HTTPException(status.HTTP_409_CONFLICT, "A catalog item must be verified by a new scan")
     linked = await _linked_statuses(db, [anomaly])
     if anomaly.status == "resolved" or restore_in_progress(
         anomaly, linked.get(anomaly.change_request_id)

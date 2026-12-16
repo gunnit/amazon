@@ -2076,6 +2076,8 @@ const en: Record<string, string> = {
   'cm.common.close': 'Close',
   'cm.common.selectAll': 'Select all',
   'cm.common.selectRow': 'Select {id}',
+  'cm.field.catalog_item': 'Listing not found',
+  'cm.diff.catalogMissing': 'Amazon could not find this ASIN in the selected marketplace. Previously verified content remains in the history. Check the listing on Amazon. The alert will close when a scan finds it again.',
   'cm.field.title': 'Title',
   'cm.field.bullets': 'Bullet points',
   'cm.field.description': 'Description',
