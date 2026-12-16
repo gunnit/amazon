@@ -263,6 +263,8 @@ class ParsedBrandExport:
     # by the internal adapter when the account is Brand Registry enrolled. Stays
     # None for manual uploads and non-brand-owner accounts.
     brand_analytics: Optional[dict] = None
+    # Present when a provider disclosed a larger population than it supplied.
+    expected_row_count: Optional[int] = None
 
 
 COLUMN_ALIASES = {
@@ -1498,6 +1500,36 @@ async def inspect_internal_sales_data_coverage(
     }
 
 
+def partial_market_metrics(
+    before: ParsedBrandExport, after: ParsedBrandExport, *, brand_name: str, language: str, details: dict,
+) -> dict:
+    """Keep annual product evidence usable without inferring any missing values."""
+    earlier, later, scope = mt360_brand_scope(before, after, brand_name, details.get("market_name"))
+    coverage = {}
+    for export, rows in ((before, earlier), (after, later)):
+        top = rows.sort_values(["revenue", "asin"], ascending=[False, True]).head(8)
+        coverage[str(export.year)] = {
+            "expected": export.expected_row_count or export.row_count,
+            "received": export.row_count,
+            "matched": len(rows),
+            "products": top[["asin", "product_name", "revenue", "units"]].to_dict("records"),
+        }
+    counts = ", ".join(f"{year} ({data['received']}/{data['expected']})" for year, data in coverage.items())
+    message = (
+        f"Helium 10 ha restituito dati parziali per il mercato. ASIN ricevuti nel {counts}. "
+        "Il report mostra le stime dei singoli prodotti. Totali, quote e variazioni annue sono esclusi."
+        if language == "it" else
+        f"Helium 10 returned incomplete market data. Products received in {counts}. "
+        "The report shows individual product estimates. Totals, shares and annual growth are omitted."
+    )
+    return {
+        "brand_name": brand_name,
+        "prospect": {"source": {"kind": HELIUM10_MODE, **details, "scope": scope}},
+        "partial_market": coverage,
+        "limitations": {"has_limitations": True, "items": [{"area": "partial_market", "message": message}]},
+    }
+
+
 def calculate_brand_metrics(
     export_2024: ParsedBrandExport,
     export_2025: ParsedBrandExport,
@@ -1506,6 +1538,8 @@ def calculate_brand_metrics(
     language: str = "en",
 ) -> dict[str, Any]:
     """Compute all requested Brand Analysis metrics before any narrative step."""
+    if export_2024.expected_row_count or export_2025.expected_row_count:
+        raise BrandAnalysisDataError("Cannot calculate market totals from partial exports.")
     is_it = str(language or "").lower().startswith("it")
 
     def _lim(en: str, it: str) -> str:
@@ -3058,6 +3092,10 @@ def build_brand_analysis_pptx(metrics: dict[str, Any], narrative: dict[str, Any]
     Signature is intentionally stable; the body is a thin shim onto
     ``app.services.brand_analysis.deck``.
     """
+    if metrics.get("partial_market"):
+        from app.services.brand_analysis.deck.partial_market import build_partial_market_deck
+
+        return build_partial_market_deck(metrics, language)
     from app.services.brand_analysis.deck import build_deck
 
     return build_deck(metrics, narrative, language)
@@ -3071,6 +3109,11 @@ def build_brand_analysis_section_manifest(
     Each entry is ``{section_id, present, reason}``. Sections appear or
     disappear with data presence — this replaces the old fixed slide count.
     """
+    if metrics.get("partial_market"):
+        return [
+            {"section_id": name, "present": True, "reason": None}
+            for name in ("coverage", "products_2024", "products_2025", "methodology")
+        ]
     from app.services.brand_analysis.deck import section_manifest
 
     return section_manifest(metrics, narrative, language)
@@ -3622,60 +3665,72 @@ def _process_brand_analysis_job(job_id: str) -> None:
                     return
 
                 await _set_status("generating_metrics", "Calculating deterministic metrics")
-                metrics = calculate_brand_metrics(
-                    parsed_2024, parsed_2025, brand_name=job.brand_name, language=job.language
-                )
-                if parsed_2025.source_name in EXTERNAL_ESTIMATE_SOURCES:
-                    # Estimated-sales data describes a brand from the outside
-                    # (usually a prospect): build the scenario deck.
-                    from app.services.brand_analysis.prospect import build_prospect_metrics
+                limited = parsed_2024.expected_row_count or parsed_2025.expected_row_count
+                if limited:
+                    metrics = partial_market_metrics(
+                        parsed_2024, parsed_2025, brand_name=job.brand_name,
+                        language=job.language, details=adapter.describe()["details"],
+                    )
+                    limitations = metrics["limitations"]
+                    completion_code = None
+                    provenance = {
+                        "partial_market": {"source": source_name, "quality": "estimated", "scope": "product"},
+                    }
+                else:
+                    metrics = calculate_brand_metrics(
+                        parsed_2024, parsed_2025, brand_name=job.brand_name, language=job.language
+                    )
+                    if parsed_2025.source_name in EXTERNAL_ESTIMATE_SOURCES:
+                        # Estimated-sales data describes a brand from the outside
+                        # (usually a prospect): build the scenario deck.
+                        from app.services.brand_analysis.prospect import build_prospect_metrics
 
-                    rows_2024, rows_2025 = parsed_2024.rows, parsed_2025.rows
-                    source = {"kind": parsed_2025.source_name}
-                    if parsed_2025.source_name == HELIUM10_MODE:
-                        details = adapter.describe()["details"]
-                        rows_2024, rows_2025, scope = mt360_brand_scope(
-                            parsed_2024, parsed_2025, job.brand_name, details.get("market_name")
+                        rows_2024, rows_2025 = parsed_2024.rows, parsed_2025.rows
+                        source = {"kind": parsed_2025.source_name}
+                        if parsed_2025.source_name == HELIUM10_MODE:
+                            details = adapter.describe()["details"]
+                            rows_2024, rows_2025, scope = mt360_brand_scope(
+                                parsed_2024, parsed_2025, job.brand_name, details.get("market_name")
+                            )
+                            source.update(details, scope=scope)
+                        metrics["prospect"] = build_prospect_metrics(
+                            rows_2024, rows_2025, brand_name=job.brand_name
                         )
-                        source.update(details, scope=scope)
-                    metrics["prospect"] = build_prospect_metrics(
-                        rows_2024, rows_2025, brand_name=job.brand_name
+                        metrics["prospect"]["source"] = source
+                        del rows_2024, rows_2025
+                    completeness = assess_data_completeness(parsed_2024, parsed_2025)
+                    metrics["data_completeness"] = completeness
+                    metrics["capability_matrix"] = capability_matrix
+                    metrics["data_coverage"] = data_coverage
+                    if isinstance(adapter, AmazonAccountDataSource):
+                        readiness = adapter.describe_readiness()
+                        metrics["data_readiness"] = readiness
+                        incomplete_years = [
+                            int(year)
+                            for year, report in (readiness.get("years") or {}).items()
+                            if report and not report.get("complete_year", False)
+                        ]
+                        metrics["data_completeness"]["history_incomplete_years"] = incomplete_years
+                    completion_code = partial_enrichment_code
+                    if completion_code is None and not completeness["optional_fields_complete"]:
+                        completion_code = "analysis_completed_with_missing_optional_fields"
+                    limitations = build_limitation_summary(metrics, capability_matrix, data_coverage)
+                    if not completeness["optional_fields_complete"]:
+                        limitations["items"].append(
+                            {
+                                "area": "optional_catalog_fields",
+                                "message": "Some optional catalog fields are unavailable and appear as N/A.",
+                            }
+                        )
+                        limitations["has_limitations"] = True
+                    metrics["limitations"] = limitations
+                    metrics["metric_source_registry"] = build_metric_source_registry(metrics, source_name)
+                    provenance = enrich_metric_provenance(
+                        build_metric_provenance(parsed_2024, parsed_2025),
+                        metrics,
+                        source_name,
                     )
-                    metrics["prospect"]["source"] = source
-                    del rows_2024, rows_2025
-                completeness = assess_data_completeness(parsed_2024, parsed_2025)
-                metrics["data_completeness"] = completeness
-                metrics["capability_matrix"] = capability_matrix
-                metrics["data_coverage"] = data_coverage
-                if isinstance(adapter, AmazonAccountDataSource):
-                    readiness = adapter.describe_readiness()
-                    metrics["data_readiness"] = readiness
-                    incomplete_years = [
-                        int(year)
-                        for year, report in (readiness.get("years") or {}).items()
-                        if report and not report.get("complete_year", False)
-                    ]
-                    metrics["data_completeness"]["history_incomplete_years"] = incomplete_years
-                completion_code = partial_enrichment_code
-                if completion_code is None and not completeness["optional_fields_complete"]:
-                    completion_code = "analysis_completed_with_missing_optional_fields"
-                limitations = build_limitation_summary(metrics, capability_matrix, data_coverage)
-                if not completeness["optional_fields_complete"]:
-                    limitations["items"].append(
-                        {
-                            "area": "optional_catalog_fields",
-                            "message": "Some optional catalog fields are unavailable and appear as N/A.",
-                        }
-                    )
-                    limitations["has_limitations"] = True
-                metrics["limitations"] = limitations
-                metrics["metric_source_registry"] = build_metric_source_registry(metrics, source_name)
-                provenance = enrich_metric_provenance(
-                    build_metric_provenance(parsed_2024, parsed_2025),
-                    metrics,
-                    source_name,
-                )
-                validate_metric_provenance_for_deck(metrics, provenance)
+                    validate_metric_provenance_for_deck(metrics, provenance)
                 del parsed_2024, parsed_2025, adapter, source_by_year
                 db.expire(job, ["source_files"])
                 gc.collect()
@@ -3683,13 +3738,15 @@ def _process_brand_analysis_job(job_id: str) -> None:
                 if await _cancel_or_deleted():
                     return
 
-                await _set_status("generating_narrative", "Generating strategic narrative", 82)
-                narrative = BrandAnalysisNarrativeService().generate(
-                    metrics,
-                    job.language,
-                    provenance=provenance,
-                    limitations=limitations,
-                )
+                narrative = {}
+                if not limited:
+                    await _set_status("generating_narrative", "Generating strategic narrative", 82)
+                    narrative = BrandAnalysisNarrativeService().generate(
+                        metrics,
+                        job.language,
+                        provenance=provenance,
+                        limitations=limitations,
+                    )
 
                 if await _cancel_or_deleted():
                     return

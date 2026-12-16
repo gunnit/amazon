@@ -1023,10 +1023,16 @@ class Helium10MarketDataSource:
     async def fetch_year(self, year: int) -> ParsedBrandExport:
         import asyncio
 
-        from app.core.helium10 import Helium10Error
+        from app.core.helium10 import Helium10Error, PartialMarketRows
 
+        expected = None
         try:
             rows = await asyncio.to_thread(self._fetch_rows, year)
+        except PartialMarketRows as exc:
+            # Keep rows only for a product-level report. Recent market
+            # snapshots still reject incomplete totals and percentages.
+            rows = _mt360_rows(exc.rows)
+            expected = exc.expected
         except Helium10Error as exc:
             raise BrandAnalysisDataError(f"Helium 10 request failed: {exc}") from exc
         if not any(row["revenue"] > 0 for row in rows):
@@ -1037,6 +1043,7 @@ class Helium10MarketDataSource:
             rows=frame,
             columns=MT360_COLUMNS,
             row_count=len(frame),
+            expected_row_count=expected,
             source_name=self.source_name,
             year=year,
         )

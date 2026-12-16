@@ -88,6 +88,38 @@ class IncompleteMarketError(Helium10Error):
     """The provider did not return every row in the selected market."""
 
 
+class PartialMarketRows(IncompleteMarketError):
+    """All declared pages arrived, but the provider omitted some products."""
+
+    def __init__(self, rows: list[dict], expected: int, pages: int):
+        super().__init__(f"Helium 10 returned {len(rows)} of {expected} market products")
+        self.rows = rows
+        self.expected = expected
+        self.pages = pages
+
+
+def _same_market_rows(short: PartialMarketRows, alternate: list[dict]) -> bool:
+    """Only trust a complete second result that confirms every known product."""
+    known = {row["asin"].strip().upper(): row for row in short.rows}
+    if len(alternate) != short.expected:
+        return False
+    try:
+        for row in alternate:
+            original = known.pop(row["asin"].strip().upper(), None)
+            for key in ("totalSales", "totalRevenue"):
+                value = float(row[key])
+                if isinstance(row[key], bool) or not math.isfinite(value) or value < 0:
+                    return False
+                if original is not None and (
+                    isinstance(original[key], bool) or float(original[key]) < 0
+                    or not math.isclose(value, float(original[key]), rel_tol=1e-12, abs_tol=1e-8)
+                ):
+                    return False
+    except (KeyError, ValueError, TypeError, OverflowError):
+        return False
+    return not known
+
+
 class Helium10QuotaError(Helium10Error):
     """A temporary rate or subscription limit. Reconnecting cannot resolve it."""
 
@@ -413,7 +445,23 @@ class Helium10Client:
             cached = self._market_cache.get(key)
             if cached and time.monotonic() < cached[0]:
                 return cached[1]
-            rows = self._market_pages(*key, min(max_pages, MT360_MAX_PAGES))
+            limit = min(max_pages, MT360_MAX_PAGES)
+            try:
+                rows = self._market_pages(*key, limit)
+            except PartialMarketRows as short:
+                # Sorting by revenue can hide zero-sales ASINs even when
+                # the provider includes them in its advertised product count.
+                # Keep the original overall call cap across both attempts.
+                remaining = limit - short.pages
+                if remaining < math.ceil(short.expected / MT360_PAGE_SIZE):
+                    raise
+                try:
+                    alternate = self._market_pages(*key, remaining, sort="-createdAt")
+                except PartialMarketRows:
+                    raise short from None
+                if not _same_market_rows(short, alternate):
+                    raise
+                rows = sorted(alternate, key=lambda row: -float(row["totalRevenue"]))
             if rows:
                 # Cache complete ranges only, per authorized client, for repeated
                 # views or analysis of multiple brands in the same market.
@@ -422,7 +470,7 @@ class Helium10Client:
                 self._market_cache[key] = (time.monotonic() + 1800, rows)
             return rows
 
-    def _market_pages(self, market_id, date_from, date_to, parent_data_mode, max_pages):
+    def _market_pages(self, market_id, date_from, date_to, parent_data_mode, max_pages, *, sort=None):
         rows = {}
         expected = 0
         for page in range(1, max_pages + 1):
@@ -436,6 +484,7 @@ class Helium10Client:
                         "page": page,
                         "per_page": MT360_PAGE_SIZE,
                         "parent_data_mode": 1 if parent_data_mode else 0,
+                        **({"sort": sort} if sort else {}),
                     },
                 ),
                 "get_market_products",
@@ -449,6 +498,14 @@ class Helium10Client:
                 if not re.fullmatch(r"[A-Z0-9]{10}", asin) or asin in rows:
                     raise IncompleteMarketError("Missing or repeated ASIN in Helium 10 pages")
                 rows[asin] = item
+            # Only explicit end-of-pagination with a short count is usable
+            # for a limited, product-only export. Never cache it as a market.
+            if (batch and 0 < len(rows) < expected == _positive_id(data.get("total"))
+                    and page == _positive_id(data.get("last_page"))
+                    and str(data.get("has_more")).lower() in {"false", "0"}):
+                raise PartialMarketRows(list(rows.values()), expected, page)
+            if expected and len(rows) > expected:
+                raise IncompleteMarketError("Helium 10 market product count changed during pagination")
             more = _has_more(data, page) or len(rows) < expected
             if not more:
                 return list(rows.values())
