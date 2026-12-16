@@ -186,7 +186,7 @@ async def test_populated_custom_download_matches_scheduled_slide_contents(monkey
                          asins=["B0TEST0001"], competitor_asins=["B0TEST0200"], start_date=start, end_date=end)
     assert qdata.report_periods(scope)["previous"][1] == (date(2026, 9, 1), date(2026, 9, 30))
     sample.scope = scope
-    sample.monthly = qdata._monthly(start, [_day(start, 12000, 900)], [], end)
+    sample.monthly = qdata._monthly(start, [_day(start, 12000, 900)], [_day(date(2025, 10, 1), 9000, 800)], end)
     sample.search_terms[0].update(week_start=date(2026, 10, 4), week_end=date(2026, 10, 10))
     sample.accounts = [{"country": "IT", "id": ACC, "name": "Demo"}]
 
@@ -207,7 +207,12 @@ async def test_populated_custom_download_matches_scheduled_slide_contents(monkey
     assert "01/10/26" in texts[0] and "31/10/26" in texts[0] and "Q4" not in texts[0]
     assert all(term in texts[1] for term in ("ACoS", "TACoS", "ROAS", "€ 1.500"))
     assert "Cosa emerge" in texts[2] and "Prodotto 1" in texts[2]
+    assert "sul periodo precedente" in texts[2] and "01/09/26 – 30/09/26" in texts[2]
+    assert "Grafico rispetto all’anno precedente (01/10/25 – 31/10/25)" in texts[2]
     assert "Spazio di lavoro" in texts[-1] and "€ 12.000" in texts[-1]
+    assert "Schede prodotto con semaforo rosso" in texts[-1]
+    assert "Termine di ricerca da presidiare" in texts[-1] and "«test term»" in texts[-1]
+    assert "Anomalie di catalogo aperte" not in texts[-1]
     assert quarter_bounds(2024, 3) == (date(2024, 7, 1), date(2024, 9, 30))
     with pytest.raises(ValueError):
         quarter_bounds(2026, 5)
@@ -945,6 +950,38 @@ def test_deck_is_valid_pptx_with_expected_slide_count():
     assert any("OTHERBRAND" in text for text in texts)
     assert any(insights[0].title in text for text in texts)
     assert any("Dati pubblicitari non disponibili per Q3 2025" in text for text in texts)
+
+
+@pytest.mark.parametrize(("opportunity", "expected"), [
+    ("tacos", "TACOS in aumento"),
+    ("price", "prezzo -15"),
+    ("spend", "Efficienza pubblicitaria"),
+])
+def test_custom_actions_offer_an_alternative_to_second_catalogue_issue(opportunity, expected):
+    data = _full_data()
+    assert _titles(rule_insights(data))[:3] == [
+        REV_UP_PREV, "Schede prodotto con semaforo rosso", "Anomalie di catalogo aperte",
+    ]
+    data.scope.start_date, data.scope.end_date = date(2026, 7, 1), date(2026, 9, 30)
+    data.search_terms = []
+    if opportunity != "tacos":
+        data.kpis = [kpi for kpi in data.kpis if kpi.key != "tacos"]
+    if opportunity == "price":
+        data.competitors[0]["price_change_pct"] = -15.0
+    prs = Presentation(io.BytesIO(build_quarterly_deck(data, build_insights(data))))
+    actions = _slide_text(prs.slides[-1])
+    assert expected in actions and "Anomalie di catalogo aperte" not in actions
+
+
+def test_custom_trend_explains_missing_year_over_year_comparison_in_english():
+    data = _full_data("en")
+    data.scope.start_date, data.scope.end_date = date(2026, 7, 1), date(2026, 9, 30)
+    for row in data.monthly:
+        row["revenue_last_year"] = None
+    prs = Presentation(io.BytesIO(build_quarterly_deck(data, build_insights(data))))
+    trend = _slide_text(prs.slides[2])
+    assert "Previous period (01/04/26 – 30/06/26)" in trend
+    assert "Chart without prior-year data (01/07/25 – 30/09/25)" in trend
 
 
 def test_empty_deck_in_english_omits_unsubstantiated_competitors_search_and_actions():

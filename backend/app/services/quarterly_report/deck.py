@@ -438,8 +438,6 @@ class _Context:
                 "presentation_title": "Risultati Amazon" if self.language == "it" else "Amazon performance",
                 "kpi_partial": "dati fino al {today}" if self.language == "it" else "through {today}",
                 "trend_title": "Andamento delle vendite" if self.language == "it" else "Sales trend",
-                "trend_subtitle": "Ricavi per intervallo, {quarter} e {last_year}" if self.language == "it"
-                                else "Revenue by interval, {quarter} and {last_year}",
                 "competitors_subtitle": "Prezzi e classifica nel periodo selezionato" if self.language == "it"
                                         else "Prices and sales rank during the selected period",
             }
@@ -583,15 +581,24 @@ def _trend(deck, ctx: _Context) -> None:
     it = ctx.language == "it"
     metrics = {m.key: m for m in ctx.data.kpis}
     revenue = metrics.get("revenue")
+    previous_label = ""
     if revenue and revenue.value is not None and not ctx.data.scope.presentation_mode:
         delta = relative_change(revenue.value, revenue.previous)
         if delta is not None and (not ctx.data.current_coverage or ctx.data.current_coverage.retail_complete):
             title = (f"Ricavi {ctx.fmt.percent_signed(delta)} sul periodo precedente" if it else
                      f"Revenue {ctx.fmt.percent_signed(delta)} vs. the previous period")
+            previous_label = f"Periodo precedente ({ctx.previous})" if it else f"Previous period ({ctx.previous})"
         else:
             title = ("Ricavi osservati nel periodo" if it else "Revenue observed in the period")
-    slide = _content_slide(deck, title, ctx.t("trend_subtitle", quarter=ctx.current, last_year=ctx.last_year))
     months = ctx.data.monthly
+    subtitle = ctx.t("trend_subtitle", quarter=ctx.current, last_year=ctx.last_year)
+    if ctx.data.scope.start_date:
+        if any(m.get("revenue_last_year") is not None for m in months):
+            chart_label = "Grafico rispetto all’anno precedente" if it else "Chart compared with the prior year"
+        else:
+            chart_label = "Grafico senza dati dell’anno precedente" if it else "Chart without prior-year data"
+        subtitle = "   ·   ".join(filter(None, (previous_label, f"{chart_label} ({ctx.last_year})")))
+    slide = _content_slide(deck, title, subtitle)
     if not any(m.get("revenue") or m.get("revenue_last_year") for m in months):
         _no_data(deck, slide, ctx)
         return
@@ -754,18 +761,12 @@ def _competitors(deck, ctx: _Context) -> None:
 
 def _insights(deck, ctx: _Context) -> None:
     """Close with up to three measurable findings, each paired with an action."""
-    from app.services.quarterly_report.insights import Insight
+    from app.services.quarterly_report.insights import Insight, spend_efficiency
 
     it = ctx.language == "it"
     items = [item for item in ctx.insights if any(ch.isdigit() for ch in item.body)]
-    metrics = {m.key: m for m in ctx.data.kpis}
-    spend, roas = metrics.get("ad_spend"), metrics.get("roas")
-    if spend and spend.value and roas and roas.value is not None:
-        items.append(Insight(
-            "Efficienza pubblicitaria" if it else "Advertising efficiency",
-            f"{ctx.fmt.currency(spend.value)} · ROAS {ctx.fmt.number(roas.value, 2)}×",
-            "Verifica le parole chiave con spesa e zero ordini prima di modificare le offerte." if it else
-            "Review keywords with spend and no orders before adjusting bids.", "rules"))
+    if not ctx.data.scope.start_date and (efficiency := spend_efficiency(ctx.data)):
+        items.append(efficiency)
     if ctx.data.top_asins:
         top = ctx.data.top_asins[0]
         name = truncate(top.get("title") or top["asin"], 44)

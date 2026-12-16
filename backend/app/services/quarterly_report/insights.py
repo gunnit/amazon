@@ -268,19 +268,37 @@ def _returns(rules: _Rules) -> Optional[Insight]:
     return rules.insight("ins_returns_up_title", body, "ins_returns_action")
 
 
+def spend_efficiency(data: QuarterData) -> Optional[Insight]:
+    rules = _Rules(data)
+    spend, roas = rules.metric("ad_spend"), rules.metric("roas")
+    if not (spend and spend.value and roas and roas.value is not None):
+        return None
+    it = rules.lang == "it"
+    return Insight(
+        "Efficienza pubblicitaria" if it else "Advertising efficiency",
+        f"{rules.fmt.currency(spend.value)} · ROAS {rules.fmt.number(roas.value, 2)}×",
+        "Verifica le parole chiave con spesa e zero ordini prima di modificare le offerte." if it else
+        "Review keywords with spend and no orders before adjusting bids.", "rules")
+
+
 def rule_insights(data: QuarterData) -> list[Insight]:
     rules = _Rules(data)
-    by_importance = (
-        _revenue(rules, "previous"),
-        _red_share(rules),
-        _anomalies(rules),
-        _decliners(rules),
-        _tacos(rules),
-        _competitors(rules),
-        _search_term(rules),
-        _returns(rules),
-        _revenue(rules, "last_year"),
-    )
+    revenue = _revenue(rules, "previous")
+    red, anomalies = _red_share(rules), _anomalies(rules)
+    tacos, competitors, term = _tacos(rules), _competitors(rules), _search_term(rules)
+    if data.scope.start_date:
+        # Only three actions fit. Prefer a measured commercial opportunity
+        # over a second listing issue or another comparison of the same sales.
+        by_importance = (
+            revenue, red or anomalies, term, tacos, competitors,
+            spend_efficiency(data) if not tacos else None,
+            _decliners(rules), _returns(rules), anomalies if red else None, _revenue(rules, "last_year"),
+        )
+    else:
+        by_importance = (
+            revenue, red, anomalies, _decliners(rules), tacos, competitors, term,
+            _returns(rules), _revenue(rules, "last_year"),
+        )
     insights = [insight for insight in by_importance if insight is not None][:MAX_INSIGHTS]
     if not insights:
         insights = [rules.insight("ins_stable_title", rules.t("ins_stable_body"), "ins_stable_action")]
