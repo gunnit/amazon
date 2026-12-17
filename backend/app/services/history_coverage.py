@@ -11,7 +11,7 @@ from app.models.advertising import (AdvertisingReportRequest as Receipt, Adverti
 from app.models.amazon_account import AccountType
 from app.models.product import Product
 from app.models.sales_data import SalesData
-from app.models.vendor_sales_report import VendorSalesReportRequest as VendorReceipt
+from app.models.vendor_sales_report import PENDING_SALES_STATUSES, VendorSalesReportRequest as VendorReceipt
 from app.services.catalog_service import _marketplace_currency
 from app.services.data_extraction import (ADS_LOOKBACK_DAYS, ADS_REPORTS_BY_PRODUCT,
                                           VENDOR_REPORT_LAG_DAYS)
@@ -101,7 +101,7 @@ async def audit(db, account, first, last, today=None):
             VendorReceipt.distributor_view == "SOURCING", VendorReceipt.retired_by_candidate_id.is_(None),
             VendorReceipt.start_date <= last, VendorReceipt.end_date >= first, VendorReceipt.report_period == "DAY",
         ).order_by(VendorReceipt.requested_at))).all():
-            if row.status == "pending":
+            if row.status in PENDING_SALES_STATUSES:
                 for src in ("retail", "asin"):
                     pending[src].update(span(max(first, row.start_date), min(last, row.end_date)))
             if row.last_error_code:

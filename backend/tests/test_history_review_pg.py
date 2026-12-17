@@ -225,6 +225,27 @@ async def test_hourly_seller_local_dst_and_missing_return_evidence(scope):
 
 
 @pytest.mark.asyncio
+async def test_vendor_return_replay_is_pending_in_coverage_and_archive(scope):
+    from app.models.vendor_sales_report import RETURN_REPLAY_STATUS, VendorSalesReportRequest
+
+    db, _, vendor = scope
+    db.add(VendorSalesReportRequest(
+        account_id=vendor.id, marketplace_id=vendor.marketplace_id, report_id="replay",
+        start_date=DAY, end_date=DAY, distributor_view="SOURCING", status=RETURN_REPLAY_STATUS,
+    ))
+    await db.flush()
+    report = await audit(db, vendor, DAY, DAY, today=TODAY)
+    sections = {section["source"]: section for section in report["sections"]}
+    for source in ("retail", "asin"):
+        assert sections[source]["pending"] == 1
+        assert sections[source]["recoverable"] == []
+    with pytest.raises(ValueError, match="Vendor report is pending"):
+        await apply(db, vendor, "vendor_sourcing", [
+            dict(date=DAY, currency="EUR", asin=DAILY_TOTAL_ASIN, sales=120, units=4)
+        ])
+
+
+@pytest.mark.asyncio
 async def test_protect_pending_and_verified_empty_days(scope):
     db, seller, vendor = scope
     row = dict(date=DAY, currency="EUR", profile_id="1234", campaign_id="2", campaign_name="Synthetic",
