@@ -75,7 +75,8 @@ async def return_period_metrics(db, account_ids, start_date, end_date, *, asin=N
     # A whole-account rate requires published daily totals. Per-ASIN events
     # cannot qualify a missing day and would duplicate the receipt totals.
     event_rows = []
-    if not rate_only or selected is not None:
+    seller_ids = [a.id for a in accounts.values() if a.account_type == AccountType.SELLER]
+    if not rate_only or selected is not None or seller_ids:
         filters = [ReturnData.account_id.in_(accounts), *_between(ReturnData.return_date, start_date, end_date)]
         filters.extend(_asin_selection(ReturnData.account_id, ReturnData.asin, scope, brand, category))
         event_rows = (await db.execute(select(
@@ -151,7 +152,12 @@ async def return_period_metrics(db, account_ids, start_date, end_date, *, asin=N
         src = known_asins.get(key, {}).get(product, _source(view))
         source_sets[key].add("seller_returns" if accounts[aid].account_type == AccountType.SELLER else src)
 
-    verified = set()
+    from app.services.history_evidence import seller_return_days
+    seller_days = await seller_return_days(db, seller_ids, start_date, end_date)
+    for key in seller_days:
+        source_sets[key].add("seller_returns")
+        observed.add(key)
+    verified = set(seller_days)
     for key in account_totals.keys() | known_asins.keys():
         aid, _ = key
         products = known_asins[key]
@@ -192,7 +198,7 @@ async def return_period_metrics(db, account_ids, start_date, end_date, *, asin=N
     event_asins = set() if rate_only else {row[2] for row in event_rows if row[2]}
     return await _add_unit_denominators(db, result, accounts, selected, scope, brand, category,
                                         start_date, end_date, expected_days, comparable_days, known_asins,
-                                        {key for key, pair in account_totals.items() if pair == (0, "vendor_sourcing")},
+                                        {key for key, pair in account_totals.items() if pair == (0, "vendor_sourcing")} | seller_days,
                                         event_asins)
 
 
@@ -241,7 +247,7 @@ async def _add_unit_denominators(db, result, accounts, selected, scope, brand, c
         aid, day = key
         is_vendor = accounts[aid].account_type == AccountType.VENDOR
         marker, captured = markers.get(key, (None, None))
-        if order_parts.get(key):
+        if order_parts.get(key) and (marker is None or (selected is not None and captured is None)):
             parts = order_parts[key]
             basis = "seller_order_items"
             unfiltered = sum(parts.values())

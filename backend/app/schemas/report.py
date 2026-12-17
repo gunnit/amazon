@@ -200,6 +200,11 @@ class ScheduledReportParameters(BaseModel):
     low_stock_only: bool = False
     language: Literal["en", "it"] = "en"
     include_comparison: bool = True
+    brand: Optional[str] = Field(default=None, max_length=255)
+    category: Optional[str] = Field(default=None, max_length=255)
+    asins: Optional[List[str]] = Field(default=None, max_length=500)
+    competitor_asins: Optional[List[str]] = Field(default=None, max_length=100)
+    presentation_mode: bool = False
 
 
 class WeeklyScheduleConfig(BaseModel):
@@ -255,13 +260,12 @@ class ScheduledReportCreate(BaseModel):
         else:
             MonthlyScheduleConfig(**self.schedule_config)
 
-        # The quarterly review is a PPTX deck of its own: it follows the
-        # quarterly cadence and cannot be mixed with the operational reports.
+        # Older clients use quarterly_review as the client deck identifier.
         if "quarterly_review" in self.report_types:
             if self.report_types != ["quarterly_review"]:
                 raise ValueError("quarterly_review cannot be combined with other report types")
-            if self.frequency != "quarterly":
-                raise ValueError("quarterly_review requires the quarterly frequency")
+            if self.frequency != "quarterly" and self.format != "pptx":
+                raise ValueError("Recurring client reviews require PPTX")
             # Older clients submit their last operational format for decks.
             self.format = "pptx"
         elif self.frequency == "quarterly":
@@ -350,3 +354,14 @@ class QuarterlyReportRequest(BaseModel):
     asins: Optional[List[str]] = Field(default=None, max_length=500)
     language: Literal["it", "en"] = "it"
     presentation_mode: bool = False
+    competitor_asins: Optional[List[str]] = Field(default=None, max_length=100)
+    start_date: Optional[date] = None
+    end_date: Optional[date] = None
+
+    @model_validator(mode="after")
+    def check_period(self):
+        if (self.start_date is None) != (self.end_date is None):
+            raise ValueError("Both dates are required")
+        if self.start_date and not date(2020, 1, 1) <= self.start_date <= self.end_date <= date(2100, 12, 31):
+            raise ValueError("Invalid report period")
+        return self

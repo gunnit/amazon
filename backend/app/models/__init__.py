@@ -9,6 +9,7 @@ from app.models.vendor_insight import VendorInsight
 from app.models.vendor_reconnect import VendorReconnectCandidate
 from app.models.inventory import InventoryData
 from app.models.advertising import AdvertisingCampaign, AdvertisingMetrics
+from app.models.ads_automation import AdsReview, AdsEvent
 from app.models.order import Order, OrderItem
 from app.models.returns_data import ReturnData
 from app.models.product import Product, BSRHistory
@@ -59,6 +60,8 @@ __all__ = [
     "VendorInventoryReportRequest",
     "VendorInsight",
     "AdvertisingCampaign",
+    "AdsReview",
+    "AdsEvent",
     "AdvertisingMetrics",
     "Order",
     "OrderItem",

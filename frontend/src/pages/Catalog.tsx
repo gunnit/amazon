@@ -1,7 +1,7 @@
 import { QueryError } from '@/components/QueryError'
 import { marketCurrency } from '@/lib/utils'
 import { useEffect, useMemo, useState, type ReactNode } from 'react'
-import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { useQuery } from '@tanstack/react-query'
 import { ArrowDown, ArrowUp, ArrowUpDown, ChevronLeft, ChevronRight, Download, ImageOff, Info, Loader2, Package } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import {
@@ -43,7 +43,6 @@ import { useTranslation } from '@/i18n'
 import { DateRangeFilter } from '@/components/filters'
 import { useFilterStore, getFilterDateRange } from '@/store/filterStore'
 import type { Product } from '@/types'
-import { ImportCard } from '@/components/catalog/ImportCard'
 import { PricesCard } from '@/components/catalog/PricesCard'
 import { AvailabilityCard } from '@/components/catalog/AvailabilityCard'
 import { QualityPanel } from '@/components/catalog-monitor/QualityPanel'
@@ -79,7 +78,6 @@ function compareProducts(left: Product, right: Product, sortKey: SortKey, sortDi
 export default function Catalog() {
   const { t, language } = useTranslation()
   const { toast } = useToast()
-  const queryClient = useQueryClient()
 
   const [search, setSearch] = useState('')
   const [activeOnly, setActiveOnly] = useState(true)
@@ -254,7 +252,6 @@ export default function Catalog() {
               </span>
             )}
           </TabsTrigger>
-          <TabsTrigger value="import">{t('catalog.tab.import')}</TabsTrigger>
           <TabsTrigger value="prices">{t('catalog.tab.prices')}</TabsTrigger>
           <TabsTrigger value="availability">{t('catalog.tab.availability')}</TabsTrigger>
           <TabsTrigger value="rules">{t('cm.tab.rules')}</TabsTrigger>
@@ -507,13 +504,6 @@ export default function Catalog() {
             {...sharedProps}
             focusBatchId={focusBatchId}
             onClearFocus={() => setFocusBatchId(null)}
-          />
-        </TabsContent>
-
-        <TabsContent value="import">
-          <ImportCard
-            {...sharedProps}
-            onSuccess={() => queryClient.invalidateQueries({ queryKey: ['catalog', 'products'] })}
           />
         </TabsContent>
 

@@ -20,12 +20,15 @@ import { ArrowLeft, Loader2 } from 'lucide-react'
 import { Link, useParams } from 'react-router-dom'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { analyticsApi } from '@/services/api'
-import { formatCurrency, formatNumber, formatTrendPercent } from '@/lib/utils'
+import { formatCurrency, formatDecimal, formatNumber, formatTrendPercent } from '@/lib/utils'
 import { formatPeriodLabel } from '@/lib/granularity'
 import { AREA_FILL, CHART_PRIMARY, CHART_SERIES } from '@/lib/chart-theme'
 import { FilterBar, DateRangeFilter, AccountFilter } from '@/components/filters'
 import { useFilterStore, getFilterDateRange } from '@/store/filterStore'
 import { useTranslation } from '@/i18n'
+import { ComparableSales } from '@/components/analytics/ComparableSales'
+import { returnDetails } from '@/lib/returnDetails'
+
 import { ReturnsCoverageNote } from '@/components/analytics/ReturnsCoverageNote'
 import { QueryError } from '@/components/QueryError'
 import { ObservedDays, TrendCoverage } from '@/components/analytics/TrendCoverage'
@@ -161,7 +164,7 @@ export default function ProductAnalytics() {
   const avgPrice = kpiRow?.avg_price
 
   const retailReported = adsData?.retail_coverage === 'full' || adsData?.retail_coverage === 'partial'
-  const fullSplit = adsData?.ads_coverage === 'full' && adsData?.retail_coverage === 'full'
+  const fullSplit = adsData?.ads_coverage === 'full' && adsData?.retail_coverage === 'full' && !!currency && (adsData.currencies?.length ?? 0) <= 1
   const revenueChartData = (adsData?.time_series || []).map((point) => ({
     ...point,
     displayDate: formatPeriodLabel(point.date.slice(0, 10), adsData?.group_by ?? 'day', language),
@@ -172,10 +175,7 @@ export default function ProductAnalytics() {
     point.ad_sales == null || point.organic_sales == null ? [] : [Math.max(point.ad_sales + point.organic_sales, point.total_sales ?? 0)]
   ))
 
-  const reasonChartData = (returnsData?.reason_breakdown || []).slice(0, 6).map((entry) => ({
-    ...entry,
-    reason: entry.reason === 'Unknown' ? t('analytics.returns.unknownReason') : entry.reason,
-  }))
+  const { reasons: reasonChartData, topReason } = returnDetails(returnsData)
   const returnTrendData = (returnsData?.return_rate_over_time || []).map((point) => ({
     ...point,
     displayDate: formatPeriodLabel(point.date.slice(0, 10), 'day', language),
@@ -226,6 +226,7 @@ export default function ProductAnalytics() {
               <CardTitle>{t('analytics.performanceSummary')}</CardTitle>
               <CardDescription>{t('common.selectedPeriod')}</CardDescription>
               <SellerReportCoverage data={kpiData} />
+              {kpiData?.ads_coverage === 'partial' && <p className="text-sm text-muted-foreground">{t('analytics.adsCoverage.partial')}</p>}
               {Boolean(kpiData?.reported_seller_days || kpiData?.exact_seller_accounts) && Boolean(kpiRow.estimated_units) &&
                 <p className="text-xs text-muted-foreground">{t('analytics.perProduct.productEstimate', {
                   units: kpiRow.estimated_units ?? 0, amount: formatRetailAmount(kpiRow.estimated_revenue),
@@ -248,8 +249,9 @@ export default function ProductAnalytics() {
                   label={t('analytics.tableAdSpend')}
                   value={formatRetailAmount(kpiRow.ad_spend)}
                 />
-                <KpiCell label="ACoS" value={kpiRow.acos != null ? `${kpiRow.acos.toFixed(1)}%` : '—'} />
-                <KpiCell label="ROAS" value={kpiRow.roas != null ? kpiRow.roas.toFixed(2) : '—'} />
+                <KpiCell label={t('campaign.sales')} value={formatRetailAmount(kpiRow.ad_sales)} />
+                <KpiCell label="ACoS" value={kpiRow.ad_spend != null && kpiRow.ad_sales != null && kpiRow.ad_sales > 0 && kpiRow.acos != null ? `${formatDecimal(Number(kpiRow.acos), 1)}%` : '—'} />
+                <KpiCell label="ROAS" value={kpiRow.ad_spend != null && kpiRow.ad_spend > 0 && kpiRow.ad_sales != null && kpiRow.roas != null ? formatDecimal(Number(kpiRow.roas)) + '×' : '—'} />
               </div>
 
               <div className="rounded-lg border p-4">
@@ -339,6 +341,8 @@ export default function ProductAnalytics() {
           {adsError ? (
             <QueryError message={t('analytics.revenueSplitError')} retry={retryAds} />
           ) : <>
+          {adsData && <ComparableSales data={adsData}
+            requestedDays={1 + Math.round((Date.parse(dateRange.end) - Date.parse(dateRange.start)) / 86400000)} />}
           <Card>
             <CardHeader>
               <CardTitle>{t('analytics.productPage.revenueOverTime')}</CardTitle>
@@ -407,7 +411,8 @@ export default function ProductAnalytics() {
                   </div>
                 ) : adsData && (!fullSplit || adsData.summary.organic_sales.value == null) ? (
                   <div className="flex h-full items-center justify-center text-sm text-muted-foreground">
-                    {t(fullSplit ? 'analytics.splitIncomparable' : 'analytics.splitRequiresReports')}
+                    {t(adsData.comparable_summary && !fullSplit ? 'analytics.commonDays.partial'
+                      : fullSplit ? 'analytics.splitIncomparable' : 'analytics.splitRequiresReports')}
                   </div>
                 ) : revenueChartData.length > 0 ? (
                   <ResponsiveContainer width="100%" height="100%">
@@ -483,24 +488,18 @@ export default function ProductAnalytics() {
                     {formatOptionalPercent(returnsData?.summary.return_rate)}
                   </p>
                 </div>
-                <div className="rounded-lg border p-4">
+                {topReason && <div className="rounded-lg border p-4">
                   <p className="text-sm text-muted-foreground">{t('analytics.returns.topReason')}</p>
-                  <p className="mt-2 text-2xl font-bold">
-                    {!returnsData?.summary.total_returns
-                      ? '—'
-                      : returnsData.summary.top_reason && returnsData.summary.top_reason !== 'Unknown'
-                      ? returnsData.summary.top_reason
-                      : t('analytics.returns.unknownReason')}
-                  </p>
-                </div>
+                  <p className="mt-2 text-2xl font-bold">{topReason}</p>
+                </div>}
               </div>
 
               <ReturnsCoverageNote summary={returnsData?.summary} />
-              <div className="grid gap-4 xl:grid-cols-2">
-                <div className="rounded-lg border p-4">
+              {(reasonChartData.length > 0 || returnTrendData.length > 0) && (
+                <div className="grid gap-4 xl:grid-flow-col xl:auto-cols-fr">
+                {reasonChartData.length > 0 && <div className="rounded-lg border p-4">
                   <p className="mb-3 text-sm font-medium">{t('analytics.returns.reasonBreakdown')}</p>
                   <div className="h-[280px]">
-                    {reasonChartData.length > 0 ? (
                       <ResponsiveContainer width="100%" height="100%">
                         <PieChart>
                           <Pie
@@ -526,18 +525,12 @@ export default function ProductAnalytics() {
                           <Legend />
                         </PieChart>
                       </ResponsiveContainer>
-                    ) : (
-                      <div className="flex h-full items-center justify-center text-sm text-muted-foreground">
-                        {t('analytics.returns.noReasonData')}
-                      </div>
-                    )}
                   </div>
-                </div>
+                </div>}
 
-                <div className="rounded-lg border p-4">
+                {returnTrendData.length > 0 && <div className="rounded-lg border p-4">
                   <p className="mb-3 text-sm font-medium">{t('analytics.returns.trend')}</p>
                   <div className="h-[280px]">
-                    {returnTrendData.length > 0 ? (
                       <ResponsiveContainer width="100%" height="100%">
                         <LineChart data={returnTrendData} margin={{ top: 8, right: 16, bottom: 8, left: 8 }}>
                           <CartesianGrid strokeDasharray="3 3" stroke="hsl(var(--border))" />
@@ -565,14 +558,10 @@ export default function ProductAnalytics() {
                           />
                         </LineChart>
                       </ResponsiveContainer>
-                    ) : (
-                      <div className="flex h-full items-center justify-center text-sm text-muted-foreground">
-                        {t('analytics.returns.noData')}
-                      </div>
-                    )}
                   </div>
+                </div>}
                 </div>
-              </div>
+              )}
             </div>
           )}
         </CardContent>

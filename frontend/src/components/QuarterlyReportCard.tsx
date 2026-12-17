@@ -7,7 +7,8 @@ import type { AmazonAccount } from '@/types'
 import { downloadBlob } from '@/lib/utils'
 import { apiErrorDetail } from '@/lib/apiError'
 import { useTranslation } from '@/i18n'
-import { useFilterStore } from '@/store/filterStore'
+import { getFilterDateRange, useFilterStore } from '@/store/filterStore'
+import { ScheduledReportsPanel } from './ScheduledReportsPanel'
 import { useToast } from '@/components/ui/use-toast'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
@@ -45,14 +46,21 @@ function parseAsins(text: string): string[] {
   )
 }
 
-export function QuarterlyReportCard() {
+export function QuarterlyReportCard({ initialAccountIds = [] }: { initialAccountIds?: string[] }) {
   const { t, language } = useTranslation()
+  const it = language === 'it'
+  const { datePreset, customStartDate, customEndDate } = useFilterStore()
+  const pageRange = getFilterDateRange({ datePreset, customStartDate, customEndDate })
+  const [byQuarter, setByQuarter] = useState(false)
+  const [dates, setDates] = useState<typeof pageRange | null>(null)
+  const range = dates ?? pageRange
   const { toast } = useToast()
   const initial = useMemo(() => lastFullQuarter(), [])
 
   const [year, setYear] = useState(initial.year)
   const [quarter, setQuarter] = useState(initial.quarter)
-  const [accountIds, setAccountIds] = useState<string[]>([])
+  const [accountIds, setAccountIds] = useState<string[]>(initialAccountIds)
+  const [competitors, setCompetitors] = useState('')
   const [brand, setBrand] = useState('')
   const [category, setCategory] = useState('')
   const [asinsText, setAsinsText] = useState('')
@@ -69,30 +77,38 @@ export function QuarterlyReportCard() {
   })
 
   const asins = parseAsins(asinsText)
-  const tooManyAsins = asins.length > MAX_ASINS
+  const rivals = parseAsins(competitors)
+  const tooManyAsins = asins.length > MAX_ASINS || rivals.length > 100
+  const invalidDates = !byQuarter && (!range.start || !range.end || range.start > range.end)
+  const scope = {
+    account_ids: accountIds,
+    brand: brand || undefined,
+    category: category.trim() || undefined,
+    asins: asins.length > 0 ? asins : undefined,
+    competitor_asins: rivals.length ? rivals : undefined,
+    language: reportLanguage,
+    presentation_mode: presentationMode,
+  }
   const thisYear = new Date().getFullYear()
   const years = Array.from({ length: thisYear - 2020 + 1 }, (_, index) => thisYear - index)
 
   const generateMutation = useMutation({
     mutationFn: () =>
       reportsApi.generateQuarterlyReport({
-        account_ids: accountIds,
+        ...scope,
         year,
         quarter,
-        brand: brand || undefined,
-        category: category.trim() || undefined,
-        asins: asins.length > 0 ? asins : undefined,
-        language: reportLanguage,
-        presentation_mode: presentationMode,
+        start_date: byQuarter ? undefined : range.start,
+        end_date: byQuarter ? undefined : range.end,
       }),
     onSuccess: ({ blob, filename }) => {
       downloadBlob(blob, filename)
-      toast({ title: t('quarterlyReport.ready') })
+      toast({ title: byQuarter ? t('quarterlyReport.ready') : it ? 'PowerPoint pronto' : 'PowerPoint ready' })
     },
     onError: (error) => {
       toast({
         variant: 'destructive',
-        title: t('quarterlyReport.failed'),
+        title: byQuarter ? t('quarterlyReport.failed') : it ? 'PowerPoint non generato' : 'PowerPoint export failed',
         description: apiErrorDetail(error, t) ?? t('quarterlyReport.failedDesc'),
       })
     },
@@ -104,13 +120,21 @@ export function QuarterlyReportCard() {
     )
 
   return (
+    <>
     <Card>
       <CardHeader>
-        <CardTitle>{t('quarterlyReport.title')}</CardTitle>
-        <CardDescription>{t('quarterlyReport.desc')}</CardDescription>
+        <CardTitle>{it ? 'Report cliente · PowerPoint' : 'Client report · PowerPoint'}</CardTitle>
+        <CardDescription>{it
+          ? 'Vendite, spesa, ROAS, ACoS, TACoS, prodotti e catalogo. Include ricerche, concorrenti e azioni quando ci sono dati pertinenti.'
+          : 'Sales, spend, ROAS, ACoS, TACoS, products and catalogue. Includes search terms, competitors and actions when relevant data is available.'}</CardDescription>
       </CardHeader>
       <CardContent className="grid gap-5">
+        <label className="flex items-center gap-2 text-sm">
+          <Switch checked={byQuarter} onCheckedChange={setByQuarter} />
+          {it ? 'Seleziona un trimestre' : 'Select a quarter'}
+        </label>
         <div className="grid gap-3 sm:grid-cols-3">
+          {byQuarter ? <>
           <div className="grid gap-2">
             <Label>{t('quarterlyReport.year')}</Label>
             <Select value={String(year)} onValueChange={(value) => setYear(Number(value))}>
@@ -141,6 +165,14 @@ export function QuarterlyReportCard() {
               </SelectContent>
             </Select>
           </div>
+          </> : <>
+            <label className="grid gap-2 text-sm">{it ? 'Dal' : 'From'}
+              <Input type="date" min="2020-01-01" value={range.start} onChange={(e) => setDates({ ...range, start: e.target.value })} />
+            </label>
+            <label className="grid gap-2 text-sm">{it ? 'Al' : 'To'}
+              <Input type="date" min={range.start} value={range.end} onChange={(e) => setDates({ ...range, end: e.target.value })} />
+            </label>
+          </>}
           <div className="grid gap-2">
             <Label>{t('quarterlyReport.language')}</Label>
             <Select value={reportLanguage} onValueChange={(value: 'it' | 'en') => setReportLanguage(value)}>
@@ -216,6 +248,13 @@ export function QuarterlyReportCard() {
           </p>
         </div>
 
+        {!presentationMode && <label className="grid gap-2 text-sm">
+          {it ? 'ASIN concorrenti monitorati (facoltativi, massimo 100)' : 'Tracked competitor ASINs (optional, up to 100)'}
+          <Input value={competitors} onChange={(e) => setCompetitors(e.target.value)} />
+          <span className="text-xs text-muted-foreground">{it
+            ? 'Se vuoto, solo i concorrenti che condividono i termini di ricerca con i prodotti selezionati nel periodo.'
+            : 'Leave empty to include only competitors sharing search terms with selected products in this period.'}</span>
+        </label>}
         <div className="flex items-center justify-between gap-4">
           <div className="grid gap-1">
             <Label htmlFor="quarterly-report-presentation">{t('quarterlyReport.presentationMode')}</Label>
@@ -234,17 +273,19 @@ export function QuarterlyReportCard() {
         <div>
           <Button
             onClick={() => generateMutation.mutate()}
-            disabled={generateMutation.isPending || accountIds.length === 0 || tooManyAsins}
+            disabled={generateMutation.isPending || accountIds.length === 0 || tooManyAsins || invalidDates}
           >
             {generateMutation.isPending ? (
               <Loader2 className="mr-2 h-4 w-4 animate-spin" />
             ) : (
               <Download className="mr-2 h-4 w-4" />
             )}
-            {generateMutation.isPending ? t('quarterlyReport.generating') : t('quarterlyReport.generate')}
+            {generateMutation.isPending ? t('quarterlyReport.generating') : it ? 'Scarica PowerPoint' : 'Download PowerPoint'}
           </Button>
         </div>
       </CardContent>
     </Card>
+    <ScheduledReportsPanel deck={scope} />
+    </>
   )
 }

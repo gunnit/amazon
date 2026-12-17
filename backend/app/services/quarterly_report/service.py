@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import date
 
 from app.services.quarterly_report.data import QuarterScope, collect_quarter_data
 from app.services.quarterly_report.deck import build_quarterly_deck
@@ -10,8 +11,11 @@ from app.services.quarterly_report.insights import build_insights
 PPTX_CONTENT_TYPE = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
 
 
-def quarterly_filename(year: int, quarter: int, *, presentation_mode: bool = False) -> str:
+def quarterly_filename(year: int, quarter: int, *, presentation_mode: bool = False,
+                       start: date | None = None, end: date | None = None) -> str:
     suffix = "-presentation" if presentation_mode else ""
+    if start and end:
+        return f"report-{start}-{end}{suffix}.pptx"
     return f"report-trimestrale-{year}-Q{quarter}{suffix}.pptx"
 
 

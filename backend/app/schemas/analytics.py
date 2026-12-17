@@ -56,7 +56,10 @@ class TrendData(BaseModel):
 
 
 class HourlyOrdersData(BaseModel):
-    """Orders count by hour of day (0-23, UTC)."""
+    """Seller purchase counts in local marketplace hours."""
+    coverage: Literal["full", "partial", "none"] = "none"
+    timezone: str = "UTC"
+    vendor_purchase_orders: int | None = None
     hour: int
     orders: int
 
@@ -179,6 +182,9 @@ class AdsVsOrganicSummary(BaseModel):
     organic_sales: AdsVsOrganicMetric
     ad_share_pct: AdsVsOrganicMetric
     organic_share_pct: AdsVsOrganicMetric
+    acos: AdsVsOrganicMetric | None = None
+    tacos: AdsVsOrganicMetric | None = None
+    roas: AdsVsOrganicMetric | None = None
     period_start: date
     period_end: date
     previous_period_start: Optional[date] = None
@@ -198,6 +204,10 @@ class AdsVsOrganicResponse(BaseModel):
     currency: str | None = None
     currencies: list[str] = Field(default_factory=list)
     summary: AdsVsOrganicSummary
+    comparable_days: int = 0
+    comparable_from: date | None = None
+    comparable_to: date | None = None
+    comparable_summary: AdsVsOrganicSummary | None = None
     time_series: List[AdsVsOrganicTimeSeriesPoint]
     asin_breakdown: Optional[List[AdsVsOrganicAsinBreakdownItem]] = None
     breakdown_notes: List[str] = Field(default_factory=list)
@@ -263,6 +273,7 @@ class PaginatedProductPerformance(BaseModel):
     total: int
     offset: int
     limit: int
+    ads_coverage: Literal["full", "partial", "none"] = "none"
     catalog_total: int = 0
     reported_seller_days: int = 0
     expected_seller_days: int = 0

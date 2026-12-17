@@ -1,0 +1,330 @@
+import { createHash } from 'node:crypto'
+import { expect, test, type Page } from '@playwright/test'
+
+const id = '10000000-0000-4000-8000-000000000022'
+const start = '2026-12-01'
+const end = '2026-12-16'
+const asin = 'B0EXAMPLE1'
+const metric = (value: number | null) => ({ value, is_available: value !== null })
+const common = {
+  total_sales: metric(800), ad_sales: metric(200), organic_sales: metric(600), ad_spend: metric(50),
+  ad_share_pct: metric(25), organic_share_pct: metric(75), tacos: metric(6.25), acos: metric(25), roas: metric(4),
+}
+
+async function setup(page: Page, vendor = false, overrides: Record<string, unknown> = {}) {
+  const errors: string[] = []
+  page.on('pageerror', error => errors.push(error.message))
+  page.on('console', item => { if (item.type() === 'error') errors.push(item.text()) })
+  await page.addInitScript(({ start, end, id }) => {
+    localStorage.setItem('access_token', 'fixture-token')
+    sessionStorage.setItem('inthezon-filters', JSON.stringify({
+      state: { accountIds: [id], datePreset: 'custom', customStartDate: start, customEndDate: end },
+      version: 0,
+    }))
+  }, { start, end, id })
+  await page.route('https://fonts.googleapis.com/**', route => route.fulfill({ contentType: 'text/css', body: '' }))
+  const reason = vendor ? 'Sconosciuto' : 'DAMAGED'
+  const missing = metric(null)
+  const fixtures: Record<string, unknown> = {
+    'auth/me': { id, email: 'qa@example.test', full_name: 'QA', is_active: true },
+    'auth/organization': { id, name: 'Test', my_role: 'admin', timezone: 'Europe/Rome' },
+    accounts: [{ id, account_name: 'Test Italia', account_type: vendor ? 'vendor' : 'seller', marketplace_country: 'IT',
+      is_active: true, ads_connection_state: 'missing_refresh_token' }],
+    'analytics/dashboard': { average_order_value: missing, conversion_rate: missing, return_rate: missing, active_asins: 1 },
+    'reports/sales/aggregated': [{ date: start, total_sales: 1000, total_units: 200, total_orders: 120, currency: 'EUR' }],
+    'analytics/product-trends': { products: [], summary: { eligible_products: 0 },
+      insights: { summary: '', key_trends: [], risks: [], opportunities: [], recommendations: [] } },
+    'analytics/ads-vs-organic': {
+      currency: 'EUR', currencies: ['EUR'], retail_coverage: 'full', ads_coverage: 'partial',
+      summary: { ...common, total_sales: metric(1000), ad_sales: metric(230), ad_spend: metric(57) },
+      comparable_summary: common, comparable_days: 10, comparable_from: start, comparable_to: '2026-12-14',
+      time_series: [], ...overrides,
+    },
+    'analytics/orders-by-hour': Array.from({ length: 24 }, (_, hour) => ({
+      hour, timezone: 'Europe/Rome', orders: vendor ? 0 : hour, vendor_purchase_orders: null,
+      coverage: vendor ? 'none' : 'partial',
+    })),
+    'analytics/returns': {
+      summary: { total_returns: 2, coverage: 'partial', return_rate_available: false, return_rate: null,
+        top_reason: reason, sources: [vendor ? 'vendor_sourcing' : 'seller_returns'] },
+      top_asins_by_returns: [{ asin, quantity_returned: 2, primary_reason: reason, disposition: 'Unknown' }],
+      reason_breakdown: [{ reason, quantity: 2 }], return_rate_over_time: [],
+    },
+    forecasts: [{ id, account_id: id, asin, forecast_type: 'sales', horizon_days: 1,
+      predictions: [{ date: end, predicted_value: 90, lower_bound: 75, upper_bound: 110 }],
+      historical_data: [{ date: start, value: 80 }], generated_at: '2026-12-01T10:00:00Z',
+      mape: 301, rmse: 249, confidence_level: 'low', confidence_interval: 0.95, model_used: 'simple',
+      data_quality_notes: ['Short history — fewer than 12 months limits reliability'] }],
+  }
+  await page.route('**/api/v1/**', async route => {
+    const url = new URL(route.request().url())
+    const key = url.pathname.slice('/api/v1/'.length)
+    if (key === 'analytics/ads-vs-organic') {
+      expect(url.searchParams.get('date_from')).toBe(start)
+      expect(url.searchParams.get('date_to')).toBe(end)
+      expect(url.searchParams.getAll('account_ids')).toEqual([id])
+    }
+    await route.fulfill({ json: fixtures[key] ?? [] })
+  })
+  return errors
+}
+
+test('common days show their own paid share, organic estimate and spend ratios', async ({ page }) => {
+  const errors = await setup(page)
+  await page.goto('/performance')
+  await expect(page).toHaveTitle(/Inthezon/)
+  await expect(page.getByText(/Giorni confrontabili.*10 su 16/)).toBeVisible()
+  await expect(page.getByText('Vendite organiche stimate').locator('..')).toContainText(/600,00.*75,0%/)
+  await expect(page.getByText('TACoS', { exact: true }).locator('..')).toContainText('6,25%')
+  await expect(page.getByText('ACoS', { exact: true }).locator('..')).toContainText('25,0%')
+  await expect(page.getByText('ROAS', { exact: true }).locator('..')).toContainText('4,0×')
+  await expect(page.getByText(/Copertura parziale. Il grafico/)).toBeVisible()
+  await expect(page.getByText(/Distribuzione per ora del giorno.*Europe\/Rome/)).toBeVisible()
+  await page.getByRole('tab', { name: 'Ads vs Organico' }).click()
+  await expect(page.getByText(/I totali sotto includono/)).toBeVisible()
+  await expect(page.getByText(/Nessun account ha una connessione Amazon Ads completa/)).toHaveCount(0)
+  await expect(page.getByText('Vendite totali', { exact: true }).last().locator('..')).toContainText('1.000,00')
+  await expect(page.getByText('Vendite organiche stimate').locator('..')).toContainText('600,00')
+  await expect(page.locator('vite-error-overlay')).toHaveCount(0)
+  expect(errors).toEqual([])
+})
+
+test('no common dates and mixed currencies withhold unsupported ratios', async ({ page }) => {
+  await setup(page, false, { comparable_summary: null, comparable_days: 0 })
+  await page.goto('/performance')
+  await expect(page.getByText(/Non ci sono giorni/)).toBeVisible()
+  await expect(page.getByText('TACoS', { exact: true })).toHaveCount(0)
+  await page.route('**/analytics/ads-vs-organic?**', route => route.fulfill({ json: {
+    currency: null, currencies: ['EUR', 'GBP'], comparable_summary: common, comparable_days: 10,
+  } }))
+  await page.reload()
+  await expect(page.getByText(/stessa valuta/)).toBeVisible()
+  await expect(page.getByText('TACoS', { exact: true })).toHaveCount(0)
+})
+
+for (const vendor of [false, true]) {
+  test((vendor ? 'Vendor' : 'Seller') + ' keeps measured returns and only supported details', async ({ page }) => {
+    const errors = await setup(page, vendor)
+    await page.goto('/performance')
+    if (vendor) await expect(page.getByText(/Gli account Vendor non riportano/)).toBeVisible()
+    await page.getByRole('tab', { name: 'Analisi Resi' }).click()
+    await expect(page.getByRole('cell', { name: asin })).toBeVisible()
+    await expect(page.getByRole('columnheader', { name: /disposition/i })).toHaveCount(0)
+    await expect(page.getByText(/Sconosciuto|Unknown/)).toHaveCount(0)
+    if (vendor) {
+      await expect(page.getByText(/Amazon fornisce le quantità rese Vendor/)).toBeVisible()
+      await expect(page.getByText('Motivi di reso', { exact: true })).toHaveCount(0)
+    } else {
+      await expect(page.getByRole('cell', { name: 'DAMAGED' })).toBeVisible()
+      await expect(page.getByText('Motivi di reso', { exact: true })).toBeVisible()
+    }
+    expect(errors).toEqual([])
+  })
+}
+
+test('weekly reader and local import stay hidden while sales forecasts, inventory and bulk remain', async ({ page }) => {
+  const errors = await setup(page)
+  for (const route of ['/brand-intelligence', '/brand-pulse']) {
+    await page.goto(route)
+    await expect(page).toHaveURL(/\/performance/)
+    await expect(page.getByRole('tab', { name: 'Inventario', exact: true })).toBeVisible()
+    await expect(page.locator('a[href="/brand-intelligence"]')).toHaveCount(0)
+  }
+  await page.goto('/catalog?tab=import')
+  await expect(page.getByRole('tab', { name: 'Aggiornamento massivo' })).toBeVisible()
+  await expect(page.getByRole('tab', { name: 'Importa', exact: true })).toHaveCount(0)
+  await page.goto('/forecasts')
+  await expect(page.getByText('Previsione vendite', { exact: true })).toBeVisible()
+  await expect(page.getByText('Previsioni per ASIN', { exact: true })).toBeVisible()
+  await expect(page.getByText(/Storico limitato o irregolare/)).toBeVisible()
+  await expect(page.locator('main')).not.toContainText(/MAPE|RMSE|affidabilità/i)
+  expect(errors).toEqual([])
+})
+
+test('missing conversions stay unknown in campaign rows, format totals and ASINs, measured zeroes stay zero', async ({ page }) => {
+  const errors = await setup(page)
+  const campaign = {
+    account_id: id, campaign_id: '001', campaign_name: 'Incomplete', campaign_type: 'sp',
+    currency: 'EUR', spend: 10, impressions: 120, clicks: 4, ctr: null, sales: null, acos: null, roas: null,
+  }
+  const zero = { ...campaign, campaign_id: '002', campaign_name: 'Zero', sales: 0, roas: 0 }
+  await page.route('**/analytics/advertising?*', route => route.fulfill({ json: {
+    coverage: 'partial', currency: 'EUR', currencies: ['EUR'], total_sales: null, total_spend: 20,
+    campaigns: [campaign, zero], top_campaigns: [campaign, zero], underperforming_campaigns: [],
+    total_impressions: 240, total_clicks: 8, recommendations: [], overall_acos: null, overall_roas: null,
+  } }))
+  await page.route('**/analytics/per-product-performance?*', route => route.fulfill({ json: {
+    currency: 'EUR', total: 2, catalog_total: 2, items: [
+      { asin, total_units: 1, total_revenue: 125, ad_spend: null, ad_sales: null, acos: 0, roas: 0 },
+      { asin: 'B0EXAMPLE2', total_units: 2, total_revenue: 225, ad_spend: 12, ad_sales: 0, acos: null, roas: 0 },
+    ],
+  } }))
+  await page.goto('/advertising')
+  await expect(page.getByRole('row', { name: /SP · EUR/ }).getByRole('cell')).toHaveText(['20,00 €', '—', '240', '8', '—', '—'])
+  await expect(page.getByRole('row', { name: /Incomplete/ }).getByText('—', { exact: true })).toHaveCount(4)
+  await expect(page.getByRole('row', { name: /Zero/ })).toContainText('0,00 €')
+  await page.goto('/performance?tab=ads-vs-organic')
+  await expect(page.getByRole('row', { name: /Incomplete/ }).getByText('—', { exact: true })).toHaveCount(4)
+  await expect(page.getByRole('row', { name: /Zero/ })).toContainText('0,00×')
+  await page.getByRole('tab', { name: 'Per ASIN', exact: true }).click()
+  await expect(page.getByRole('row', { name: new RegExp(asin) }).getByRole('cell')).toHaveText(
+    [asin, /.+/, '—', '1', '125,00 €', '—', '—', '—', '—'])
+  await expect(page.getByRole('row', { name: /B0EXAMPLE2/ })).toContainText('0,00×')
+  await expect(page.locator('main')).not.toContainText('NaN')
+  expect(errors).toEqual([])
+})
+
+const source = 'sp_campaigns'
+const windowStart = '2026-12-03'
+const windowEnd = '2026-12-05'
+
+async function openHistory(page: Page, role: 'admin' | 'member' = 'admin') {
+  const errors = await setup(page)
+  const queries: Record<string, string>[] = []
+  const actions: string[] = []
+  await page.route('**/api/v1/auth/organization', route => route.fulfill({
+    json: { id, name: 'Test', my_role: role, timezone: 'Europe/Rome' },
+  }))
+  await page.route('**/api/v1/history/**', async route => {
+    const req = route.request()
+    const { pathname, searchParams } = new URL(req.url())
+    if (pathname !== '/api/v1/history/coverage' || req.method() !== 'GET') {
+      actions.push(req.method() + ' ' + pathname)
+      if (pathname.endsWith('/recover')) {
+        expect(Object.fromEntries(searchParams)).toEqual({ source, start: windowStart, end: windowEnd })
+        return route.fulfill({ json: [{ start: windowStart, end: windowEnd, processed: 0 }] })
+      }
+      return route.fallback()
+    }
+    queries.push(Object.fromEntries(searchParams))
+    const pending = actions.includes('POST /api/v1/history/' + id + '/recover')
+    const expected = searchParams.has('start') ? 16 : 1081
+    return route.fulfill({ json: [{
+      account_id: id, name: 'Test Italia', market: 'IT', kind: 'seller', can_import: true,
+      ads_connected: true, missing_sku: 0, spend: 125, spend_days: 10, expected, currency: 'EUR',
+      sections: [{
+        source, expected, observed: expected - 5, pending: pending ? 3 : 0, recent: 0,
+        missing_conversions: 2, next_window: pending ? null : [windowStart, windowEnd],
+        recoverable: pending ? [] : [[windowStart, windowEnd]],
+        archive: searchParams.has('start') ? [] : [['2024-01-03', '2024-01-04']],
+      }],
+    }] })
+  })
+  await page.goto('/performance')
+  const history = page.locator('summary').filter({ hasText: 'Copertura dello storico' })
+  await expect(history).toBeVisible()
+  expect(queries).toEqual([])
+  await history.click()
+  const account = page.locator('summary').filter({ hasText: 'Test Italia · IT · seller' })
+  await expect(account).toBeVisible()
+  expect(queries).toEqual([{ account_ids: id }])
+  return { errors, actions, queries, account }
+}
+
+test('history recheck uses the selected period and recovery requires confirmation of one exact window', async ({ page }) => {
+  const { errors, actions, queries, account } = await openHistory(page)
+  const selected = { account_ids: id, start, end }
+  await page.getByRole('checkbox', { name: /Limita al periodo selezionato/ }).check()
+  await expect(account).toBeVisible()
+  await page.getByRole('button', { name: 'Aggiorna copertura' }).click()
+  await expect.poll(() => queries).toEqual([{ account_ids: id }, selected, selected])
+  await account.click()
+  await expect(page.getByText(/Spesa Ads osservata.*125,00.*10\/16/)).toBeVisible()
+  await page.getByText('SP · Campagne · 11/16 giorni').click()
+  await expect(page.getByText('2 giorni con attribuzione incompleta')).toBeVisible()
+  const recover = page.getByRole('button', { name: /^Recupera ·/ })
+  for (const accept of [false, true]) {
+    const prompts: string[] = []
+    page.once('dialog', async dialog => {
+      prompts.push(dialog.type() + ' ' + dialog.message())
+      if (accept) await dialog.accept()
+      else await dialog.dismiss()
+    })
+    await recover.click()
+    expect(prompts).toEqual([
+      'confirm Richiedere ad Amazon questo report? Test Italia · SP · Campagne · ' + windowStart + ' – ' + windowEnd,
+    ])
+    if (!accept) expect(actions).toEqual([])
+  }
+  await expect(page.getByText(/Richiesta eseguita/)).toBeVisible()
+  await expect(page.getByText(/In elaborazione 3/)).toBeVisible()
+  await expect(recover).toHaveCount(0)
+  expect(actions).toEqual(['POST /api/v1/history/' + id + '/recover'])
+  expect(queries).toEqual([{ account_ids: id }, selected, selected, selected])
+  expect(errors).toEqual([])
+})
+
+test('history archive previews a CSV and only imports the reviewed file after confirmation', async ({ page }) => {
+  const { errors, account, queries } = await openHistory(page)
+  const headers = ['account_id', 'marketplace', 'date', 'currency', 'profile_id', 'campaign_id', 'campaign_name',
+    'window', 'impressions', 'clicks', 'cost', 'sales', 'units', 'orders']
+  const rows = [
+    headers.join(','),
+    id + ',IT,2024-01-03,EUR,1234,987,Test,7d,50,5,10,20,1,1',
+    id + ',IT,2024-01-04,EUR,1234,__EMPTY_REPORT__,,7d,,,,,,',
+  ].join('\r\n')
+  const updated = rows.replace(',Test,', ',Revised,')
+  const digest = (csv: string) => createHash('sha256').update(csv).digest('hex')
+  const uploads: Record<string, string>[] = []
+  await page.route('**/api/v1/history/' + id + '/archive*', async route => {
+    const req = route.request()
+    if (req.method() === 'GET') {
+      return route.fulfill({ json: {
+        seller: ['account_id', 'marketplace', 'date', 'currency', 'asin', 'sales', 'units', 'order_items'],
+        [source]: headers,
+      } })
+    }
+    expect(req.method()).toBe('POST')
+    expect(req.headers()['content-type']).toMatch(/^multipart\/form-data; boundary=/)
+    const csv = uploads.length === 0 ? rows : updated
+    expect(req.postDataBuffer()?.toString()).toContain(csv)
+    const sha256 = digest(csv)
+    const params = new URL(req.url()).searchParams
+    uploads.push(Object.fromEntries(params))
+    return route.fulfill({ json: {
+      sha256, source, applied: params.get('confirm') === sha256, duplicate: false,
+      rows: 1, days: 2, empty_days: 1, start: '2024-01-03', end: '2024-01-04',
+    } })
+  })
+  await account.click()
+  await page.getByText('Recupera dati da export Amazon').click()
+  await page.getByRole('combobox', { name: 'Fonte' }).selectOption(source)
+  await expect(page.getByText('window = 7d', { exact: true })).toBeVisible()
+  await expect(page.getByText(/__EMPTY_REPORT__.*Non usarlo per i giorni mancanti/)).toBeVisible()
+  const template = page.getByRole('link', { name: 'Scarica intestazioni CSV' })
+  await expect(template).toHaveAttribute('download', 'sp_campaigns.csv')
+  expect(decodeURIComponent(await template.getAttribute('href') ?? '')).toContain(headers.join(','))
+  const check = page.getByRole('button', { name: 'Verifica file' })
+  const confirm = page.getByRole('button', { name: 'Confermo i dati completi e importo' })
+  await expect(check).toBeDisabled()
+  for (const csv of [rows, updated]) {
+    await page.locator('input[type=file][accept=".csv"]').setInputFiles({
+      name: 'campaigns.csv', mimeType: 'text/csv', buffer: Buffer.from(csv),
+    })
+    await expect(confirm).toHaveCount(0)
+    await check.click()
+    await expect(page.getByText(/giorno dichiarato senza attività/)).toBeVisible()
+    await expect(page.getByText('1 riga · 2024-01-03 – 2024-01-04')).toBeVisible()
+    await expect(confirm).toBeEnabled()
+  }
+  expect(uploads).toEqual([{ source }, { source }])
+  await confirm.click()
+  await expect(page.getByText('File già acquisito')).toBeVisible()
+  await expect(confirm).toHaveCount(0)
+  expect(uploads).toEqual([{ source }, { source }, { source, confirm: digest(updated) }])
+  await expect.poll(() => queries.length).toBe(2)
+  expect(errors).toEqual([])
+})
+
+test('members can recheck history but cannot request recovery or access CSV imports', async ({ page }) => {
+  const { errors, account, actions, queries } = await openHistory(page, 'member')
+  await account.click()
+  await page.getByText(/SP · Campagne ·/).click()
+  await expect(page.getByText(/Serve un export storico/)).toBeVisible()
+  await expect(page.getByText('Recupera dati da export Amazon')).toHaveCount(0)
+  await expect(page.getByRole('button', { name: /^Recupera ·/ })).toHaveCount(0)
+  await page.getByRole('button', { name: 'Aggiorna copertura' }).click()
+  await expect.poll(() => queries.length).toBe(2)
+  expect(actions).toEqual([])
+  expect(errors).toEqual([])
+})

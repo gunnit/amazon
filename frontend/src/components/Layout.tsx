@@ -8,9 +8,9 @@ import {
   LineChart,
   TrendingUp,
   Megaphone,
+  SlidersHorizontal,
   Globe,
   Presentation,
-  Newspaper,
   Target,
   Bell,
   BookOpen,
@@ -47,6 +47,9 @@ const navGroups: { key: string; items: NavItemDef[] }[] = [
       { key: 'nav.dashboard', href: '/', icon: LayoutDashboard },
       { key: 'nav.performance', href: '/performance', icon: LineChart },
       { key: 'nav.advertising', href: '/advertising', icon: Megaphone },
+      ...(import.meta.env.VITE_ADS_AUTOMATION_REVIEW === 'true'
+        ? [{ key: 'nav.adsAutomation', href: '/ads-automation', icon: SlidersHorizontal }]
+        : []),
       { key: 'nav.forecasts', href: '/forecasts', icon: TrendingUp },
     ],
   },
@@ -55,7 +58,6 @@ const navGroups: { key: string; items: NavItemDef[] }[] = [
     items: [
       { key: 'nav.marketResearch', href: '/market-research', icon: Globe },
       { key: 'nav.brandAnalysis', href: '/brand-analysis', icon: Presentation },
-      { key: 'nav.brandIntelligence', href: '/brand-intelligence', icon: Newspaper },
       { key: 'nav.recommendations', href: '/recommendations', icon: Target },
     ],
   },

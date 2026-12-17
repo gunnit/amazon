@@ -406,6 +406,9 @@ export interface AdsVsOrganicSummary {
   organic_sales: AdsVsOrganicMetric
   ad_share_pct: AdsVsOrganicMetric
   organic_share_pct: AdsVsOrganicMetric
+  tacos?: AdsVsOrganicMetric
+  acos?: AdsVsOrganicMetric
+  roas?: AdsVsOrganicMetric
   period_start: string
   period_end: string
   previous_period_start: string | null
@@ -423,6 +426,10 @@ export interface AdsVsOrganicResponse {
   currency: string | null
   currencies: string[]
   summary: AdsVsOrganicSummary
+  comparable_summary?: AdsVsOrganicSummary | null
+  comparable_days?: number
+  comparable_from?: string | null
+  comparable_to?: string | null
   time_series: AdsVsOrganicTimeSeriesPoint[]
   asin_breakdown: AdsVsOrganicAsinBreakdownItem[] | null
   breakdown_notes: string[]
@@ -488,6 +495,7 @@ export interface PerProductPerformanceItem {
 }
 
 export interface PaginatedProductPerformance {
+  ads_coverage?: 'full' | 'partial' | 'none'
   currency: string | null
   items: PerProductPerformanceItem[]
   total: number
@@ -504,7 +512,10 @@ export type PerProductSortKey = 'revenue' | 'units' | 'orders' | 'acos' | 'roas'
 
 export interface HourlyOrdersData {
   hour: number
-  orders: number
+  orders: number | null
+  vendor_purchase_orders?: number | null
+  coverage?: ReportCoverage
+  timezone?: string
 }
 
 export type ReturnCoverage = 'none' | 'partial' | 'full'
@@ -727,7 +738,7 @@ export interface CampaignInsight {
   campaign_type: string
   state: string
   spend: number
-  sales: number
+  sales: number | string | null
   impressions: number
   clicks: number
   roas: number | null

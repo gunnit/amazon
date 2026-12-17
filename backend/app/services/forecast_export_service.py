@@ -38,10 +38,7 @@ TR = {
         "generated_at": "Generated At",
         "forecast_model": "Forecast Model",
         "forecast_horizon": "Forecast Horizon",
-        "confidence_level": "Confidence Level",
         "currency": "Currency",
-        "mape": "MAPE",
-        "rmse": "RMSE",
         "total_predicted": "Total Predicted Value",
         "avg_daily": "Average Daily Value",
         "avg_monthly": "Average Monthly Value",
@@ -51,7 +48,6 @@ TR = {
         "summary_sheet": "Forecast Summary",
         "data_sheet": "Daily Forecast",
         "data_sheet_monthly": "Monthly Forecast",
-        "low_reliability_note": "Low reliability — limited history",
         "all_products": "All Products (Account-wide)",
         "days_suffix": "days",
         "month_suffix": "month",
@@ -66,7 +62,6 @@ TR = {
         "metric": "Metric",
         "value": "Value",
         "metadata": "Metadata",
-        "model_metrics": "Model Metrics",
         "forecast_summary": "Summary",
         "type_labels": {"sales": "Sales Forecast (revenue)", "units": "Units Forecast", "revenue": "Revenue Forecast"},
         "model_labels": {"prophet": "Prophet", "arima": "ARIMA", "xgboost": "XGBoost", "simple": "Simple"},
@@ -81,10 +76,7 @@ TR = {
         "generated_at": "Generato Il",
         "forecast_model": "Modello Previsione",
         "forecast_horizon": "Orizzonte Previsione",
-        "confidence_level": "Livello di Confidenza",
         "currency": "Valuta",
-        "mape": "MAPE",
-        "rmse": "RMSE",
         "total_predicted": "Valore Totale Previsto",
         "avg_daily": "Valore Medio Giornaliero",
         "avg_monthly": "Media Mensile",
@@ -94,7 +86,6 @@ TR = {
         "summary_sheet": "Riepilogo Previsione",
         "data_sheet": "Previsione Giornaliera",
         "data_sheet_monthly": "Previsione Mensile",
-        "low_reliability_note": "Bassa affidabilità — storico limitato",
         "all_products": "Tutti i Prodotti (Intero Account)",
         "days_suffix": "giorni",
         "month_suffix": "mese",
@@ -109,7 +100,6 @@ TR = {
         "metric": "Metrica",
         "value": "Valore",
         "metadata": "Metadata",
-        "model_metrics": "Metriche Modello",
         "forecast_summary": "Riepilogo",
         "type_labels": {"sales": "Previsione Vendite (fatturato)", "units": "Previsione Unità", "revenue": "Previsione Fatturato"},
         "model_labels": {"prophet": "Prophet", "arima": "ARIMA", "xgboost": "XGBoost", "simple": "Simple"},
@@ -269,9 +259,6 @@ def build_forecast_workbook_bytes(
     forecast_type = forecast.forecast_type or "sales"
     model_used = forecast.model_used or "prophet"
     horizon = forecast.forecast_horizon_days or 30
-    confidence_level = (forecast.confidence_level or "n/a").replace("_", " ").title()
-    mape = float(forecast.mape) if forecast.mape is not None else None
-    rmse = float(forecast.rmse) if forecast.rmse is not None else None
 
     values = [p["value"] for p in predictions]
     total = sum(values)
@@ -292,15 +279,6 @@ def build_forecast_workbook_bytes(
         horizon_label = f"{months} {t['month_suffix'] if months == 1 else t['months_suffix']}"
     else:
         horizon_label = f"{horizon} {t['days_suffix']}"
-
-    # MAPE above this threshold (or missing) is not a trustworthy accuracy figure.
-    mape_unreliable = mape is None or mape > 100
-    if mape is None:
-        mape_cell = "N/A"
-    elif mape_unreliable:
-        mape_cell = f"{mape:.2f}% ⚠ ({t['low_reliability_note']})"
-    else:
-        mape_cell = f"{mape:.2f}%"
 
     def _day_name(date_str: str) -> str:
         from datetime import date as d
@@ -331,7 +309,6 @@ def build_forecast_workbook_bytes(
             (t["generated_at"], generated_str),
             (t["forecast_model"], _label(t["model_labels"], model_used)),
             (t["forecast_horizon"], horizon_label),
-            (t["confidence_level"], confidence_level),
             (t["currency"], "EUR"),
         ],
     )
@@ -351,8 +328,6 @@ def build_forecast_workbook_bytes(
     summary_columns = ["section", "metric", "current_value"]
     summary_headers = [t["section"], t["metric"], t["value"]]
     summary_rows = [
-        {"section": t["model_metrics"], "metric": t["mape"], "current_value": mape_cell},
-        {"section": t["model_metrics"], "metric": t["rmse"], "current_value": round(rmse, 2) if rmse is not None else "N/A"},
         {"section": t["forecast_summary"], "metric": t["total_predicted"], "current_value": round(total, 2)},
         {"section": t["forecast_summary"], "metric": avg_label, "current_value": round(avg_daily, 2)},
         {"section": t["forecast_summary"], "metric": peak_label, "current_value": peak_cell},
@@ -419,8 +394,6 @@ def _build_metrics(forecast: Forecast) -> Dict[str, Optional[float | str]]:
         "avg_daily": round(avg_daily, 2),
         "peak_day": peak_pred["date"] if peak_pred else None,
         "peak_value": round(peak_pred["value"], 2) if peak_pred else None,
-        "mape": float(forecast.mape) if forecast.mape is not None else None,
-        "rmse": float(forecast.rmse) if forecast.rmse is not None else None,
     }
 
 
@@ -438,12 +411,10 @@ def _build_ai_payload(context: ForecastExportContext) -> Dict[str, Any]:
         "model_used": forecast.model_used or "prophet",
         "horizon_days": forecast.forecast_horizon_days or 30,
         "confidence_interval": float(forecast.confidence_interval or 0.95),
-        "confidence_level": forecast.confidence_level,
         "generated_at": forecast.generated_at.isoformat() if forecast.generated_at else None,
         "metrics": _build_metrics(forecast),
         "historical_data": historical,
         "predictions": predictions,
-        "data_quality_notes": forecast.data_quality_notes or [],
     }
 
 

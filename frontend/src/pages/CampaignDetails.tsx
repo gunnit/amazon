@@ -10,7 +10,6 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
 import { Dialog, DialogContent, DialogDescription, DialogTitle, DialogTrigger } from '@/components/ui/dialog'
-import { CampaignPlan } from '@/components/CampaignPlan'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { useTranslation } from '@/i18n'
 import { formatCurrency, formatDecimal, formatLocalizedDate, formatNumber } from '@/lib/utils'
@@ -240,10 +239,6 @@ export default function CampaignDetails() {
           {data.totals
             ? <MetricSummary totals={data.totals} currency={data.currency} />
             : <Alert><AlertDescription>{t('campaign.noDaily')}</AlertDescription></Alert>}
-          {data.totals && data.daily.length > 0 && (
-            <CampaignPlan key={accountId + '/' + campaignId} totals={data.totals} currency={data.currency}
-              observedDays={data.daily.length} periodDays={periodDays} />
-          )}
           <Tabs key={`${accountId}/${campaignId}/${start}/${end}`} defaultValue={supported[0] ?? 'daily'} className="space-y-3">
             <TabsList className="h-auto max-w-full flex-wrap">
               <TabsTrigger value="products">{t('campaign.products')}</TabsTrigger>

@@ -260,3 +260,39 @@ def test_excel_horizon_reads_days_for_daily_forecast(lang, expected):
         forecast, "Acme", template="corporate", language=lang
     )
     assert _horizon_cell(workbook_bytes, horizon_label) == expected
+
+
+@pytest.mark.parametrize("language", ["it", "en"])
+def test_exports_keep_forecast_without_model_accuracy(language, monkeypatch):
+    from app.services import forecast_pdf_service as pdf
+    from app.services.forecast_export_service import ForecastExportContext, _build_ai_payload
+
+    forecast = _fake_forecast([{"date": "2026-06-02", "value": 100.0}], horizon_days=1)
+    forecast.confidence_interval = 0.95
+    forecast.data_quality_notes = ["Short history — fewer than 12 months limits reliability"]
+    context = ForecastExportContext(forecast, "Acme", language, "corporate", [])
+    payload = _build_ai_payload(context)
+    assert payload["metrics"]["total_predicted"] == 100
+    assert "confidence_level" not in payload
+    assert not ({"mape", "rmse"} & payload["metrics"].keys())
+
+    data = build_forecast_workbook_bytes(forecast, "Acme", template="corporate", language=language)
+    book = load_workbook(io.BytesIO(data))
+    assert any(cell.value == 100 for row in book.worksheets[1] for cell in row)
+    cells = [str(cell.value) for row in book.worksheets[0] for cell in row]
+
+    original = pdf.Table
+    def capture_table(rows, **kwargs):
+        cells.extend(str(cell) for row in rows for cell in row)
+        return original(rows, **kwargs)
+
+    monkeypatch.setattr(pdf, "Table", capture_table)
+    document = pdf.ForecastInsightsPdfBuilder(
+        title="Forecast", account_name="Acme", asin=forecast.asin,
+        forecast_type="sales", model_used=forecast.model_used, horizon_days=1,
+        confidence_interval=0.95, generated_at=forecast.generated_at,
+        metrics={**payload["metrics"], "mape": 12, "rmse": 5}, analysis={}, language=language,
+    ).build()
+    assert document.startswith(b"%PDF") and "EUR 100.00" in cells
+    for term in ("MAPE", "RMSE", "Confidence", "Confidenza", "Affidabilità", "Reliability"):
+        assert not any(term in cell for cell in cells)

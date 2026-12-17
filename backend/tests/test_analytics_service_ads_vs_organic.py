@@ -46,7 +46,7 @@ sales_module.SalesData = _TableProxy(
     "units_ordered",
     "total_order_items",
     "shipped_revenue",
-    "shipped_units",
+    "shipped_units", "asin_report_at", "asin_revision_at", "currency",
 )
 sys.modules["app.models.sales_data"] = sales_module
 

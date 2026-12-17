@@ -1,0 +1,402 @@
+"""Review regressions use synthetic source rows in rolled-back PostgreSQL transactions."""
+import csv
+import io
+import os
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
+from uuid import uuid4
+from zoneinfo import ZoneInfo
+
+import pytest
+import pytest_asyncio
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+from app.models.advertising import AdvertisingReportRequest as Receipt, AdvertisingMetricsByAsin
+from app.models.amazon_account import AmazonAccount, AccountType
+from app.models.order import Order
+from app.models.product import Product
+from app.models.sales_data import SalesData
+from app.models.user import Organization
+from app.schemas.analytics import AdsVsOrganicResponse, CampaignKeywordSelection, CampaignProductSelection
+from app.services.analytics_service import AnalyticsService
+from app.services.campaign_detail import load_campaign_detail, load_campaign_history
+from app.services.data_extraction import DAILY_TOTAL_ASIN
+from app.services.history_coverage import audit, horizons, partition, span
+from app.services.history_evidence import record_interval
+from app.services.history_import import columns, import_archive, parse_export
+from app.services.history_repair import plan
+from app.services.order_hours import order_hours, vendor_hour_counts
+from app.services.return_metrics import return_period_metrics
+
+TODAY = date(2026, 12, 16)
+DAY = date(2026, 11, 12)
+ASIN = "B0TEST0001"
+pytestmark = pytest.mark.skipif(not os.getenv("TEST_DATABASE_URL"), reason="requires PostgreSQL")
+
+
+@pytest_asyncio.fixture
+async def scope():
+    engine = create_async_engine(os.environ["TEST_DATABASE_URL"])
+    try:
+        async with async_sessionmaker(engine, expire_on_commit=False)() as db:
+            org = Organization(name="Test", slug=uuid4().hex)
+            db.add(org)
+            await db.flush()
+            accounts = [AmazonAccount(organization_id=org.id, account_type=kind, account_name="Test " + kind.value,
+                                      marketplace_id="APJ6JRA9NG5V4", marketplace_country="IT",
+                                      advertising_profile_id="1234") for kind in (AccountType.SELLER, AccountType.VENDOR)]
+            db.add_all(accounts)
+            await db.flush()
+            yield db, *accounts
+            await db.rollback()
+    finally:
+        await engine.dispose()
+
+
+def export(account, source, values):
+    out = io.StringIO()
+    writer = csv.DictWriter(out, fieldnames=columns(source, account.account_type == AccountType.VENDOR))
+    writer.writeheader()
+    for row in values:
+        writer.writerow(dict(account_id=account.id, marketplace="IT", **row))
+    return out.getvalue().encode()
+
+
+async def apply(db, account, source, rows):
+    raw = export(account, source, rows)
+    result = await import_archive(db, account, source, raw)
+    return await import_archive(db, account, source, raw, confirm=result["sha256"])
+
+
+@pytest.mark.asyncio
+async def test_archive_reconciles_and_preserves_existing_totals(scope):
+    db, seller, vendor = scope
+    data = [dict(date="2024-01-02", asin=a, currency="EUR", sales="150.10", units=3, order_items=2)
+            for a in (DAILY_TOTAL_ASIN, ASIN)]
+    raw = export(seller, "seller", data)
+    preview = await import_archive(db, seller, "seller", raw)
+    assert not preview["applied"]
+    count = select(func.count()).select_from(SalesData).where(SalesData.account_id == seller.id)
+    assert await db.scalar(count) == 0
+    with pytest.raises(ValueError, match="changed"):
+        await import_archive(db, seller, "seller", raw, confirm="stale")
+    assert (await apply(db, seller, "seller", data))["applied"]
+    assert (await apply(db, seller, "seller", data))["duplicate"]
+    assert await db.scalar(count) == 2
+    with pytest.raises(ValueError, match="conflicting"):
+        await apply(db, seller, "seller", [dict(r, sales=200) for r in data])
+    with pytest.raises(ValueError, match="duplicate"):
+        parse_export(raw + raw.splitlines(keepends=True)[1], seller, "seller", TODAY)
+    with pytest.raises(ValueError, match="not reconcile"):
+        parse_export(export(seller, "seller", [data[0], dict(data[1], sales=1)]), seller, "seller", TODAY)
+    with pytest.raises(ValueError, match="order_items do not reconcile"):
+        parse_export(export(seller, "seller", [data[0], dict(data[1], order_items=1)]), seller, "seller", TODAY)
+    with pytest.raises(ValueError, match="mismatch"):
+        parse_export(raw.replace(str(seller.id).encode(), str(vendor.id).encode()), seller, "seller", TODAY)
+    row = dict(date="2024-01-02", asin=DAILY_TOTAL_ASIN, currency="EUR", sales="100.00", units=2)
+    assert (await apply(db, vendor, "vendor_sourcing", [row]))["applied"]
+    stored = await db.scalar(select(SalesData).where(SalesData.account_id == vendor.id))
+    assert stored.shipped_revenue == 100 and stored.ordered_product_sales is None
+    db.add(Product(account_id=vendor.id, asin=ASIN, title="Test"))
+    await db.flush()
+    assert (await apply(db, vendor, "vendor_sku", [dict(asin=ASIN, sku="M-1")]))["applied"]
+    with pytest.raises(ValueError, match="conflicting mapping"):
+        await apply(db, vendor, "vendor_sku", [dict(asin=ASIN, sku="M-2")])
+
+
+@pytest.mark.asyncio
+async def test_italy_november_14_day_detail_and_targeted_repair(scope):
+    db, _, vendor = scope
+    row = dict(date=DAY, currency="EUR", profile_id="1234", campaign_id="987", campaign_name="SP IT test",
+               window="14d", impressions=103217, clicks=724, cost="400.25", sales="2101.31", units=65, orders=61,
+               sales7d=1500, units7d=24, orders7d=22)
+    for source, extra in [("sp_campaigns", {}), ("sp_advertised_product", {"asin": ASIN}),
+                          ("sp_keyword_targeting", {"keyword": "borracce", "match_type": "EXACT"})]:
+        assert (await apply(db, vendor, source, [dict(row, **extra)]))["applied"]
+    period = (db, vendor.organization_id, vendor.id, "987", date(2026, 10, 1), TODAY)
+    detail = await load_campaign_detail(*period)
+    for metric in (detail.totals, detail.products[0], detail.keywords[0]):
+        assert (metric.spend, metric.sales, metric.clicks, metric.orders) == (Decimal("400.25"), Decimal("2101.31"), 724, 61)
+        assert round(metric.roas, 2) == Decimal("5.25")
+    for n in (7, 14, 30):
+        history = await load_campaign_history(*period[:4], DAY - timedelta(days=n-1), DAY,
+                                              CampaignProductSelection(asin=ASIN))
+        assert len(history) == 1 and history[0].orders == 61
+    record = await db.scalar(select(AdvertisingMetricsByAsin).where(AdvertisingMetricsByAsin.account_id == vendor.id))
+    record.attributed_orders_14d = record.attributed_sales_14d = None
+    await db.flush()
+    report = await audit(db, vendor, DAY, DAY, TODAY)
+    assert plan(report, "sp_advertised_product", 3) == [[DAY, DAY]]
+    assert plan(report, "sp_campaigns", 3) == []
+    assert (await load_campaign_detail(*period)).products[0].sales is None
+    with pytest.raises(ValueError, match="conflicting advertising value"):
+        await apply(db, vendor, "sp_advertised_product", [dict(row, asin=ASIN, sales7d=1)])
+    record.attributed_orders = None
+    await db.flush()
+    await apply(db, vendor, "sp_advertised_product", [dict(row, asin=ASIN, campaign_name="SP IT updated")])
+    assert (record.attributed_orders, record.attributed_orders_14d) == (22, 61)
+    with pytest.raises(ValueError, match="attribution"):
+        await apply(db, vendor, "sp_campaigns", [dict(row, window="7d")])
+
+
+@pytest.mark.asyncio
+async def test_spend_gaps_are_not_retail_and_partial_overlap_is_explicit(scope):
+    db, seller, _ = scope
+    first = date(2026, 1, 1)
+    last = date(2026, 12, 14)
+    days = span(first, last)
+    observed = days - span(first, date(2026, 4, 27)) - span(date(2026, 8, 12), date(2026, 10, 31))
+    assert len(observed) == 150
+    lo, hi = horizons(seller, "sp_campaigns", TODAY)
+    evidence = partition(days, observed, set(), lo, hi)
+    assert evidence["recoverable"] == [[date(2026, 9, 13), date(2026, 10, 31)]]
+    assert evidence["archive"] == [[first, date(2026, 4, 27)], [date(2026, 8, 12), date(2026, 9, 12)]]
+    # A synthetic distribution exercises spend and missing spans.
+    # No daily amounts or expected totals are imported into the demo or live accounts.
+    rows = [dict(date=day, currency="EUR", profile_id="1234", campaign_id=2,
+                 campaign_name="Synthetic gaps", window="7d", impressions=80, clicks=1,
+                 cost="30.20" if i < 149 else "31.45", sales=0, units=0, orders=0)
+            for i, day in enumerate(sorted(observed))]
+    await apply(db, seller, "sp_campaigns", rows)
+    snapshot = await audit(db, seller, first, last, TODAY)
+    assert snapshot["spend"] == Decimal("4531.25") and snapshot["spend_days"] == 150 and snapshot["expected"] == 348
+    assert next(s for s in snapshot["sections"] if s["source"] == "sp_campaigns")["observed"] == 150
+    values = await AnalyticsService(db).get_ads_vs_organic([seller.id], first, last)
+    assert values["summary"]["ad_spend"]["value"] == 4531.25
+    assert values["summary"]["total_sales"]["value"] is None
+    october = date(2025, 10, 1)
+    db.add(SalesData(account_id=seller.id, date=october, asin=DAILY_TOTAL_ASIN, ordered_product_sales=50))
+    await db.flush()
+    prior = await AnalyticsService(db).get_ads_vs_organic([seller.id], october, date(2025, 10, 31))
+    assert prior["summary"]["total_sales"]["value"] == 50 and prior["summary"]["ad_spend"]["value"] is None
+    assert prior["summary"]["organic_sales"]["value"] is None
+
+
+@pytest.mark.asyncio
+async def test_partial_overlap_ratios(scope):
+    db, seller, _ = scope
+    db.add_all([SalesData(account_id=seller.id, date=day, asin=DAILY_TOTAL_ASIN, currency="EUR",
+                          ordered_product_sales=1000, units_ordered=10) for day in (DAY, DAY + timedelta(days=1))])
+    await db.flush()
+    await apply(db, seller, "sp_campaigns", [dict(date=DAY, currency="EUR", profile_id="1234", campaign_id=1,
+                campaign_name="Test", window="7d", impressions=500, clicks=10, cost=60, sales=300, units=3, orders=3)])
+    for kind in ("sb_campaigns", "sd_campaigns"):
+        confirmed = await apply(db, seller, kind, [dict(date=DAY, currency="EUR", profile_id="1234",
+                                campaign_id="__EMPTY_REPORT__", window="native")])
+        assert confirmed["empty_days"] == 1
+    await db.flush()
+    response = AdsVsOrganicResponse.model_validate(await AnalyticsService(db).get_ads_vs_organic(
+        [seller.id], DAY, DAY + timedelta(days=1)))
+    assert response.ads_coverage == "partial" and response.retail_coverage == "full"
+    assert response.summary.organic_sales.value is None and response.comparable_days == 1
+    summary = response.comparable_summary
+    assert [getattr(summary, k).value for k in ("ad_share_pct", "organic_share_pct", "tacos", "acos", "roas")] == [30, 70, 6, 20, 5]
+    assert summary.total_sales.value == 1000 and response.summary.total_sales.value == 2000
+
+
+@pytest.mark.asyncio
+async def test_hourly_seller_local_dst_and_missing_return_evidence(scope):
+    db, seller, vendor = scope
+    day = date(2026, 10, 25)
+    stamp = datetime(2026, 10, 25, tzinfo=timezone.utc)
+    for hour in (0, 1):
+        db.add(Order(account_id=seller.id, purchase_date=stamp + timedelta(hours=hour),
+                     amazon_order_id=uuid4().hex, order_status="Shipped"))
+    await db.flush()
+    result = await order_hours(db, [seller, vendor], day, day)
+    assert result[2].orders == 2 and result[2].coverage == "partial"
+    assert all(r.vendor_purchase_orders is None for r in result)
+    await record_interval(db, seller.id, "orders", stamp - timedelta(hours=2), stamp + timedelta(hours=23))
+    assert (await order_hours(db, [seller], day, day))[2].coverage == "full"
+    po = {"purchaseOrderNumber": "123", "purchaseOrderDate": stamp.isoformat()}
+    assert vendor_hour_counts([po, po], ZoneInfo("Europe/Rome"), day, day)[2] == 1
+    await record_interval(db, seller.id, "mfn", day, day + timedelta(days=1))
+    sections = {s["source"]: s for s in (await audit(db, seller, day, day, TODAY))["sections"]}
+    assert sections["orders"]["observed"] == 1 and sections["returns"]["observed"] == 0
+    assert plan({"sections": list(sections.values()), "kind": "seller"}, "returns", 1) == [[day, day]]
+    result = await return_period_metrics(db, [seller.id], day, day)
+    assert result.coverage != "full" and result.return_rate is result.total_returns is None
+    await record_interval(db, seller.id, "fba", day, day + timedelta(days=1))
+    db.add(SalesData(account_id=seller.id, date=day, asin=DAILY_TOTAL_ASIN, units_ordered=12))
+    await db.flush()
+    result = await return_period_metrics(db, [seller.id], day, day)
+    assert result.coverage == "full" and result.return_rate == 0
+
+
+@pytest.mark.asyncio
+async def test_vendor_return_replay_is_pending_in_coverage_and_archive(scope):
+    from app.models.vendor_sales_report import RETURN_REPLAY_STATUS, VendorSalesReportRequest
+
+    db, _, vendor = scope
+    db.add(VendorSalesReportRequest(
+        account_id=vendor.id, marketplace_id=vendor.marketplace_id, report_id="replay",
+        start_date=DAY, end_date=DAY, distributor_view="SOURCING", status=RETURN_REPLAY_STATUS,
+    ))
+    await db.flush()
+    report = await audit(db, vendor, DAY, DAY, today=TODAY)
+    sections = {section["source"]: section for section in report["sections"]}
+    for source in ("retail", "asin"):
+        assert sections[source]["pending"] == 1
+        assert sections[source]["recoverable"] == []
+    with pytest.raises(ValueError, match="Vendor report is pending"):
+        await apply(db, vendor, "vendor_sourcing", [
+            dict(date=DAY, currency="EUR", asin=DAILY_TOTAL_ASIN, sales=120, units=4)
+        ])
+
+
+@pytest.mark.asyncio
+async def test_protect_pending_and_verified_empty_days(scope):
+    db, seller, vendor = scope
+    row = dict(date=DAY, currency="EUR", profile_id="1234", campaign_id="2", campaign_name="Synthetic",
+               window="7d", impressions=10, clicks=1, cost=1, sales=2, units=1, orders=1)
+    receipt = Receipt(account_id=seller.id, report_id="src", report_type="sp_campaigns", profile_id="1234",
+                      status="pending", start_date=DAY, end_date=DAY)
+    db.add(receipt)
+    await db.flush()
+    with pytest.raises(ValueError, match="pending"):
+        await apply(db, seller, "sp_campaigns", [row])
+    receipt.status = "completed"
+    await db.flush()
+    with pytest.raises(ValueError, match="verified"):
+        await apply(db, seller, "sp_campaigns", [row])
+    from app.models.vendor_sales_report import VendorSalesReportRequest
+    pending = VendorSalesReportRequest(account_id=vendor.id, marketplace_id=vendor.marketplace_id, report_id="src",
+                                       start_date=DAY, end_date=DAY, distributor_view="SOURCING")
+    db.add(pending)
+    await db.flush()
+    with pytest.raises(ValueError, match="Vendor report is pending"):
+        await apply(db, vendor, "vendor_sourcing", [dict(date=DAY, currency="EUR", asin=DAILY_TOTAL_ASIN, sales=120, units=4)])
+    pending.status = "failed"
+    await db.flush()
+    # Vendor totals alone must not qualify missing ASINs as measured zero.
+    await apply(db, vendor, "vendor_sourcing", [dict(date=DAY, currency="EUR", asin=DAILY_TOTAL_ASIN, sales=120, units=4)])
+    service = AnalyticsService(db)
+    assert (await service.retail_period_day_counts([vendor.id], DAY, DAY, DAY, by_asin=True))[0] == 0
+    assert (await service.retail_period_day_counts([vendor.id], DAY, DAY, DAY, by_asin=False))[0] == 1
+
+
+@pytest.mark.asyncio
+async def test_history_import_rejects_demo_before_accessing_data(monkeypatch):
+    from app.config import settings
+    monkeypatch.setattr(settings, "DEV_FIXTURE_AMAZON_DIR", "demo")
+    with pytest.raises(ValueError, match="disabled"):
+        await import_archive(None, None, "sp_campaigns", b"")
+
+
+@pytest.mark.asyncio
+async def test_proof_and_money_match_the_marketplace_and_vendor_children(scope):
+    db, seller, vendor = scope
+    vendor_child = SalesData(account_id=vendor.id, date=DAY, asin=ASIN, currency="EUR",
+                             shipped_revenue=150, shipped_units=3)
+    db.add_all([vendor_child, SalesData(account_id=seller.id, date=DAY, asin=ASIN,
+                                        currency="GBP", ordered_product_sales=120, units_ordered=1),
+                SalesData(account_id=seller.id, date=DAY, asin=DAILY_TOTAL_ASIN, currency="EUR",
+                          ordered_product_sales=120, units_ordered=1, asin_report_at=datetime.now(timezone.utc))])
+    await db.flush()
+    with pytest.raises(ValueError, match="existing ASIN"):
+        await apply(db, vendor, "vendor_sourcing", [dict(date=DAY, currency="EUR", asin=DAILY_TOTAL_ASIN,
+                                                         sales=100, units=3)])
+    await apply(db, vendor, "vendor_sourcing", [dict(date=DAY, currency="EUR", asin=DAILY_TOTAL_ASIN,
+                                                     sales=150, units=3)])
+    assert (await audit(db, vendor, DAY, DAY, TODAY))["sections"][1]["observed"] == 1
+    vendor_child.shipped_units = 1
+    await db.flush()
+    assert (await audit(db, vendor, DAY, DAY, TODAY))["sections"][1]["observed"] == 0
+    assert (await audit(db, seller, DAY, DAY, TODAY))["sections"][1]["observed"] == 0
+    by_product = await AnalyticsService(db).get_ads_vs_organic([seller.id], DAY, DAY, asin=ASIN)
+    assert by_product["retail_coverage"] == "none"
+    assert by_product["summary"]["total_sales"]["value"] is None
+
+
+@pytest.mark.asyncio
+async def test_november_italy_breakdowns_reconcile_without_double_counting(scope):
+    """Use synthetic totals and redistribute them by day and target."""
+    db, _, vendor = scope
+    amounts = dict(impressions=103217, clicks=724, cost=40025, sales=210131,
+                   orders=61, units=65, sales7d=150000, orders7d=22, units7d=24)
+    def distribute(amount, n, index):
+        share, remainder = divmod(amount, n)
+        return share + int(index < remainder)
+    for source, width in (("sp_campaigns", 1), ("sp_advertised_product", 3), ("sp_keyword_targeting", 14)):
+        rows = []
+        for n in range(30):
+            for i in range(width):
+                data = {}
+                for field, amount in amounts.items():
+                    value = distribute(distribute(amount, 30, n), width, i)
+                    data[field] = Decimal(value) / 100 if field in ("sales", "cost", "sales7d") else value
+                if width == 3:
+                    data["asin"] = f"B0TEST{i + 1:04d}"
+                elif width == 14:
+                    data.update(keyword=f"test {i // 2}", match_type="EXACT" if i % 2 == 0 else "BROAD")
+                rows.append(dict(date=date(2026, 11, n + 1), currency="EUR", profile_id="1234", campaign_id="987",
+                                 campaign_name="Synthetic campaign breakdown", window="14d", **data))
+        await apply(db, vendor, source, rows)
+    scope_args = (db, vendor.organization_id, vendor.id, "987")
+    last = date(2026, 11, 30)
+    for start, end in [(date(2026, 11, 1), last), (date(2026, 10, 1), TODAY)]:
+        detail = await load_campaign_detail(*scope_args, start, end)
+        assert [len(detail.products), len(detail.keywords), len(detail.daily)] == [3, 14, 30]
+        assert round(detail.totals.roas, 2) == Decimal("5.25")
+        for group in (detail.daily, detail.products, detail.keywords):
+            for key, expected in (("sales", Decimal("2101.31")), ("spend", Decimal("400.25")), ("clicks", 724),
+                                  ("orders", 61), ("units", 65)):
+                assert sum(getattr(item, key) for item in group) == getattr(detail.totals, key) == expected
+    for n in (7, 14, 30):
+        for selected in (CampaignProductSelection(asin=ASIN), CampaignKeywordSelection(keyword="test 0", match_type="EXACT")):
+            daily = await load_campaign_history(*scope_args, last - timedelta(days=n-1), last, selected)
+            assert len(daily) == n and daily[-1].date == last
+
+
+@pytest.mark.asyncio
+async def test_history_admin_api_uses_real_role_checks_and_rollback(scope, monkeypatch):
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+    from app.api.deps import get_current_user, get_db
+    from app.api.v1.history import router
+    from app.config import settings
+    from app.models.user import User, UserRole, OrganizationMember
+
+    db, seller, _ = scope
+    user = User(email=f"{uuid4().hex}@example.test", hashed_password="invalid")
+    db.add(user)
+    await db.flush()
+    role = OrganizationMember(user_id=user.id, organization_id=seller.organization_id, role=UserRole.MEMBER)
+    db.add(role)
+    await db.flush()
+    app = FastAPI()
+    app.include_router(router, prefix="/history")
+    app.dependency_overrides[get_current_user] = lambda: user
+    app.dependency_overrides[get_db] = lambda: db
+    path = f"/history/{seller.id}/archive"
+    file = export(seller, "seller", [dict(date=DAY, currency="EUR", asin=DAILY_TOTAL_ASIN, sales=50,
+                                          units=3, order_items=3)])
+    params = {"source": "seller"}
+    query = {"account_ids": str(seller.id), "start": str(DAY), "end": str(DAY)}
+    req = dict(files={"file": ("file.csv", file, "text/csv")}, params=params)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as api:
+        async def observed():
+            response = await api.get("/history/coverage", params=query)
+            assert response.status_code == 200 and len(response.json()) == 1
+            return response.json()[0]["sections"][0]["observed"]
+
+        assert await observed() == 0
+        assert (await api.get(path)).status_code == 403
+        assert (await api.post(path, **req)).status_code == 403
+        recovery = f"/history/{seller.id}/recover"
+        window = dict(source="retail", start=str(DAY), end=str(DAY))
+        assert (await api.post(recovery, params=window)).status_code == 403
+        role.role = UserRole.ADMIN
+        await db.flush()
+        assert (await api.get(f"/history/{uuid4()}/archive")).status_code == 404
+        assert (await api.get(path)).json()["seller"] == columns("seller")
+        preview = await api.post(path, **req)
+        assert not preview.json()["applied"] and await observed() == 0
+        params["confirm"] = preview.json()["sha256"]
+        assert (await api.post(path, **req)).json()["applied"]
+        assert await observed() == 1
+        assert (await api.post(recovery, params=window)).status_code == 409
+        monkeypatch.setattr(settings, "DEV_FIXTURE_AMAZON_DIR", "demo")
+        assert (await api.post(path, **req)).status_code == 403
+        assert (await api.post(recovery, params=window)).status_code == 403

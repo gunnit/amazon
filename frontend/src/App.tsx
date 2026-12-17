@@ -18,11 +18,11 @@ const ProductAnalytics = lazy(() => import('@/pages/ProductAnalytics'))
 const Forecasts = lazy(() => import('@/pages/Forecasts'))
 const MarketResearch = lazy(() => import('@/pages/MarketResearch'))
 const BrandAnalysis = lazy(() => import('@/pages/BrandAnalysis'))
-const BrandIntelligence = lazy(() => import('@/pages/BrandIntelligence'))
 const Catalog = lazy(() => import('@/pages/Catalog'))
 const Recommendations = lazy(() => import('@/pages/Recommendations'))
 const Settings = lazy(() => import('@/pages/Settings'))
 const Advertising = lazy(() => import('@/pages/Advertising'))
+const AdsAutomation = lazy(() => import('@/pages/AdsAutomation'))
 const CampaignDetails = lazy(() => import('@/pages/CampaignDetails'))
 const Alerts = lazy(() => import('@/pages/Alerts'))
 const Accounts = lazy(() => import('@/pages/Accounts'))
@@ -111,6 +111,9 @@ function App() {
             <Route path="analytics" element={<LegacyPerformanceLink />} />
             <Route path="analytics/product/:asin" element={<ProductAnalytics />} />
             <Route path="advertising" element={<Advertising />} />
+            {import.meta.env.VITE_ADS_AUTOMATION_REVIEW === 'true' && (
+              <Route path="ads-automation" element={<AdsAutomation />} />
+            )}
             <Route path="advertising/campaigns/:accountId/:campaignId" element={<CampaignDetails />} />
             <Route path="forecasts" element={<Forecasts />} />
             <Route path="market-research" element={<MarketResearch />} />
@@ -122,16 +125,8 @@ function App() {
                 </ErrorBoundary>
               }
             />
-            <Route
-              path="brand-intelligence"
-              element={
-                <ErrorBoundary>
-                  <BrandIntelligence />
-                </ErrorBoundary>
-              }
-            />
-            {/* Old Brand Pulse path redirects to the repositioned reader. */}
-            <Route path="brand-pulse" element={<Navigate to="/brand-intelligence" replace />} />
+            <Route path="brand-intelligence" element={<Navigate to="/performance" replace />} />
+            <Route path="brand-pulse" element={<Navigate to="/performance?tab=ads-vs-organic" replace />} />
             <Route path="catalog" element={<Catalog />} />
             <Route path="recommendations" element={<Recommendations />} />
             <Route path="alerts" element={<Alerts />} />

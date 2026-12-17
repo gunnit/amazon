@@ -25,7 +25,7 @@ from app.schemas.report import (
     ScheduledReportUpdate,
 )
 from app.services.export_service import ExportService
-from app.services.quarterly_report.data import QuarterScope
+from app.services.quarterly_report.data import QuarterScope, quarter_bounds
 from app.services.quarterly_report.service import (
     PPTX_CONTENT_TYPE,
     generate_quarterly_deck,
@@ -337,7 +337,7 @@ class ScheduledReportArtifactService:
         return builder.build(), filename, "application/pdf"
 
     async def _quarterly_deck(self, schedule: ScheduledReport, run: ScheduledReportRun) -> tuple[bytes, str, str]:
-        """The quarterly business review deck for the run's period (the previous full quarter)."""
+        """Use the same report engine and scope as the manual download, for this run's dates."""
         account_ids = [UUID(account_id) for account_id in (schedule.account_ids or [])]
         if not account_ids:
             result = await self.db.execute(
@@ -345,15 +345,21 @@ class ScheduledReportArtifactService:
             )
             account_ids = [row[0] for row in result.all()]
         year, quarter = run.period_start.year, (run.period_start.month - 1) // 3 + 1
+        params = schedule.parameters or {}
+        custom = (run.period_start, run.period_end) != quarter_bounds(year, quarter)
         scope = QuarterScope(
             organization_id=schedule.organization_id,
             account_ids=account_ids,
             year=year,
             quarter=quarter,
-            language=(schedule.parameters or {}).get("language", "it"),
+            language=params.get("language", "it"),
+            brand=params.get("brand"), category=params.get("category"), asins=params.get("asins"),
+            competitor_asins=params.get("competitor_asins"), presentation_mode=params.get("presentation_mode", False),
+            start_date=run.period_start if custom else None, end_date=run.period_end if custom else None,
         )
         deck = await generate_quarterly_deck(self.db, scope)
-        return deck, quarterly_filename(year, quarter), PPTX_CONTENT_TYPE
+        return deck, quarterly_filename(year, quarter, presentation_mode=scope.presentation_mode,
+                                        start=scope.start_date, end=scope.end_date), PPTX_CONTENT_TYPE
 
     async def _pdf_sections(self, schedule: ScheduledReport, run: ScheduledReportRun) -> list[dict[str, Any]]:
         lang = (schedule.parameters or {}).get("language", "en")

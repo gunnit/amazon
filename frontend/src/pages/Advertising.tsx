@@ -1,4 +1,3 @@
-import { useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import {
@@ -18,7 +17,6 @@ import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { EmptyState } from '@/components/EmptyState'
 import { CampaignLink, campaignAlias, campaignDetailPath } from '@/components/CampaignLink'
 import { CampaignPrivacyToggle } from '@/components/CampaignPrivacyToggle'
-import BrandPulse from '@/pages/BrandPulse'
 import { Badge } from '@/components/ui/badge'
 import { FilterBar, DateRangeFilter, AccountFilter } from '@/components/filters'
 import { useFilterStore, getFilterDateRange } from '@/store/filterStore'
@@ -103,12 +101,13 @@ function CampaignTypeLabel({ type }: { type: string }) {
 
 function FormatTotals({ campaigns }: { campaigns: CampaignInsight[] }) {
   const { t, language } = useTranslation()
-  const groups = new Map<string, { spend: number; sales: number; clicks: number; impressions: number; currency: string }>()
+  const groups = new Map<string, { spend: number; sales: number | null; clicks: number; impressions: number; currency: string }>()
   for (const row of campaigns) {
     const key = adFormat(row.campaign_type) + ' · ' + row.currency
     const total = groups.get(key) ?? { spend: 0, sales: 0, clicks: 0, impressions: 0, currency: row.currency }
     total.spend += Number(row.spend)
-    total.sales += Number(row.sales)
+    // A missing attribution row invalidates the combined sales and ratios, but not spend.
+    total.sales = total.sales == null || row.sales == null ? null : total.sales + Number(row.sales)
     total.clicks += Number(row.clicks)
     total.impressions += Number(row.impressions)
     groups.set(key, total)
@@ -132,11 +131,11 @@ function FormatTotals({ campaigns }: { campaigns: CampaignInsight[] }) {
               <tr key={key} className="border-b last:border-0 [&>*]:py-2 [&>*]:pr-4">
                 <th scope="row" className="text-left font-medium">{key}</th>
                 <td>{formatCurrency(row.spend, row.currency)}</td>
-                <td>{formatCurrency(row.sales, row.currency)}</td>
+                <td>{row.sales == null ? '—' : formatCurrency(row.sales, row.currency)}</td>
                 <td>{formatNumber(row.impressions)}</td>
                 <td>{formatNumber(row.clicks)}</td>
-                <td>{row.spend > 0 ? formatDecimal(row.sales / row.spend) + '×' : '—'}</td>
-                <td>{row.sales > 0 ? formatDecimal(row.spend / row.sales * 100, 1) + '%' : '—'}</td>
+                <td>{row.sales != null && row.spend > 0 ? formatDecimal(row.sales / row.spend) + '×' : '—'}</td>
+                <td>{row.sales != null && row.sales > 0 ? formatDecimal(row.spend / row.sales * 100, 1) + '%' : '—'}</td>
               </tr>
             ))}
           </tbody>
@@ -213,9 +212,6 @@ function CampaignTable({
               </thead>
               <tbody>
                 {campaigns.map((c) => {
-                  // Zero delivery: ratios are undefined, so colouring them
-                  // green/red asserts a performance judgement that isn't there.
-                  const delivered = Number(c.spend) > 0 || Number(c.sales) > 0
                   return (
                   <tr key={`${c.account_id}/${c.campaign_id}`} className="border-b border-border/40 last:border-0">
                     <td className="py-2.5 pr-4 font-medium max-w-[200px]">
@@ -224,12 +220,12 @@ function CampaignTable({
                     <td className="py-2.5 pr-4"><CampaignTypeLabel type={c.campaign_type} /></td>
                     <td className="py-2.5 pr-4"><CampaignStateBadge state={c.state} /></td>
                     <td className="py-2.5 pr-4 text-right tabular-nums">{formatCurrency(Number(c.spend), c.currency)}</td>
-                    <td className="py-2.5 pr-4 text-right tabular-nums">{formatCurrency(Number(c.sales), c.currency)}</td>
+                    <td className="py-2.5 pr-4 text-right tabular-nums">{c.sales == null ? '—' : formatCurrency(Number(c.sales), c.currency)}</td>
                     <td className="py-2.5 pr-4 text-right tabular-nums">{formatNumber(Number(c.impressions))}</td>
                     <td className="py-2.5 pr-4 text-right tabular-nums">{formatNumber(Number(c.clicks))}</td>
                     <td className="py-2.5 pr-4 text-right tabular-nums">
-                      {c.roas == null ? (
-                        '-'
+                      {c.sales == null || c.roas == null || Number(c.spend) <= 0 ? (
+                        '—'
                       ) : (
                         <span className={cn(Number(c.roas) >= 1 ? 'text-emerald-600' : 'text-rose-600')}>
                           {formatDecimal(Number(c.roas))}
@@ -237,10 +233,8 @@ function CampaignTable({
                       )}
                     </td>
                     <td className="py-2.5 pr-4 text-right tabular-nums">
-                      {!delivered ? (
-                        '-'
-                      ) : Number(c.sales) === 0 ? (
-                        <span className="text-rose-600">{t('advertising.acosNotAvailable')}</span>
+                      {c.sales == null || c.acos == null || Number(c.sales) <= 0 ? (
+                        '—'
                       ) : (
                         <span className={cn(Number(c.acos) <= 30 ? 'text-emerald-600' : Number(c.acos) <= 50 ? 'text-amber-600' : 'text-rose-600')}>
                           {formatDecimal(Number(c.acos), 1)}%
@@ -248,7 +242,7 @@ function CampaignTable({
                       )}
                     </td>
                     <td className="py-2.5 text-right tabular-nums">
-                      {Number(c.impressions) > 0 ? `${formatDecimal(Number(c.ctr), 2)}%` : '-'}
+                      {c.ctr != null && Number(c.impressions) > 0 ? formatDecimal(Number(c.ctr), 2) + '%' : '—'}
                     </td>
                   </tr>
                   )
@@ -264,7 +258,6 @@ function CampaignTable({
 
 export default function Advertising() {
   const { t, language } = useTranslation()
-  const [pulse, setPulse] = useState(false)
   const navigate = useNavigate()
   const { datePreset, customStartDate, customEndDate, accountIds, resetDashboard, campaignPrivacy } = useFilterStore()
   const dateRange = getFilterDateRange({ datePreset, customStartDate, customEndDate })
@@ -299,10 +292,10 @@ export default function Advertising() {
     (data?.top_campaigns?.length || 0) > 0
   // Nothing connected and nothing to show: explain we're waiting on Amazon Ads
   // API approval instead of rendering zeroed KPIs and empty tables.
-  const showAdsAwaitingState = !hasAdsData && okAdsAccounts === 0
+  const showAdsAwaitingState = !hasAdsData && !data?.ads_data_from && okAdsAccounts === 0
   // Credentials are fine but no rows yet: either the first sync hasn't landed,
   // or data exists outside the selected window (ads_data_from tells us which).
-  const showFirstSyncState = !hasAdsData && okAdsAccounts > 0
+  const showFirstSyncState = !hasAdsData && !showAdsAwaitingState
   const adsDataFrom = data?.ads_data_from
   // Ranking campaigns that never served as "best performing" is misleading.
   const deliveredTopCampaigns = (data?.top_campaigns || []).filter(
@@ -317,17 +310,6 @@ export default function Advertising() {
     )
   }
 
-  if (pulse && !campaignPrivacy) {
-    return (
-      <div className="space-y-4">
-        <button className="text-sm text-primary underline" onClick={() => setPulse(false)}>
-          ← {t('advertising.title')}
-        </button>
-        <BrandPulse initialAccountId={accountIds.length === 1 ? accountIds[0] : ''} />
-      </div>
-    )
-  }
-
   return (
     <div className="space-y-6">
       <div className="flex items-start justify-between gap-4 flex-wrap">
@@ -336,9 +318,6 @@ export default function Advertising() {
           <p className="text-muted-foreground">
             {accountIds.length > 0 ? t('advertising.subtitleAccount') : t('advertising.subtitle')}
           </p>
-          {!campaignPrivacy && <button className="mt-1 text-sm text-primary underline underline-offset-2" onClick={() => setPulse(true)}>
-            {t('brandPulse.title')} · Retail × Ads
-          </button>}
         </div>
         <FilterBar onReset={resetDashboard}>
           <DateRangeFilter />
@@ -346,8 +325,10 @@ export default function Advertising() {
         </FilterBar>
       </div>
 
+      {data?.campaigns?.some(row => row.sales == null) &&
+        <Alert><AlertDescription>{t('analytics.incompleteAttribution')}</AlertDescription></Alert>}
       {data?.coverage === 'partial' && <Alert><AlertDescription>{t('analytics.adsCoverage.partial')}</AlertDescription></Alert>}
-      {showNoAdsBanner && (
+      {showNoAdsBanner && showAdsAwaitingState && (
         <Alert variant="warning">
           <AlertTriangle className="h-4 w-4" />
           <AlertTitle>{t('advertising.noAdsConnectionsTitle')}</AlertTitle>
@@ -359,7 +340,7 @@ export default function Advertising() {
           </AlertDescription>
         </Alert>
       )}
-      {showPartialAdsBanner && (
+      {showPartialAdsBanner && data?.coverage !== 'full' && (
         <Alert>
           <AlertTriangle className="h-4 w-4" />
           <AlertTitle>{t('advertising.partialAdsConnectionsTitle')}</AlertTitle>
@@ -404,10 +385,11 @@ export default function Advertising() {
         <>
       {/* KPI Overview */}
       <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6">
+        {/* A missing conversion is not a measured zero. */}
         <MetricCard label={t('advertising.totalSpend')} value={data?.total_spend != null && data.currency ? formatCurrency(data.total_spend, data.currency) : "—"} icon={DollarSign} />
         <MetricCard label={t('advertising.adSales')} value={data?.total_sales != null && data.currency ? formatCurrency(data.total_sales, data.currency) : "—"} icon={ShoppingCart} />
-        <MetricCard label="ROAS" value={data?.overall_roas != null ? formatDecimal(Number(data.overall_roas)) : "—"} icon={Target} />
-        <MetricCard label="ACoS" value={data?.overall_acos != null ? `${formatDecimal(Number(data.overall_acos), 1)}%` : "—"} icon={Megaphone} />
+        <MetricCard label="ROAS" value={data?.total_sales != null && data.overall_roas != null ? formatDecimal(Number(data.overall_roas)) : "—"} icon={Target} />
+        <MetricCard label="ACoS" value={data?.total_sales != null && data.overall_acos != null ? `${formatDecimal(Number(data.overall_acos), 1)}%` : "—"} icon={Megaphone} />
         <MetricCard label="CTR" value={data?.overall_ctr != null ? `${formatDecimal(Number(data.overall_ctr), 2)}%` : '—'} icon={MousePointerClick} />
         <MetricCard label={t('advertising.impressions')} value={formatNumber(data?.total_impressions || 0)} icon={Eye} />
       </div>

@@ -821,12 +821,13 @@ def _weekday(day: date) -> float:
     return {5: 1.15, 6: 1.2, 0: 0.95}.get(day.weekday(), 1.0)
 
 
-def _sales_rows(account_id, start: date, days: int) -> tuple[list[dict], dict[tuple[str, date], int]]:
+def _sales_rows(account_id, start: date, days: int, *, trend_days: int | None = None
+                ) -> tuple[list[dict], dict[tuple[str, date], int]]:
     rows: list[dict] = []
     units_by: dict[tuple[str, date], int] = {}
     for offset in range(days):
         day = start + timedelta(days=offset)
-        trend = 1 + 0.2 * offset / days
+        trend = 1 + 0.2 * offset / (trend_days or days)
         totals = {"units": 0, "sales": 0.0, "sessions": 0, "views": 0, "items": 0}
         for p in PRODUCTS:
             if not p.units_per_day:

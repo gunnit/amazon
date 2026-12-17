@@ -29,8 +29,7 @@ from app.services.quarterly_report.data import (
     Metric,
     QuarterData,
     point_change,
-    previous_quarter,
-    quarter_label,
+    report_periods,
     relative_change,
 )
 from app.services.quarterly_report.deck import (
@@ -46,7 +45,9 @@ logger = logging.getLogger(__name__)
 
 AI_MODEL = "claude-sonnet-4-6"  # same model as strategic_recommendations_service
 AI_MAX_TOKENS = 1800
-AI_TIMEOUT_S = 120.0
+# Narrative is optional. Do not spend the report download window retrying
+# provider timeouts or gateway errors when the measured findings are ready.
+AI_TIMEOUT_S = 10.0
 
 # Rule thresholds
 REVENUE_CHANGE_PCT = 5.0  # revenue change worth an insight, either way (inclusive)
@@ -78,11 +79,7 @@ class _Rules:
         self.data = data
         self.lang = scope.language
         self.fmt = Formatter(self.lang, data.currency_code)
-        self.labels = {
-            "current": quarter_label(scope.year, scope.quarter),
-            "previous": quarter_label(*previous_quarter(scope.year, scope.quarter)),
-            "last_year": quarter_label(scope.year - 1, scope.quarter),
-        }
+        self.labels = {key: pair[0] for key, pair in report_periods(scope).items()}
         ad_spend = self.metric("ad_spend")
         self.has_ads = ad_spend is not None and ad_spend.value is not None
 
@@ -90,7 +87,10 @@ class _Rules:
         return next((m for m in self.data.kpis if m.key == key), None)
 
     def t(self, key: str, **values) -> str:
-        return t(self.lang, key, **values)
+        value = t(self.lang, key, **values)
+        if self.data.scope.start_date:
+            return value.replace("trimestre", "periodo").replace("Trimestre", "Periodo").replace("quarter", "period")
+        return value
 
     def insight(self, title_key: str, body: str, action_key: str) -> Insight:
         return Insight(self.t(title_key), body, self.t(action_key), "rules")
@@ -268,19 +268,37 @@ def _returns(rules: _Rules) -> Optional[Insight]:
     return rules.insight("ins_returns_up_title", body, "ins_returns_action")
 
 
+def spend_efficiency(data: QuarterData) -> Optional[Insight]:
+    rules = _Rules(data)
+    spend, roas = rules.metric("ad_spend"), rules.metric("roas")
+    if not (spend and spend.value and roas and roas.value is not None):
+        return None
+    it = rules.lang == "it"
+    return Insight(
+        "Efficienza pubblicitaria" if it else "Advertising efficiency",
+        f"{rules.fmt.currency(spend.value)} · ROAS {rules.fmt.number(roas.value, 2)}×",
+        "Verifica le parole chiave con spesa e zero ordini prima di modificare le offerte." if it else
+        "Review keywords with spend and no orders before adjusting bids.", "rules")
+
+
 def rule_insights(data: QuarterData) -> list[Insight]:
     rules = _Rules(data)
-    by_importance = (
-        _revenue(rules, "previous"),
-        _red_share(rules),
-        _anomalies(rules),
-        _decliners(rules),
-        _tacos(rules),
-        _competitors(rules),
-        _search_term(rules),
-        _returns(rules),
-        _revenue(rules, "last_year"),
-    )
+    revenue = _revenue(rules, "previous")
+    red, anomalies = _red_share(rules), _anomalies(rules)
+    tacos, competitors, term = _tacos(rules), _competitors(rules), _search_term(rules)
+    if data.scope.start_date:
+        # Only three actions fit. Prefer a measured commercial opportunity
+        # over a second listing issue or another comparison of the same sales.
+        by_importance = (
+            revenue, red or anomalies, term, tacos, competitors,
+            spend_efficiency(data) if not tacos else None,
+            _decliners(rules), _returns(rules), anomalies if red else None, _revenue(rules, "last_year"),
+        )
+    else:
+        by_importance = (
+            revenue, red, anomalies, _decliners(rules), tacos, competitors, term,
+            _returns(rules), _revenue(rules, "last_year"),
+        )
     insights = [insight for insight in by_importance if insight is not None][:MAX_INSIGHTS]
     if not insights:
         insights = [rules.insight("ins_stable_title", rules.t("ins_stable_body"), "ins_stable_action")]
@@ -290,15 +308,16 @@ def rule_insights(data: QuarterData) -> list[Insight]:
 def _anthropic_client(api_key: str):
     import anthropic
 
-    return anthropic.Anthropic(api_key=api_key, timeout=AI_TIMEOUT_S)
+    return anthropic.Anthropic(api_key=api_key, timeout=AI_TIMEOUT_S, max_retries=0)
 
 
 def _prompt(data: QuarterData, rules: list[Insight]) -> str:
     scope = data.scope
+    labels = report_periods(scope)
     payload = {
-        "quarter": quarter_label(scope.year, scope.quarter),
-        "previous_quarter": quarter_label(*previous_quarter(scope.year, scope.quarter)),
-        "same_quarter_last_year": quarter_label(scope.year - 1, scope.quarter),
+        "quarter": labels["current"][0],
+        "previous_quarter": labels["previous"][0],
+        "same_quarter_last_year": labels["last_year"][0],
         "scope": {
             "countries": sorted({a.get("country") for a in data.accounts if a.get("country")}),
             "brand": scope.brand,
@@ -359,7 +378,7 @@ def _parse(text: str) -> list[Insight]:
 def build_insights(data: QuarterData) -> list[Insight]:
     rules = rule_insights(data)
     api_key = settings.ANTHROPIC_API_KEY
-    if not api_key:
+    if not api_key or data.scope.start_date:  # quarterly prompt assumes calendar quarters
         return rules
     try:
         message = _anthropic_client(api_key).messages.create(
@@ -367,7 +386,9 @@ def build_insights(data: QuarterData) -> list[Insight]:
             max_tokens=AI_MAX_TOKENS,
             messages=[{"role": "user", "content": _prompt(data, rules)}],
         )
-        insights = _parse(message.content[0].text)
+        # The closing slide accepts quantified findings only. A prose-only
+        # response must not displace the locally calculated recommendations.
+        insights = [item for item in _parse(message.content[0].text) if any(c.isdigit() for c in item.body)]
     except Exception as exc:  # noqa: BLE001 - no credit, provider error or bad JSON: use the rules
         logger.warning("Quarterly review AI insights unavailable (%s); using rule insights",
                        type(exc).__name__)

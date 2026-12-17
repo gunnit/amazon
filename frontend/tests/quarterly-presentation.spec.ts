@@ -44,7 +44,8 @@ test('the standard and presentation exports request the selected mode and downlo
   })
   await page.goto('/performance?tab=export')
   const mode = page.getByRole('switch', { name: 'Modalità presentazione' })
-  const generate = page.getByRole('button', { name: 'Genera report trimestrale' })
+  await page.getByRole('switch', { name: 'Seleziona un trimestre' }).check()
+  const generate = page.getByRole('button', { name: 'Scarica PowerPoint' })
   await expect(mode).not.toBeChecked()
   await page.getByRole('checkbox', { name: 'Vendor QA (IT)' }).check()
   const standardDownload = page.waitForEvent('download')
@@ -127,8 +128,47 @@ for (const [scenario, headers] of [
     await page.goto('/performance?tab=export')
     await page.getByRole('checkbox', { name: 'Vendor QA (IT)' }).check()
     await page.getByRole('switch', { name: 'Modalità presentazione' }).check()
-    await page.getByRole('button', { name: 'Genera report trimestrale' }).click()
-    await expect(page.getByText('Report trimestrale non generato', { exact: true }).first()).toBeVisible()
+    await page.getByRole('button', { name: 'Scarica PowerPoint' }).click()
+    await expect(page.getByText('PowerPoint non generato', { exact: true }).first()).toBeVisible()
     expect(downloads).toBe(0)
   })
 }
+
+test('custom date download and recurring PowerPoint use the same selected products and competitors', async ({ page }) => {
+  const filename = 'report-2026-10-01-2026-11-27.pptx'
+  const saved: Record<string, unknown>[] = []
+  await page.route('**/reports/schedules', route => {
+    if (route.request().method() === 'GET') return route.fulfill({ json: saved })
+    const schedule = { id: 'snapshot', ...route.request().postDataJSON() }
+    saved.push(schedule)
+    return route.fulfill({ json: schedule })
+  })
+  const filters = { category: 'Pasta', asins: ['B0TEST0001'], competitor_asins: ['B0TEST0002'], language: 'it' }
+  await page.route(endpoint, route => {
+    expect(route.request().postDataJSON()).toMatchObject({
+      ...filters, account_ids: [accountId], start_date: '2026-10-01', end_date: '2026-11-27',
+    })
+    return route.fulfill({ contentType: pptx, headers: {
+      'Content-Disposition': `attachment; filename="${filename}"`,
+      'Access-Control-Expose-Headers': 'Content-Disposition',
+    }, body: 'fixture' })
+  })
+  await page.goto('/performance?tab=export')
+  await page.getByRole('checkbox', { name: 'Vendor QA (IT)' }).check()
+  await page.getByLabel('Dal', { exact: true }).fill('2026-10-01')
+  await page.getByLabel('Al', { exact: true }).fill('2026-11-27')
+  await page.locator('#quarterly-report-category').fill('Pasta')
+  await page.locator('#quarterly-report-asins').fill('B0TEST0001')
+  await page.getByLabel(/ASIN concorrenti monitorati/).fill('B0TEST0002')
+  const result = page.waitForEvent('download')
+  await page.getByRole('button', { name: 'Scarica PowerPoint' }).click()
+  expect((await result).suggestedFilename()).toBe(filename)
+  await page.getByRole('button', { name: 'Programma questo PowerPoint' }).click()
+  const dialog = page.getByRole('dialog')
+  await dialog.getByLabel('Nome schedulazione').fill('Review')
+  await dialog.getByRole('button', { name: 'Crea schedulazione' }).click()
+  await expect(dialog).toBeHidden()
+  await expect(page.getByText(/Report cliente · Solo download/)).toBeVisible()
+  expect(saved[0]).toMatchObject({ format: 'pptx', recipients: [], account_ids: [accountId],
+    parameters: filters, frequency: 'monthly' })
+})

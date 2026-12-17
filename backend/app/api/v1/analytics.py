@@ -1374,8 +1374,12 @@ async def _product_performance_page(db, organization_id, start_date, end_date, a
         .subquery()
     )
 
-    ad_spend_col = func.coalesce(ad_subq.c.ad_spend, 0).label("ad_spend")
-    ad_sales_col = case((ad_subq.c.asin.is_(None), 0), else_=ad_subq.c.ad_sales).label("ad_sales")
+    scoped_ids = list(await db.scalars(accounts_query))
+    coverage, _ = await AnalyticsService(db)._ads_period_coverage(
+        scoped_ids, start_date, end_date, start_date, by_asin=True)
+    no_activity = 0 if coverage == "full" else None
+    ad_spend_col = case((ad_subq.c.asin.is_(None), no_activity), else_=ad_subq.c.ad_spend).label("ad_spend")
+    ad_sales_col = case((ad_subq.c.asin.is_(None), no_activity), else_=ad_subq.c.ad_sales).label("ad_sales")
     acos_col = case(
         (ad_sales_col > 0, ad_spend_col / ad_sales_col * 100.0),
         else_=None,
@@ -1496,7 +1500,7 @@ async def _product_performance_page(db, organization_id, start_date, end_date, a
                 if total_revenue > 0
                 else 0
             ) if currency else None,
-            ad_spend=round(float(row.ad_spend or 0), 2) if ads_comparable else None,
+            ad_spend=round(float(row.ad_spend), 2) if ads_comparable and row.ad_spend is not None else None,
             ad_sales=round(float(row.ad_sales), 2) if ads_comparable and row.ad_sales is not None else None,
             acos=round(float(row.acos), 1) if ads_comparable and row.acos is not None else None,
             roas=round(float(row.roas), 2) if ads_comparable and row.roas is not None else None,
@@ -1510,6 +1514,7 @@ async def _product_performance_page(db, organization_id, start_date, end_date, a
     ]
     return PaginatedProductPerformance(
         currency=currency, items=items, total=total, offset=offset, limit=limit, catalog_total=catalog_total,
+        ads_coverage=coverage,
         reported_seller_days=reported_days, last_seller_report_date=last_report_date,
         expected_seller_days=(seller_count - exact_count) * requested_days,
         exact_seller_accounts=exact_count, seller_snapshot_at=snapshot_time,
@@ -1676,129 +1681,16 @@ async def get_orders_by_hour(
     start_date: date = Query(default_factory=lambda: date.today() - timedelta(days=29)),
     end_date: date = Query(default_factory=lambda: date.today()),
     account_ids: Optional[List[UUID]] = Query(default=None),
-    max_pages_per_account: int = Query(default=10, ge=1, le=50),
+    max_pages_per_account: int = Query(default=10, ge=1, le=50, deprecated=True),
 ):
-    """Get order counts by hour (UTC) from SP-API Orders endpoint."""
+    """Use the persisted, fully paginated Seller import. Never count purchase orders as shoppers."""
+    from app.services.order_hours import order_hours
+    _validate_period(start_date, end_date, "period")
     await _validate_account_ids(db, organization.id, account_ids)
-    accounts_stmt = select(AmazonAccount).where(
-        AmazonAccount.organization_id == organization.id,
-        AmazonAccount.is_active == True,
-    )
-    if account_ids:
-        accounts_stmt = accounts_stmt.where(AmazonAccount.id.in_(account_ids))
-
-    accounts = (await db.execute(accounts_stmt)).scalars().all()
-    hourly_counts = {h: 0 for h in range(24)}
-
-    if not accounts:
-        return [HourlyOrdersData(hour=h, orders=0) for h in range(24)]
-
-    # Include the full end day by default, but keep the upper bound at least
-    # 2 minutes behind current UTC time to satisfy Orders API constraints.
-    lower_bound = datetime.combine(start_date, dt_time.min)
-    upper_bound = datetime.combine(end_date + timedelta(days=1), dt_time.min)
-    safe_now = datetime.utcnow() - timedelta(minutes=2)
-    if upper_bound > safe_now:
-        upper_bound = safe_now
-    if upper_bound <= lower_bound:
-        upper_bound = lower_bound + timedelta(minutes=1)
-
-    created_after = lower_bound.isoformat()
-    created_before = upper_bound.isoformat()
-
-    from app.core.amazon.credentials import resolve_credentials
-    from app.core.amazon.sp_api_client import SPAPIClient, resolve_marketplace
-
-    from app.models.amazon_account import AccountType
-
-    for account in accounts:
-        try:
-            credentials = resolve_credentials(account, organization)
-            marketplace = resolve_marketplace(account.marketplace_country)
-            client = SPAPIClient(credentials, marketplace, account_type=account.account_type.value)
-
-            if account.account_type == AccountType.VENDOR:
-                # Vendor accounts use VendorOrders (purchase orders) API
-                api = client._vendor_orders_api()
-                page_count = 0
-                next_token = None
-
-                while True:
-                    kwargs = {
-                        "createdAfter": created_after,
-                        "createdBefore": created_before,
-                    }
-                    if next_token:
-                        kwargs["nextToken"] = next_token
-
-                    response = api.get_purchase_orders(**kwargs)
-                    payload = response.payload or {}
-                    orders = payload.get("orders", [])
-
-                    for order in orders:
-                        po_date = (
-                            order.get("orderDetails", {}).get("purchaseOrderDate")
-                            or order.get("purchaseOrderDate")
-                        )
-                        if not po_date:
-                            continue
-                        try:
-                            ts = str(po_date).replace("Z", "+00:00")
-                            hour = datetime.fromisoformat(ts).hour
-                            hourly_counts[hour] = hourly_counts.get(hour, 0) + 1
-                        except Exception:
-                            continue
-
-                    page_count += 1
-                    pagination = payload.get("pagination", {})
-                    next_token = pagination.get("nextToken")
-                    if not next_token or page_count >= max_pages_per_account:
-                        break
-            else:
-                # Seller accounts use the Orders API
-                api = client._orders_api()
-
-                page_count = 0
-                response = api.get_orders(
-                    CreatedAfter=created_after,
-                    CreatedBefore=created_before,
-                )
-
-                while True:
-                    payload = response.payload or {}
-                    orders = payload.get("Orders") or payload.get("orders") or []
-
-                    for order in orders:
-                        purchase_date = (
-                            order.get("PurchaseDate")
-                            or order.get("purchaseDate")
-                            or order.get("LastUpdateDate")
-                            or order.get("lastUpdateDate")
-                        )
-                        if not purchase_date:
-                            continue
-
-                        try:
-                            ts = str(purchase_date).replace("Z", "+00:00")
-                            hour = datetime.fromisoformat(ts).hour
-                            hourly_counts[hour] = hourly_counts.get(hour, 0) + 1
-                        except Exception:
-                            continue
-
-                    page_count += 1
-                    next_token = payload.get("NextToken") or payload.get("nextToken")
-                    if not next_token or page_count >= max_pages_per_account:
-                        break
-                    response = api.get_orders(NextToken=next_token)
-        except Exception as exc:
-            logger.warning(
-                "Failed hourly orders extraction for account %s (%s): %s",
-                account.account_name,
-                account.id,
-                exc,
-            )
-
-    return [HourlyOrdersData(hour=h, orders=hourly_counts[h]) for h in range(24)]
+    accounts = (await db.scalars(select(AmazonAccount).where(
+        AmazonAccount.id.in_(_accounts_query(organization.id, account_ids)), AmazonAccount.is_active.is_(True)
+    ))).all()
+    return await order_hours(db, accounts, start_date, end_date, organization)
 
 
 @router.get("/advertising", response_model=AdvertisingInsights)
@@ -1828,7 +1720,7 @@ async def get_advertising_insights(
     overall_query = (
         select(
             func.sum(AdvertisingMetrics.cost).label("spend"),
-            func.sum(console_sales(AdvertisingMetrics)).label("sales"),
+            complete_sum(console_sales(AdvertisingMetrics)).label("sales"),
             func.sum(AdvertisingMetrics.impressions).label("impressions"),
             func.sum(AdvertisingMetrics.clicks).label("clicks"),
         )
@@ -1861,7 +1753,7 @@ async def get_advertising_insights(
             AdvertisingCampaign.campaign_type.label("campaign_type"),
             AdvertisingCampaign.state.label("state"),
             func.sum(AdvertisingMetrics.cost).label("spend"),
-            func.sum(console_sales(AdvertisingMetrics)).label("sales"),
+            complete_sum(console_sales(AdvertisingMetrics)).label("sales"),
             func.sum(AdvertisingMetrics.impressions).label("impressions"),
             func.sum(AdvertisingMetrics.clicks).label("clicks"),
         )
@@ -1887,7 +1779,7 @@ async def get_advertising_insights(
     campaign_metrics: list[dict[str, object]] = []
     for row in campaign_rows:
         spend = Decimal(str(row.spend or 0))
-        sales = Decimal(str(row.sales or 0))
+        sales = Decimal(str(row.sales)) if row.sales is not None else None
         impressions = int(row.impressions or 0)
         clicks = int(row.clicks or 0)
 
@@ -1903,7 +1795,7 @@ async def get_advertising_insights(
                 "sales": sales,
                 "impressions": impressions,
                 "clicks": clicks,
-                "roas": _decimal_ratio(sales, spend) if spend else None,
+                "roas": _decimal_ratio(sales, spend) if spend and sales is not None else None,
                 "acos": _decimal_ratio(spend, sales, Decimal("100")) if sales else None,
                 "ctr": _decimal_ratio(Decimal(clicks), Decimal(impressions), Decimal("100")) if impressions else None,
             }
@@ -1912,13 +1804,13 @@ async def get_advertising_insights(
     currencies = sorted({_marketplace_currency(a.marketplace_country) for a in scoped_accounts})
     mixed_currency = len(currencies) > 1
     top_campaigns = [] if mixed_currency else sorted(
-        campaign_metrics,
-        key=lambda item: (item["sales"], item["roas"] or 0, item["clicks"]),
+        (item for item in campaign_metrics if item["sales"] is not None),
+        key=lambda item: (item["sales"] or 0, item["roas"] or 0, item["clicks"]),
         reverse=True,
     )[:5]
     underperforming_campaigns = [
         item for item in campaign_metrics
-        if item["spend"] > 0 and (
+        if item["sales"] is not None and item["spend"] > 0 and (
             item["sales"] == 0
             or item["roas"] < Decimal("1")
             or item["acos"] > Decimal("100")
@@ -1931,7 +1823,7 @@ async def get_advertising_insights(
             code="mixed_currency",
             message="Select accounts using the same currency to compare advertising amounts and returns.",
         ))
-    elif coverage != "full":
+    elif coverage != "full" or (overall.sales is None and campaign_metrics):
         recommendations.append(AdvertisingRecommendation(
             code="incomplete_reports",
             message="Campaign recommendations require complete reports for the selected period.",
@@ -1975,10 +1867,10 @@ async def get_advertising_insights(
         currency=currencies[0] if len(currencies) == 1 else None,
         currencies=currencies,
         total_spend=total_spend if amounts_available else None,
-        total_sales=total_sales if amounts_available else None,
+        total_sales=total_sales if amounts_available and (overall.sales is not None or not campaign_metrics) else None,
         total_impressions=total_impressions,
         total_clicks=total_clicks,
-        overall_roas=None if mixed_currency or not total_spend else overall_roas,
+        overall_roas=None if mixed_currency or overall.sales is None or not total_spend else overall_roas,
         overall_acos=None if mixed_currency or not total_sales else overall_acos,
         overall_ctr=overall_ctr,
         campaigns=sorted(

@@ -119,21 +119,10 @@ test('mixed-currency campaign rows keep their native amounts and withhold the co
   await expect(page.getByText(/I report Amazon Ads coprono solo parte/)).toBeVisible()
 })
 
-test('Retail × Ads reports the actual currency and does not invent ratios with partial coverage', async ({ page }) => {
-  const current = { revenue: 600, units: 10, orders: 0, average_order_value: 0, active_asins: 1 }
-  await page.route('**/api/v1/brand-pulse?**', route => route.fulfill({ json: {
-    currency: 'GBP', period: { start, end, retail_complete: false, previous_retail_complete: true, products_comparable: false },
-    overview: { current, previous: current, changes: {} }, top_asins: [], declining_asins: [], recommendations: [],
-    ads: { is_available: true, coverage: 'partial', spend: 25, ad_sales: 100, attribution_window: '14d', acos: null, roas: null, tacos: null },
-  } }))
+test('Advertising opens campaign details without the duplicate Brand Pulse pane', async ({ page }) => {
   await page.goto('/advertising')
-  await page.getByRole('button', { name: /Retail × Ads/ }).click()
-  await expect(page.getByText(/entro 14 giorni dal clic/)).toBeVisible()
-  await expect(page.getByText(/I report Amazon Ads coprono solo parte/)).toBeVisible()
-  await expect(page.getByText(/Mancano report per ASIN/)).toBeVisible()
-  await expect(page.getByText('ROAS', { exact: true }).locator('..')).toContainText('—')
-  await expect(page.locator('main')).toContainText('£')
-  await expect(page.locator('main')).not.toContainText('€')
+  await expect(page.getByRole('link', { name })).toBeVisible()
+  await expect(page.getByRole('button', { name: /Retail × Ads/ })).toHaveCount(0)
 })
 
 test('masked campaign drill-down preserves dates, metrics and keyword match types across navigation and refresh', async ({ page }) => {
@@ -238,24 +227,15 @@ test('daily series stay scoped to the selected product or keyword while masked',
   expect(selections).toEqual([{ asin }, { keyword, match_type: 'EXACT' }])
 })
 
-test('ROAS and ACoS planning use reported days and make no campaign requests', async ({ page }) => {
+test('campaign details keep the budget simulator hidden without campaign writes', async ({ page }) => {
   const writes: string[] = []
   page.on('request', request => {
     if (request.method() !== 'GET' && request.url().includes('/advertising/')) writes.push(request.url())
   })
   await page.goto(`/advertising/campaigns/${account}/${campaignId}?start_date=${start}&end_date=${end}`)
-  await page.getByText('Simula obiettivi e budget').click()
-  await page.getByLabel('Budget giornaliero EUR').fill('50')
-  const plan = page.locator('details')
-  await expect(plan).toContainText('50,00%')
-  await page.getByLabel('Obiettivo ROAS').fill('4,5')
-  await expect(plan).toContainText('112,50')
-  await page.getByLabel('Indicatore').selectOption('acos')
-  await page.getByLabel('Obiettivo ACoS').fill('20')
-  await expect(plan).toContainText('125,00')
-  await page.getByLabel('Obiettivo ACoS').fill('0')
-  await expect(plan).toContainText('Inserisci un valore positivo.')
-  await expect(plan).not.toContainText('125,00')
+  await expect(page.getByRole('heading', { name })).toBeVisible()
+  await expect(page.getByText('Simula obiettivi e budget')).toHaveCount(0)
+  await expect(page.getByLabel('Budget giornaliero EUR')).toHaveCount(0)
   expect(writes).toEqual([])
 })
 

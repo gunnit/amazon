@@ -14,6 +14,8 @@ export function ReturnsCoverageNote({ summary }: { summary?: ReturnsSummary }) {
       {!!summary.missing_marketplaces?.length && <p>{t('analytics.returns.missingMarkets', {
         markets: summary.missing_marketplaces.join(', '),
       })}</p>}
+      {summary.sources?.some(source => source.startsWith('vendor_')) &&
+        <p>{t('analytics.returns.vendorReason')}</p>}
       {!!sourceNames?.length && <p>{t('analytics.returns.sources', { sources: sourceNames.join(', ') })}</p>}
       {summary.return_rate_available && denominatorNames?.length
         ? <p>{t('analytics.returns.rateAvailable', { sources: denominatorNames.join(', ') })}</p>

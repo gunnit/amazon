@@ -3,6 +3,8 @@ from fastapi import APIRouter
 
 from app.api.v1 import (
     accounts,
+    ads_automation,
+    ads_execution,
     alerts,
     analytics,
     auth,
@@ -16,6 +18,7 @@ from app.api.v1 import (
     forecasts,
     google_sheets,
     helium_research,
+    history,
     market_research,
     recommendations,
     reports,
@@ -23,9 +26,12 @@ from app.api.v1 import (
 )
 
 api_router = APIRouter()
+api_router.include_router(history.router, prefix="/history", tags=["History"])
 
 api_router.include_router(auth.router, prefix="/auth", tags=["Authentication"])
 api_router.include_router(accounts.router, prefix="/accounts", tags=["Amazon Accounts"])
+api_router.include_router(ads_automation.router, prefix="/ads-automation", tags=["Ads automation"])
+api_router.include_router(ads_execution.router, prefix="/ads-execution", tags=["Ads execution"])
 api_router.include_router(vendor_insights.router, prefix="/reports", tags=["Reports & Data"])
 api_router.include_router(reports.router, prefix="/reports", tags=["Reports & Data"])
 api_router.include_router(analytics.router, prefix="/analytics", tags=["Analytics"])

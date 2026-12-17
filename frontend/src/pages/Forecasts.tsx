@@ -48,7 +48,6 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 import { Progress } from '@/components/ui/progress'
-import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { useToast } from '@/components/ui/use-toast'
 import { forecastsApi, accountsApi, exportsApi } from '@/services/api'
@@ -140,12 +139,6 @@ function isMonthlyForecast(forecast?: Forecast | null): boolean {
   const b = new Date(`${forecast.predictions[1].date}T00:00:00`)
   const gapDays = Math.abs((b.getTime() - a.getTime()) / 86_400_000)
   return gapDays >= 20 || forecast.model_used === 'monthly'
-}
-
-const CONFIDENCE_BADGE_VARIANTS: Record<ForecastConfidenceLevel, 'success' | 'warning' | 'destructive'> = {
-  high: 'success',
-  medium: 'warning',
-  low: 'destructive',
 }
 
 function getForecastConfidenceLevel(forecast?: Forecast | null): ForecastConfidenceLevel | null {
@@ -601,19 +594,9 @@ export default function Forecasts() {
     () => getForecastConfidenceLevel(latestForecast),
     [latestForecast]
   )
-  const confidenceBadgeVariant = confidenceLevel
-    ? CONFIDENCE_BADGE_VARIANTS[confidenceLevel]
-    : 'outline'
   const rawNotes = useMemo(
     () => latestForecast?.data_quality_notes ?? [],
     [latestForecast?.data_quality_notes]
-  )
-  const dataQualityNotes = useMemo(
-    () =>
-      rawNotes.map(
-        (note) => DATA_QUALITY_NOTE_KEYS[note] ? t(DATA_QUALITY_NOTE_KEYS[note]) : note
-      ),
-    [rawNotes, t]
   )
   const isMonthly = useMemo(() => isMonthlyForecast(latestForecast), [latestForecast])
   const monthsCount = useMemo(
@@ -910,11 +893,6 @@ export default function Forecasts() {
                   <div className="space-y-2">
                     <div className="flex flex-wrap items-center gap-2">
                       <CardTitle>{t('forecasts.salesForecast')}</CardTitle>
-                      {confidenceLevel && (
-                        <Badge variant={confidenceBadgeVariant}>
-                          {t(`forecasts.confidence.${confidenceLevel}`)}
-                        </Badge>
-                      )}
                       {isMonthly && (
                         <Badge variant="outline">{t('forecasts.monthlyCadence')}</Badge>
                       )}
@@ -972,12 +950,6 @@ export default function Forecasts() {
                         ))}
                       </ul>
                     </AlertDescription>
-                  </Alert>
-                ) : confidenceLevel === 'low' ? (
-                  <Alert variant="warning" className="mb-4">
-                    <AlertTriangle className="h-4 w-4" />
-                    <AlertTitle>{t('forecasts.lowConfidenceTitle')}</AlertTitle>
-                    <AlertDescription>{t('forecasts.lowConfidenceWarning')}</AlertDescription>
                   </Alert>
                 ) : null}
                 <div className="h-[400px]">
@@ -1170,103 +1142,6 @@ export default function Forecasts() {
           <div className="space-y-4">
             <Card>
               <CardHeader>
-                <CardTitle className="text-sm font-medium">{t('forecasts.modelAccuracy')}</CardTitle>
-              </CardHeader>
-              <CardContent>
-                <div className="space-y-4">
-                  <div>
-                    <div className="flex items-center justify-between text-sm">
-                      <span className="text-muted-foreground">{t('forecasts.confidenceLabel')}</span>
-                      <div className="flex items-center gap-1.5">
-                        {confidenceLevel ? (
-                          <Badge variant={confidenceBadgeVariant}>
-                            {t(`forecasts.confidence.${confidenceLevel}`)}
-                          </Badge>
-                        ) : (
-                          <span className="font-medium">N/A</span>
-                        )}
-                        <Popover>
-                          <PopoverTrigger asChild>
-                            <button
-                              type="button"
-                              className="text-muted-foreground hover:text-foreground"
-                              aria-label={t('forecasts.confidenceExplainTitle')}
-                            >
-                              <Info className="h-3.5 w-3.5" />
-                            </button>
-                          </PopoverTrigger>
-                          <PopoverContent align="end" className="w-72 text-sm">
-                            <p className="font-medium">{t('forecasts.confidenceExplainTitle')}</p>
-                            <p className="mt-1 text-xs text-muted-foreground">
-                              {t('forecasts.confidenceExplainBody')}
-                            </p>
-                            {dataQualityNotes.length > 0 && (
-                              <div className="mt-3 border-t pt-2">
-                                <p className="text-xs font-medium">{t('forecasts.confidenceLowReason')}</p>
-                                <ul className="mt-1 list-disc space-y-0.5 pl-4 text-xs text-muted-foreground">
-                                  {dataQualityNotes.map((note) => (
-                                    <li key={note}>{note}</li>
-                                  ))}
-                                </ul>
-                              </div>
-                            )}
-                          </PopoverContent>
-                        </Popover>
-                      </div>
-                    </div>
-                    <p className="mt-1 text-xs text-muted-foreground">
-                      {latestForecast.mape != null
-                        ? t('forecasts.confidenceDesc', { mape: latestForecast.mape.toFixed(2) })
-                        : t('forecasts.mapeDesc')}
-                    </p>
-                  </div>
-                  <div>
-                    <div className="flex items-center justify-between text-sm">
-                      <span className="text-muted-foreground">{t('forecasts.mape')}</span>
-                      <span className="font-medium">
-                        {latestForecast.mape != null ? `${latestForecast.mape.toFixed(2)}%` : 'N/A'}
-                      </span>
-                    </div>
-                    <p className="text-xs text-muted-foreground mt-1">
-                      {t('forecasts.mapeDesc')}
-                    </p>
-                  </div>
-                  <div>
-                    <div className="flex items-center justify-between text-sm">
-                      <span className="text-muted-foreground">{t('forecasts.rmse')}</span>
-                      <span className="font-medium">
-                        {latestForecast.rmse != null ? formatCurrency(latestForecast.rmse) : 'N/A'}
-                      </span>
-                    </div>
-                    <p className="text-xs text-muted-foreground mt-1">
-                      {t('forecasts.rmseDesc')}
-                    </p>
-                  </div>
-                  {dataQualityNotes.length > 0 && (
-                    <div className="space-y-2 border-t pt-4">
-                      <p className="text-xs font-medium text-muted-foreground">
-                        {t('forecasts.dataQuality')}
-                      </p>
-                      <div className="flex flex-wrap gap-2">
-                        {dataQualityNotes.map((note) => (
-                          <Badge
-                            key={note}
-                            variant="outline"
-                            className="gap-1.5 rounded-md px-2 py-1 text-xs font-normal"
-                          >
-                            <Info className="h-3 w-3" />
-                            {note}
-                          </Badge>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-                </div>
-              </CardContent>
-            </Card>
-
-            <Card>
-              <CardHeader>
                 <CardTitle className="text-sm font-medium">{t('forecasts.summary')}</CardTitle>
               </CardHeader>
               <CardContent>
@@ -1416,7 +1291,6 @@ function PerAsinForecastTable({
                 <TableHead>{t('forecasts.byAsin.title')}</TableHead>
                 <TableHead className="text-right">{t('forecasts.byAsin.horizon')}</TableHead>
                 <TableHead className="text-right">{t('forecasts.byAsin.predictedRevenue')}</TableHead>
-                <TableHead>{t('forecasts.byAsin.confidence')}</TableHead>
                 <TableHead className="text-right">{t('forecasts.byAsin.generatedAt')}</TableHead>
               </TableRow>
             </TableHeader>
@@ -1426,7 +1300,6 @@ function PerAsinForecastTable({
                   (acc, p) => acc + (p.predicted_value || 0),
                   0,
                 )
-                const level = getForecastConfidenceLevel(forecast)
                 const title = titleByAsin.get(forecast.asin as string)
                 return (
                   <TableRow
@@ -1445,15 +1318,6 @@ function PerAsinForecastTable({
                     </TableCell>
                     <TableCell className="text-right tabular-nums">
                       {formatCurrency(predictedTotal)}
-                    </TableCell>
-                    <TableCell>
-                      {level ? (
-                        <Badge variant={CONFIDENCE_BADGE_VARIANTS[level]}>
-                          {t(`forecasts.confidence.${level}`)}
-                        </Badge>
-                      ) : (
-                        <span className="text-muted-foreground text-sm">—</span>
-                      )}
                     </TableCell>
                     <TableCell className="text-right text-sm text-muted-foreground">
                       {formatDate(forecast.generated_at)}
