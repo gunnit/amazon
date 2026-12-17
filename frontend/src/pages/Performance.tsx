@@ -1106,6 +1106,29 @@ function PanoramicaTab({
                 </BarChart>
               </ResponsiveContainer>
               </div>
+              <details className="rounded-md border">
+                <summary className="cursor-pointer px-3 py-2 text-sm font-medium">{t('analytics.hourly.table')}</summary>
+                <div className="max-h-80 overflow-auto border-t">
+                  <table aria-label={t('analytics.ordersByHour')} className="w-full text-right text-sm tabular-nums">
+                    <thead className="sticky top-0 bg-muted">
+                      <tr>
+                        <th scope="col" className="px-3 py-2 text-left">{t('analytics.hourly.hour')}</th>
+                        {hasHourlySeller && <th scope="col" className="px-3 py-2">{t('analytics.hourly.seller')}</th>}
+                        {hasHourlyVendor && <th scope="col" className="px-3 py-2">{t('analytics.hourly.vendor')}</th>}
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y">
+                      {ordersByHour?.map(row => (
+                        <tr key={row.hour}>
+                          <th scope="row" className="px-3 py-1.5 text-left font-normal">{String(row.hour).padStart(2, '0')}:00</th>
+                          {hasHourlySeller && <td className="px-3 py-1.5">{row.orders == null ? unavailable : formatNumber(row.orders)}</td>}
+                          {hasHourlyVendor && <td className="px-3 py-1.5">{row.vendor_purchase_orders == null ? unavailable : formatNumber(row.vendor_purchase_orders)}</td>}
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </details>
             </div>
           ) : <p className="text-sm text-muted-foreground">{t(vendorOnly ? 'analytics.hourly.vendorUnavailable' : 'analytics.ordersByHourEmpty')}</p>}
         </CardContent>

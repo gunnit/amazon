@@ -926,6 +926,8 @@ const en: Record<string, string> = {
   'analytics.commonDays.acos': 'Ad spend / attributed sales',
   'analytics.commonDays.roas': 'Attributed sales / ad spend',
   'analytics.hourly.marketplace': 'Local time of each marketplace',
+  'analytics.hourly.table': 'Hourly orders table',
+  'analytics.hourly.hour': 'Local time',
   'analytics.hourly.sellerUnavailable': 'Hourly Seller order data is unavailable for the selected period.',
   'analytics.hourly.vendorUnavailable': 'Vendor accounts do not provide customer order times.',
   'analytics.hourly.error': 'Could not load hourly orders.',

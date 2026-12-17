@@ -930,6 +930,8 @@ const it: Record<string, string> = {
   'analytics.commonDays.acos': 'Spesa Ads / vendite attribuite',
   'analytics.commonDays.roas': 'Vendite attribuite / spesa Ads',
   'analytics.hourly.marketplace': 'Ora locale di ciascun marketplace',
+  'analytics.hourly.table': 'Tabella degli ordini per ora',
+  'analytics.hourly.hour': 'Ora locale',
   'analytics.hourly.sellerUnavailable': 'I dati orari degli ordini Seller non sono disponibili per il periodo selezionato.',
   'analytics.hourly.vendorUnavailable': 'Gli account Vendor non riportano l’orario degli ordini dei clienti.',
   'analytics.hourly.error': 'Impossibile caricare gli ordini per ora.',
