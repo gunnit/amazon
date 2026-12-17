@@ -255,6 +255,7 @@ class DataExtractionService:
     def __init__(self, db: AsyncSession):
         self.db = db
         self.catalog_details_missing = 0
+        self.seller_returns_partial = False
         # Each backfill reuses its extraction service across 15-day windows.
         self._sourcing_only_sales_accounts: set[UUID] = set()
         self.vendor_sales_marketplace_mismatch = False
@@ -723,6 +724,9 @@ class DataExtractionService:
                         "Returns",
                         lambda: self.sync_returns(account, organization),
                     )
+                    if self.seller_returns_partial:
+                        warning_messages.append("Seller returns incomplete. Amazon has not verified both channels.")
+                        warning_codes.append("RETURNS_INCOMPLETE")
                     await self._touch_sync(account)
                     advertising_count = await _run_optional_step(
                         "Advertising",
@@ -1736,6 +1740,7 @@ class DataExtractionService:
         """Import closed Seller return days from both fulfilment channels."""
         from app.models.amazon_account import AccountType
 
+        self.seller_returns_partial = False
         if account.account_type == AccountType.VENDOR:
             logger.info("Skipping returns sync for vendor account %s", account.account_name)
             return 0
@@ -1745,7 +1750,8 @@ class DataExtractionService:
             from app.services.return_history import sync_window
 
             end = datetime.now(timezone.utc).date() - timedelta(days=1)
-            count, _ = await sync_window(self, account, client, end - timedelta(days=29), end)
+            count, complete = await sync_window(self, account, client, end - timedelta(days=29), end, daily=True)
+            self.seller_returns_partial = not complete
             return count
 
         # Older clients expose only normalized events, without interval evidence.
@@ -1866,10 +1872,14 @@ class DataExtractionService:
         client = self._create_sp_api_client(account, organization)
         total = 0
         ranged = callable(getattr(client, "request_and_download_report", None))
+        queue = None
         if ranged:
             from app.services.return_history import sync_window
+            from app.services.seller_return_reports import SellerReturnReports
 
             end_date = min(end_date, datetime.now(timezone.utc).date() - timedelta(days=1))
+            if start_date <= end_date and getattr(client, "marketplace", None) is not None:
+                queue = await asyncio.to_thread(SellerReturnReports, client, account)
         incomplete = False
         for index, (window_start, window_end) in enumerate(
             _day_windows(start_date, end_date, max_days=30 if ranged else 60)
@@ -1878,7 +1888,7 @@ class DataExtractionService:
                 await asyncio.sleep(SELLER_BACKFILL_WINDOW_PAUSE_SECONDS)
             if ranged:
                 try:
-                    count, complete = await sync_window(self, account, client, window_start, window_end)
+                    count, complete = await sync_window(self, account, client, window_start, window_end, queue=queue)
                 except AmazonAPIError:
                     incomplete = True
                     continue

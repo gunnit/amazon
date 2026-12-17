@@ -162,6 +162,12 @@ async def _ads(db, account, source, rows, digest):
     profile = account.advertising_profile_id
     vendor_sp = source.startswith("sp_") and account.account_type == AccountType.VENDOR
     kind = ADS_CAMPAIGN_TYPES[source[:2]]
+
+    def same_format(campaign):
+        # Match ad_format() in the coverage and attribution queries.
+        key = re.sub(r"[_ -]", "", (campaign.campaign_type or "").lower())
+        return key in (source[:2], kind.lower())
+
     campaigns = {c.campaign_id: c for c in (await db.scalars(select(Campaign).where(
         Campaign.account_id == account.id))).all()}
     for batch in rows.values():
@@ -171,7 +177,7 @@ async def _ads(db, account, source, rows, digest):
                 campaigns[ext] = Campaign(account_id=account.id, campaign_id=ext,
                                           campaign_name=row["campaign_name"], campaign_type=kind, state="unknown")
                 db.add(campaigns[ext])
-            if (campaigns[ext].campaign_type or "").lower().replace("_", "") not in (source[:2], kind.lower()):
+            if not same_format(campaigns[ext]):
                 raise ValueError("Campaign format mismatch")
     await db.flush()
     model = (AdvertisingMetricsByAsin if source.endswith("product") else
@@ -180,7 +186,7 @@ async def _ads(db, account, source, rows, digest):
     query = select(model, Campaign.campaign_id).join(Campaign, model.campaign_id == Campaign.id).where(
         Campaign.account_id == account.id, model.date.in_(list(rows)))
     for record, ext in (await db.execute(query.with_for_update())).all():
-        if (campaigns[ext].campaign_type or "").lower().replace("_", "") in (source[:2], kind.lower()):
+        if same_format(campaigns[ext]):
             existing[record.date][(ext, getattr(record, "asin", None), getattr(record, "keyword", None),
                                     getattr(record, "match_type", None))] = record
     provider_days = set()

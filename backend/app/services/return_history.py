@@ -7,17 +7,66 @@ import io
 import logging
 from datetime import date, datetime, time, timedelta, timezone
 
+from sqlalchemy import select, text
+
 from app.core.exceptions import AmazonAPIError
+from app.models.amazon_account import AmazonAccount, AccountType
+from app.models.returns_data import ReturnData
 from app.services.history_evidence import record_interval
+from app.services.seller_return_reports import REPORTS, SellerReturnReports
 
 logger = logging.getLogger(__name__)
-REPORTS = {
-    "fba": "GET_FBA_FULFILLMENT_CUSTOMER_RETURNS_DATA",
-    "mfn": "GET_FLAT_FILE_RETURNS_DATA_BY_RETURN_DATE",
-}
+IDENTITY = (
+    "return_date", "amazon_order_id", "asin", "sku", "reason", "disposition", "detailed_disposition",
+)
 
 
-def _download(client, source: str, start: date, end: date) -> list[dict]:
+async def _check_existing(db, account, successes, unique):
+    """Prevent replays with changed event labels from adding a second return."""
+    account_id = account.id
+    locked = await db.scalar(text(
+        "SELECT pg_try_advisory_xact_lock(hashtextextended(:key,0))"
+    ), {"key": f"seller-returns:{account_id}"})
+    if not locked:
+        raise AmazonAPIError("Seller returns already being updated", error_code="RETURNS_BUSY")
+    # Lock only after Amazon I/O. Reject a grant changed or disconnected in flight.
+    current = await db.scalar(select(AmazonAccount.id).where(
+        AmazonAccount.id == account_id, AmazonAccount.organization_id == account.organization_id,
+        AmazonAccount.is_active.is_(True), AmazonAccount.account_type == AccountType.SELLER,
+        AmazonAccount.marketplace_id == account.marketplace_id,
+        AmazonAccount.sp_api_refresh_token_encrypted == account.sp_api_refresh_token_encrypted,
+    ).with_for_update(key_share=True, skip_locked=True))
+    if not current:
+        raise AmazonAPIError("Seller grant changed or busy", error_code="RETURNS_SCOPE_UNAVAILABLE")
+    first = min(pair[0] for pair in successes.values())
+    last = max(pair[1] for pair in successes.values())
+    previous = await db.scalars(select(ReturnData).where(
+        ReturnData.account_id == account_id, ReturnData.return_date.between(first, last),
+        ReturnData.distributor_view.is_(None),
+    ))
+    # A status change (or conflicting reason from the other channel) does not
+    # identify a second event. Keep the existing observation and flag the gap.
+    lines = {(key[0], key[1], field, key[field]) for key in unique for field in (2, 3) if key[field]}
+    for event in previous:
+        key = tuple(getattr(event, name) or "" for name in IDENTITY)
+        if key in unique:
+            continue
+        covered = all(source in successes and successes[source][0] <= key[0] <= successes[source][1]
+                      for source in REPORTS)
+        if covered or any((key[0], key[1], field, key[field]) in lines for field in (2, 3) if key[field]):
+            raise AmazonAPIError("Conflicting existing return", error_code="RETURNS_INCONSISTENT")
+
+
+def _download(client, source, start, end, queue, daily):
+    if queue is not None:
+        payload, (first, last) = queue.fetch(source, start, end, daily)
+        rows = _parse(client, source, first, last, payload)
+        if last < end:
+            # Retain yesterday's actual interval. It does not prove today's.
+            return rows, (first, last)
+        return [r for r in rows if start <= r["return_date"] <= end], (start, end)
+
+    # Clients without a marketplace-specific Reports queue (e.g. fixtures).
     # The Reports client serializes each boundary with isoformat. Supplying
     # midnight of the last day would lose nearly all its events.
     payload = client.request_and_download_report(
@@ -25,6 +74,10 @@ def _download(client, source: str, start: date, end: date) -> list[dict]:
         start_date=datetime.combine(start, time.min, timezone.utc),
         end_date=datetime.combine(end, time.max, timezone.utc),
     )
+    return _parse(client, source, start, end, payload), (start, end)
+
+
+def _parse(client, source: str, start: date, end: date, payload) -> list[dict]:
     text = client._extract_report_document_text(payload).lstrip("\ufeff")
     first = text.partition("\n")[0]
     delimiter = max(("\t", ",", ";"), key=first.count)
@@ -56,7 +109,8 @@ def _download(client, source: str, start: date, end: date) -> list[dict]:
         # The shared legacy parser accepts ISO day prefixes; evidence requires
         # the entire timestamp to be valid, including any UTC offset.
         if stamp and stamp[4:5] == "-":
-            day = datetime.fromisoformat(stamp.replace("Z", "+00:00")).date()
+            parsed = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+            day = (parsed.astimezone(timezone.utc) if parsed.tzinfo else parsed).date()
         else:
             day = client._parse_report_date(stamp)
         qty = get(*amounts)
@@ -82,25 +136,37 @@ def _download(client, source: str, start: date, end: date) -> list[dict]:
     return result
 
 
-async def sync_window(service, account, client, start: date, end: date) -> tuple[int, bool]:
+async def sync_window(service, account, client, start: date, end: date, *,
+                      daily=False, queue=None, outcomes=None) -> tuple[int, bool]:
     """Collect both fulfilment sources, using the existing return-event upsert once."""
     if start > end or end >= datetime.now(timezone.utc).date():
         raise ValueError("Seller return coverage requires a closed range")
-    successes = []
+    if queue is None and getattr(client, "marketplace", None) is not None:
+        queue = await asyncio.to_thread(SellerReturnReports, client, account)
+    if queue is not None and (queue.account_id != account.id or queue.client is not client):
+        raise AmazonAPIError("Seller queue mismatch", error_code="REPORT_SCOPE_MISMATCH")
+    if outcomes is None:
+        outcomes = {}
+    successes = {}
     events = []
     for source in REPORTS:
         try:
-            rows = await asyncio.to_thread(_download, client, source, start, end)
+            rows, window = await asyncio.to_thread(_download, client, source, start, end, queue, daily)
         except Exception as exc:
             # One channel can be cancelled for single-fulfilment sellers. Never
             # log report contents, or turn a cancelled report into a zero.
+            code = getattr(exc, "error_code", type(exc).__name__)
+            outcomes[source] = code
             logger.warning("Seller return report unavailable account=%s source=%s dates=%s..%s code=%s",
-                           account.id, source, start, end, getattr(exc, "error_code", type(exc).__name__))
+                           account.id, source, start, end, code)
             continue
         events.extend((source, row) for row in rows)
-        successes.append(source)
+        successes[source] = window
+        outcomes[source] = "verified" if window == (start, end) else "prior_window"
 
     if not successes:
+        if "REPORT_PENDING" in outcomes.values():
+            raise AmazonAPIError("Seller returns pending at Amazon", error_code="RETURNS_PENDING")
         raise AmazonAPIError("No verifiable Seller return reports", error_code="RETURNS_UNAVAILABLE")
 
     # Preserve the existing identity for reruns and overlapping imports.
@@ -108,22 +174,25 @@ async def sync_window(service, account, client, start: date, end: date) -> tuple
     unique = {}
     by_source = {}
     for source, event in events:
-        identity = tuple(event[field] or "" for field in (
-            "return_date", "amazon_order_id", "asin", "sku", "reason", "disposition", "detailed_disposition",
-        ))
+        identity = tuple(event[field] or "" for field in IDENTITY)
         if identity in unique and event != unique[identity]:
             raise AmazonAPIError("Conflicting return quantities", error_code="RETURNS_INCONSISTENT")
         # Two channels can repeat the same event with different descriptive
         # fields. Do not treat conflicting descriptions as two verified returns.
-        order_line = (event["return_date"], event["amazon_order_id"], event["asin"] or event["sku"])
-        if order_line in by_source and source != by_source[order_line] and identity not in unique:
-            raise AmazonAPIError("Overlapping Seller return reports", error_code="RETURNS_INCONSISTENT")
-        by_source.setdefault(order_line, source)
+        for field in ("asin", "sku"):
+            if not event[field]:
+                continue
+            order_line = (event["return_date"], event["amazon_order_id"], field, event[field])
+            if order_line in by_source and source != by_source[order_line] and identity not in unique:
+                raise AmazonAPIError("Overlapping Seller return reports", error_code="RETURNS_INCONSISTENT")
+            by_source.setdefault(order_line, source)
         unique[identity] = event
 
+    if queue is not None:
+        await _check_existing(service.db, account, successes, unique)
     count = await service._persist_return_rows(account, list(unique.values()))
     if count != len(unique):
         raise AmazonAPIError("Incomplete return persistence", error_code="RETURNS_INCOMPLETE")
-    for source in successes:
-        await record_interval(service.db, account.id, source, start, end + timedelta(days=1))
-    return count, len(successes) == len(REPORTS)
+    for source, (lower, upper) in successes.items():
+        await record_interval(service.db, account.id, source, lower, upper + timedelta(days=1))
+    return count, all(successes.get(source) == (start, end) for source in REPORTS)

@@ -1,5 +1,6 @@
 """Main FastAPI application entry point."""
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
 import logging
 from pathlib import Path
 
@@ -92,6 +93,12 @@ async def lifespan(app: FastAPI):
                     run_review_schedule, IntervalTrigger(minutes=1), id="ads-review",
                     max_instances=1, coalesce=True, misfire_grace_time=60,
                 )
+            # The three receipt pollers can all have large Amazon documents
+            # ready on the same tick. Offset their first run and serialize
+            # imports on this 512 MB instance, without waiting behind the
+            # daily sync or starving unrelated jobs on the default executor.
+            scheduler.add_executor("threadpool", alias="report_recovery", max_workers=1)
+            started_at = datetime.now(timezone.utc)
             scheduler.add_job(
                 run_daily_sync_all,
                 CronTrigger(
@@ -105,8 +112,9 @@ async def lifespan(app: FastAPI):
             )
             scheduler.add_job(
                 run_pending_advertising_reports,
-                IntervalTrigger(minutes=15),
+                IntervalTrigger(minutes=15, start_date=started_at + timedelta(minutes=14)),
                 id="advertising-report-recovery",
+                executor="report_recovery",
                 max_instances=1,
                 coalesce=True,
                 misfire_grace_time=600,
@@ -121,16 +129,18 @@ async def lifespan(app: FastAPI):
             )
             scheduler.add_job(
                 run_pending_vendor_inventory_reports,
-                IntervalTrigger(minutes=5),
+                IntervalTrigger(minutes=5, start_date=started_at + timedelta(minutes=1)),
                 id="vendor-inventory-report-recovery",
+                executor="report_recovery",
                 max_instances=1,
                 coalesce=True,
                 misfire_grace_time=300,
             )
             scheduler.add_job(
                 run_pending_vendor_sales_reports,
-                IntervalTrigger(minutes=15),
+                IntervalTrigger(minutes=15, start_date=started_at + timedelta(minutes=8)),
                 id="vendor-sales-report-recovery",
+                executor="report_recovery",
                 max_instances=1,
                 coalesce=True,
                 misfire_grace_time=600,

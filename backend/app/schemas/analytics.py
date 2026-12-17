@@ -61,7 +61,7 @@ class HourlyOrdersData(BaseModel):
     timezone: str = "UTC"
     vendor_purchase_orders: int | None = None
     hour: int
-    orders: int
+    orders: int | None
 
 
 class ReturnsSummary(BaseModel):
@@ -241,7 +241,8 @@ class ProductPerformance(BaseModel):
     bsr_change: Optional[int]
     revenue_share: float | None
     ad_spend: float | None = None
-    ad_sales: float | None = 0.0
+    ad_sales: float | None = None
+    ad_orders: int | None = None
     acos: Optional[float] = None
     roas: Optional[float] = None
     # Catalog + market enrichment (snapshot warehouses; None when not ingested).
@@ -275,6 +276,7 @@ class PaginatedProductPerformance(BaseModel):
     limit: int
     ads_coverage: Literal["full", "partial", "none"] = "none"
     catalog_total: int = 0
+    vendor_only: bool = False
     reported_seller_days: int = 0
     expected_seller_days: int = 0
     last_seller_report_date: Optional[date] = None
@@ -363,6 +365,7 @@ class AdvertisingInsights(BaseModel):
     currencies: list[str] = Field(default_factory=list)
     total_spend: Decimal | None
     total_sales: Decimal | None
+    total_orders: int | None = None
     total_impressions: int
     total_clicks: int
     overall_roas: Decimal | None

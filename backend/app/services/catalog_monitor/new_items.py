@@ -21,10 +21,12 @@ def discover_types(client, marketplace_id: str, query: str) -> list[dict]:
     query = " ".join(query.split())
     if not query:
         return []
-    pasta = locale == "it_IT" and query.casefold() in {"pasta", "pasta senza glutine"}
+    pasta = locale == "it_IT" and query.casefold() in {"pasta", "pasta senza glutine", "pasta senzaglutine"}
     terms = [query]
     if pasta:
-        terms += ["pasta", "alimentari", "grocery"]
+        # Amazon IT only suggests NOODLE for the dietary qualifier. Its
+        # broader search returns PASTA_AND_NOODLES as well as pasta makers.
+        terms = ["pasta", query.casefold(), "alimentari", "grocery"]
     for term in dict.fromkeys(terms):
         matches = {}
         for result in client.search_product_types(term, locale):
@@ -34,6 +36,8 @@ def discover_types(client, marketplace_id: str, query: str) -> list[dict]:
             if result.get("marketplaceIds") and marketplace_id not in result["marketplaceIds"]:
                 continue
             label = result.get("displayName") or code.replace("_", " ").title()
+            if code == "PASTA_AND_NOODLES" and locale == "it_IT" and label == code:
+                label = "Pasta e noodles"
             if pasta:
                 words = set(re.findall(r"[a-z]+", f"{code} {label}".lower()))
                 if not words.intersection({"pasta", "grocery", "noodle", "noodles", "food", "alimentari"}):

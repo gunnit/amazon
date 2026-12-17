@@ -175,6 +175,9 @@ class Settings(BaseSettings):
     # How often the in-process scheduler finalizes brand-analysis jobs whose
     # worker/thread stalled (e.g. killed by a deploy mid-run).
     BRAND_ANALYSIS_RECOVERY_INTERVAL_MINUTES: int = 10
+    # Temporarily pause weekly intelligence without deleting subscriptions.
+    # Brand Analysis, Brand Analytics and other report schedules remain active.
+    ENABLE_WEEKLY_BRAND_INTELLIGENCE: bool = False
 
     # CORS
     CORS_ORIGINS: List[str] = ["http://localhost:5173", "http://localhost:3000"]

@@ -351,6 +351,7 @@ async def test_pending_report_cannot_certify_format_coverage_from_another_campai
         from app.api.v1.analytics import get_advertising_insights
         unconfirmed = await get_advertising_insights(None, SimpleNamespace(id=a.organization_id), db, day, day, None)
         assert unconfirmed.coverage == "partial" and unconfirmed.total_spend is unconfirmed.total_sales is None
+        assert unconfirmed.total_orders is None
         # A newer completed revision and a real empty SB report prove this day.
         for kind in ["sd_campaigns", "sb_campaigns"]:
             session.add(AdvertisingReportRequest(account_id=a.id, profile_id="p", report_id=kind+"-next",
@@ -360,6 +361,7 @@ async def test_pending_report_cannot_certify_format_coverage_from_another_campai
         assert (await service._ads_period_coverage([a.id], day, day, day-timedelta(days=1), by_asin=False))[0] == "full"
         empty = await get_advertising_insights(None, SimpleNamespace(id=a.organization_id), db, day, day, None)
         assert empty.coverage == "full" and empty.total_spend == 0 and empty.currency == "EUR"
+        assert empty.total_orders == 0
         assert empty.overall_ctr is None and empty.overall_roas is None
 
 
@@ -377,7 +379,7 @@ async def test_campaign_list_uses_each_advertisers_console_window_for_period_tot
     with Session(campaign_engine()) as session:
         db = SimpleNamespace(execute=AsyncMock(side_effect=session.execute))
         for index, (account_type, campaign_type, expected) in enumerate((
-            (AccountType.VENDOR, "sponsoredProducts", 14),
+            (AccountType.VENDOR, "Sponsored Products", 14),
             (AccountType.SELLER, "SP", 7),
             (AccountType.VENDOR, "sponsoredBrands", 7),
         ), start=1):
@@ -391,7 +393,8 @@ async def test_campaign_list_uses_each_advertisers_console_window_for_period_tot
             session.add(campaign)
             session.flush()
             session.add(AdvertisingMetrics(id=index, campaign_id=campaign.id, date=day, clicks=1, cost=1,
-                                           attributed_sales_7d=7, attributed_sales_14d=14))
+                                           attributed_sales_7d=7, attributed_sales_14d=14,
+                                           attributed_orders=1, attributed_orders_14d=2))
             session.flush()
             detail = await load_campaign_detail(db, org, account.id, str(index), day, day)
             assert detail.totals.sales == expected
@@ -402,6 +405,8 @@ async def test_campaign_list_uses_each_advertisers_console_window_for_period_tot
         assert vendor.attributed_sales == 14 and vendor.attributed_sales_7d == 7
         assert vendor.roas == 14 and vendor.currency == "EUR"
         assert result.total_sales == 28
+        assert result.total_orders == 4
+        assert {c["campaign_id"]: c["orders"] for c in result.campaigns} == {"1": 2, "2": 1, "3": 1}
         assert {c["campaign_id"]: c["sales"] for c in result.campaigns} == {"1": 14, "2": 7, "3": 7}
         assert (await AnalyticsService(db).compute_advertising_metrics(accounts, day, day))["sales"] == 28
         assert (await fetch_campaign_ads(db, accounts, day, day)) == (3, 28)

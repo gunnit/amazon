@@ -1216,6 +1216,25 @@ def _ptd(monkeypatch, required):
     monkeypatch.setattr(api, "_listing_definition", _required)
 
 
+def test_italian_pasta_search_prefers_the_marketplace_food_definition():
+    from app.services.catalog_monitor.new_items import discover_types
+
+    class Client:
+        def search_product_types(self, query, locale):
+            assert locale == "it_IT"
+            noodle = {"name": "NOODLE", "displayName": "Noodle"}
+            if query != "pasta":
+                return [noodle]
+            return [noodle, {"name": "PASTA_MAKER", "displayName": "Macchina per la pasta"},
+                    {"name": "PASTA_AND_NOODLES", "displayName": "PASTA_AND_NOODLES"}]
+
+    for query in ("PASTA", "Pasta senza glutine", "pasta senzaglutine"):
+        assert discover_types(Client(), MP, query) == [
+            {"code": "PASTA_AND_NOODLES", "label": "Pasta e noodles"},
+            {"code": "NOODLE", "label": "Noodle"},
+        ]
+
+
 def test_localized_product_type_search_excel_and_reupload(monkeypatch, bulk_account):
     from app.services.catalog_monitor.new_items import listing_definition
     _bulk_fakes(monkeypatch, [], {})

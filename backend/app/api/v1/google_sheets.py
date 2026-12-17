@@ -1,6 +1,7 @@
 """Google Sheets integration endpoints."""
 from __future__ import annotations
 
+import asyncio
 import json
 from uuid import UUID
 
@@ -296,7 +297,7 @@ async def run_google_sheets_sync_now(
 
     run = await service.create_run(sync)
     await db.commit()
-    enqueue_google_sheets_run_processing(str(run.id))
+    await asyncio.to_thread(enqueue_google_sheets_run_processing, str(run.id))
     await db.refresh(run)
     return google_sheets_sync_run_to_response(run)
 

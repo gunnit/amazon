@@ -481,6 +481,7 @@ export interface PerProductPerformanceItem {
   revenue_share: number | null
   ad_spend: number | null
   ad_sales: number | null
+  ad_orders: number | null
   acos: number | null
   roas: number | null
   rating: number | null
@@ -496,6 +497,7 @@ export interface PerProductPerformanceItem {
 
 export interface PaginatedProductPerformance {
   ads_coverage?: 'full' | 'partial' | 'none'
+  vendor_only?: boolean
   currency: string | null
   items: PerProductPerformanceItem[]
   total: number
@@ -739,6 +741,7 @@ export interface CampaignInsight {
   state: string
   spend: number
   sales: number | string | null
+  orders: number | null
   impressions: number
   clicks: number
   roas: number | null
@@ -789,6 +792,7 @@ export interface AdvertisingInsights {
   currencies: string[]
   total_spend: number | null
   total_sales: number | null
+  total_orders: number | null
   total_impressions: number
   total_clicks: number
   overall_roas: number | null

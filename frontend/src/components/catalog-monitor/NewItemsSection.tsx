@@ -35,7 +35,7 @@ export function NewItemsSection({ accountId, t, toast, onOpenApprovals }: Props)
     retry: false,
   })
   const matches = term && search.data ? search.data : []
-  const direct = /^[A-Z0-9_]{2,100}$/.test(query.trim()) ? query.trim() : ''
+  const direct = /^[A-Z0-9_]{2,100}$/.test(query.trim()) && query.trim() !== 'PASTA' ? query.trim() : ''
   const type = matches.find(item => item.code === selected)?.code || matches[0]?.code || direct
   const findTypes = () => {
     if (query.trim().length < 2 || !accountId) return

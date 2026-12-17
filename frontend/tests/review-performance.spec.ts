@@ -141,35 +141,69 @@ test('weekly reader and local import stay hidden while sales forecasts, inventor
   expect(errors).toEqual([])
 })
 
+test('advertised ASIN filters both the split and campaign table, clearing it restores the period', async ({ page }) => {
+  const errors = await setup(page)
+  await page.route('**/catalog/products?*', route => route.fulfill({ json: [{ asin, title: 'Filtro' }] }))
+  await page.route('**/analytics/advertising?*', route => {
+    const filtered = new URL(route.request().url()).searchParams.get('asin') === asin
+    return route.fulfill({ json: {
+      coverage: 'partial', currency: 'EUR', currencies: ['EUR'],
+      campaigns: [{
+        account_id: id, campaign_id: '001', campaign_name: 'Promozione', campaign_type: 'sp',
+        currency: 'EUR', spend: 10, impressions: 120, clicks: 4, ctr: 3.33, sales: filtered ? 40 : 110,
+        orders: filtered ? 3 : 7, acos: filtered ? 25 : 9.09, roas: filtered ? 4 : 11,
+      }],
+    } })
+  })
+  await page.goto('/performance?tab=ads-vs-organic')
+  const campaign = page.getByRole('row', { name: /Promozione/ })
+  await expect(campaign).toContainText('110,00 €')
+  await page.getByRole('combobox').filter({ hasText: 'Tutti gli ASIN' }).click()
+  await page.getByRole('option', { name: /Filtro/ }).click()
+  await expect(page.getByText(/La tabella include solo l’ASIN/)).toBeVisible()
+  await expect(campaign).toContainText('40,00 €')
+  await expect(campaign.getByRole('cell', { name: '3', exact: true })).toBeVisible()
+  await expect(campaign).toContainText('4,00×')
+  await page.getByRole('combobox').filter({ hasText: 'Filtro' }).click()
+  await page.getByRole('option', { name: 'Tutti gli ASIN' }).click()
+  await expect(campaign).toContainText('110,00 €')
+  expect(errors).toEqual([])
+})
+
 test('missing conversions stay unknown in campaign rows, format totals and ASINs, measured zeroes stay zero', async ({ page }) => {
   const errors = await setup(page)
   const campaign = {
     account_id: id, campaign_id: '001', campaign_name: 'Incomplete', campaign_type: 'sp',
-    currency: 'EUR', spend: 10, impressions: 120, clicks: 4, ctr: null, sales: null, acos: null, roas: null,
+    currency: 'EUR', spend: 10, impressions: 120, clicks: 4, ctr: null, sales: null, orders: null, acos: null, roas: null,
   }
-  const zero = { ...campaign, campaign_id: '002', campaign_name: 'Zero', sales: 0, roas: 0 }
+  const zero = { ...campaign, campaign_id: '002', campaign_name: 'Zero', sales: 0, orders: 0, roas: 0 }
   await page.route('**/analytics/advertising?*', route => route.fulfill({ json: {
     coverage: 'partial', currency: 'EUR', currencies: ['EUR'], total_sales: null, total_spend: 20,
     campaigns: [campaign, zero], top_campaigns: [campaign, zero], underperforming_campaigns: [],
     total_impressions: 240, total_clicks: 8, recommendations: [], overall_acos: null, overall_roas: null,
   } }))
   await page.route('**/analytics/per-product-performance?*', route => route.fulfill({ json: {
-    currency: 'EUR', total: 2, catalog_total: 2, items: [
-      { asin, total_units: 1, total_revenue: 125, ad_spend: null, ad_sales: null, acos: 0, roas: 0 },
-      { asin: 'B0EXAMPLE2', total_units: 2, total_revenue: 225, ad_spend: 12, ad_sales: 0, acos: null, roas: 0 },
+    currency: 'EUR', total: 3, catalog_total: 3, vendor_only: true, items: [
+      { asin, total_units: 1, total_revenue: 125, ad_spend: null, ad_sales: null, ad_orders: null, acos: 0, roas: 0 },
+      { asin: 'B0EXAMPLE2', total_units: 2, total_revenue: 225, ad_spend: 12, ad_sales: 0, ad_orders: 0, acos: null, roas: 0 },
+      { asin: 'B0EXAMPLE3', title: 'Filtro', sku: 'MT-42', total_units: 8, total_revenue: 300, ad_spend: 10, ad_sales: 40, ad_orders: 3, acos: 25, roas: 4 },
     ],
   } }))
   await page.goto('/advertising')
-  await expect(page.getByRole('row', { name: /SP · EUR/ }).getByRole('cell')).toHaveText(['20,00 €', '—', '240', '8', '—', '—'])
-  await expect(page.getByRole('row', { name: /Incomplete/ }).getByText('—', { exact: true })).toHaveCount(4)
+  await expect(page.getByRole('row', { name: /SP · EUR/ }).getByRole('cell')).toHaveText(['20,00 €', '—', '—', '240', '8', '—', '—'])
+  await expect(page.getByRole('row', { name: /Incomplete/ }).getByText('—', { exact: true })).toHaveCount(5)
+  await expect(page.getByRole('row', { name: /Zero/ }).getByRole('cell', { name: '0', exact: true })).toHaveCount(1)
   await expect(page.getByRole('row', { name: /Zero/ })).toContainText('0,00 €')
   await page.goto('/performance?tab=ads-vs-organic')
-  await expect(page.getByRole('row', { name: /Incomplete/ }).getByText('—', { exact: true })).toHaveCount(4)
+  await expect(page.getByRole('row', { name: /Incomplete/ }).getByText('—', { exact: true })).toHaveCount(5)
   await expect(page.getByRole('row', { name: /Zero/ })).toContainText('0,00×')
   await page.getByRole('tab', { name: 'Per ASIN', exact: true }).click()
   await expect(page.getByRole('row', { name: new RegExp(asin) }).getByRole('cell')).toHaveText(
-    [asin, /.+/, '—', '1', '125,00 €', '—', '—', '—', '—'])
+    [asin, /.+/, '—', '1', '125,00 €', '—', '—', '—', '—', '—'])
   await expect(page.getByRole('row', { name: /B0EXAMPLE2/ })).toContainText('0,00×')
+  await expect(page.getByText(/Quando lo SKU manca/)).toBeVisible()
+  await expect(page.getByRole('row', { name: /B0EXAMPLE3/ }).getByRole('cell')).toHaveText(
+    ['B0EXAMPLE3', 'Filtro', 'MT-42', '8', '300,00 €', '10,00 €', '40,00 €', '3', '25,0%', '4,00×'])
   await expect(page.locator('main')).not.toContainText('NaN')
   expect(errors).toEqual([])
 })

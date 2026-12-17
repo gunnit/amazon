@@ -18,7 +18,7 @@ from app.models.sales_data import SalesData
 from app.services.data_extraction import DAILY_TOTAL_ASIN
 from app.models.advertising import AdvertisingCampaign, AdvertisingMetrics, AdvertisingMetricsByAsin
 from app.models.product import Product
-from app.services.ads_attribution import complete_sum, console_sales
+from app.services.ads_attribution import complete_sum, console_orders, console_sales
 from app.services.analytics_service import AnalyticsService
 from app.services.ai_analysis_service import ProductTrendInsightsAnalysisService
 from app.services.product_trends_service import ProductTrendsService, build_rule_based_insights
@@ -425,6 +425,7 @@ async def _get_advertising_period_metrics(
 async def _get_ads_coverage(
     db: DbSession,
     accounts_query,
+    asin: str | None = None,
 ) -> tuple[Optional[date], Optional[date]]:
     """Min/max advertising metric dates for the scoped accounts, across all time.
 
@@ -434,12 +435,16 @@ async def _get_ads_coverage(
     campaigns_query = select(AdvertisingCampaign.id).where(
         AdvertisingCampaign.account_id.in_(accounts_query)
     )
+    model = AdvertisingMetricsByAsin if asin else AdvertisingMetrics
+    filters = [model.campaign_id.in_(campaigns_query)]
+    if asin:
+        filters.extend([model.account_id.in_(accounts_query), model.asin == asin])
     row = (
         await db.execute(
             select(
-                func.min(AdvertisingMetrics.date).label("ads_from"),
-                func.max(AdvertisingMetrics.date).label("ads_until"),
-            ).where(AdvertisingMetrics.campaign_id.in_(campaigns_query))
+                func.min(model.date).label("ads_from"),
+                func.max(model.date).label("ads_until"),
+            ).where(*filters)
         )
     ).one()
     return row.ads_from, row.ads_until
@@ -1204,6 +1209,7 @@ async def get_per_product_performance(
 async def _product_performance_page(db, organization_id, start_date, end_date, account_ids,
                                     offset, limit, sort_by, sort_dir, search, asin):
     from app.models.amazon_account import AccountType
+    from app.services.product_sku import catalog_sku
     from app.services.catalog_service import _CURRENCY_BY_MARKETPLACE
     from app.services.seller_product_reports import current_seller_day, exact_seller_periods, seller_period_products
 
@@ -1289,6 +1295,7 @@ async def _product_performance_page(db, organization_id, start_date, end_date, a
             AdvertisingMetricsByAsin.asin.label("asin"),
             func.sum(AdvertisingMetricsByAsin.cost).label("ad_spend"),
             complete_sum(console_sales(AdvertisingMetricsByAsin)).label("ad_sales"),
+            complete_sum(console_orders(AdvertisingMetricsByAsin)).label("ad_orders"),
         )
         .where(
             AdvertisingMetricsByAsin.account_id.in_(accounts_query),
@@ -1299,11 +1306,12 @@ async def _product_performance_page(db, organization_id, start_date, end_date, a
         .subquery()
     )
 
+    sku = catalog_sku()
     product_subq = (
         select(
             Product.asin.label("asin"),
             func.max(Product.title).label("title"),
-            func.max(Product.sku).label("sku"),
+            case((func.count(func.distinct(sku)) == 1, func.min(sku))).label("sku"),
             case((func.count(func.distinct(Product.current_bsr)) == 1, func.min(Product.current_bsr))).label("current_bsr"),
             func.max(Product.rating).label("rating"),
             func.max(Product.review_count).label("review_count"),
@@ -1380,6 +1388,7 @@ async def _product_performance_page(db, organization_id, start_date, end_date, a
     no_activity = 0 if coverage == "full" else None
     ad_spend_col = case((ad_subq.c.asin.is_(None), no_activity), else_=ad_subq.c.ad_spend).label("ad_spend")
     ad_sales_col = case((ad_subq.c.asin.is_(None), no_activity), else_=ad_subq.c.ad_sales).label("ad_sales")
+    ad_orders_col = case((ad_subq.c.asin.is_(None), no_activity), else_=ad_subq.c.ad_orders).label("ad_orders")
     acos_col = case(
         (ad_sales_col > 0, ad_spend_col / ad_sales_col * 100.0),
         else_=None,
@@ -1410,6 +1419,7 @@ async def _product_performance_page(db, organization_id, start_date, end_date, a
             econ_subq.c.econ_proceeds,
             ad_spend_col,
             ad_sales_col,
+            ad_orders_col,
             acos_col,
             roas_col,
         )
@@ -1424,7 +1434,7 @@ async def _product_performance_page(db, organization_id, start_date, end_date, a
     if search:
         like = f"%{search}%"
         base = base.where(
-            (sales_subq.c.asin.ilike(like)) | (product_subq.c.title.ilike(like))
+            sales_subq.c.asin.ilike(like) | product_subq.c.title.ilike(like) | product_subq.c.sku.ilike(like)
         )
 
     total_revenue_row = await db.execute(
@@ -1502,6 +1512,7 @@ async def _product_performance_page(db, organization_id, start_date, end_date, a
             ) if currency else None,
             ad_spend=round(float(row.ad_spend), 2) if ads_comparable and row.ad_spend is not None else None,
             ad_sales=round(float(row.ad_sales), 2) if ads_comparable and row.ad_sales is not None else None,
+            ad_orders=int(row.ad_orders) if row.ad_orders is not None else None,
             acos=round(float(row.acos), 1) if ads_comparable and row.acos is not None else None,
             roas=round(float(row.roas), 2) if ads_comparable and row.roas is not None else None,
             rating=float(row.rating) if row.rating is not None else None,
@@ -1514,6 +1525,7 @@ async def _product_performance_page(db, organization_id, start_date, end_date, a
     ]
     return PaginatedProductPerformance(
         currency=currency, items=items, total=total, offset=offset, limit=limit, catalog_total=catalog_total,
+        vendor_only=bool(accounts) and not seller_count,
         ads_coverage=coverage,
         reported_seller_days=reported_days, last_seller_report_date=last_report_date,
         expected_seller_days=(seller_count - exact_count) * requested_days,
@@ -1701,8 +1713,9 @@ async def get_advertising_insights(
     start_date: date = Query(default_factory=lambda: date.today() - timedelta(days=29)),
     end_date: date = Query(default_factory=lambda: date.today()),
     account_ids: Optional[List[UUID]] = Query(default=None),
+    asin: Optional[str] = None,
 ):
-    """Get advertising performance insights."""
+    """Campaign totals or results for the selected advertised product only."""
     from app.services.catalog_service import _marketplace_currency
 
     _validate_period(start_date, end_date, "campaign period")
@@ -1715,25 +1728,24 @@ async def get_advertising_insights(
     scoped_accounts = (await db.execute(select(AmazonAccount.id, AmazonAccount.marketplace_country)
                                         .where(AmazonAccount.id.in_(accounts_query)))).all()
     scoped_ids = [a.id for a in scoped_accounts]
+    asin = _normalize_optional_asin(asin)
     coverage, _ = await AnalyticsService(db)._ads_period_coverage(
-        scoped_ids, start_date, end_date, start_date, by_asin=False)
-    overall_query = (
-        select(
-            func.sum(AdvertisingMetrics.cost).label("spend"),
-            complete_sum(console_sales(AdvertisingMetrics)).label("sales"),
-            func.sum(AdvertisingMetrics.impressions).label("impressions"),
-            func.sum(AdvertisingMetrics.clicks).label("clicks"),
-        )
-        .select_from(AdvertisingMetrics)
-        .join(AdvertisingCampaign, AdvertisingCampaign.id == AdvertisingMetrics.campaign_id)
-        .where(
-            AdvertisingCampaign.account_id.in_(accounts_query),
-            AdvertisingMetrics.date >= start_date,
-            AdvertisingMetrics.date <= end_date,
-        )
+        scoped_ids, start_date, end_date, start_date, by_asin=bool(asin))
+    model = AdvertisingMetricsByAsin if asin else AdvertisingMetrics
+    columns = (
+        func.sum(model.cost).label("spend"),
+        complete_sum(console_sales(model)).label("sales"),
+        complete_sum(console_orders(model)).label("orders"),
+        func.sum(model.impressions).label("impressions"),
+        func.sum(model.clicks).label("clicks"),
     )
+    filters = [AdvertisingCampaign.account_id.in_(accounts_query), model.date.between(start_date, end_date)]
+    if asin:
+        filters.extend([model.account_id == AdvertisingCampaign.account_id, model.asin == asin])
+    overall_query = (select(*columns).select_from(model)
+                     .join(AdvertisingCampaign, AdvertisingCampaign.id == model.campaign_id).where(*filters))
     overall = (await db.execute(overall_query)).one()
-    ads_data_from, ads_data_until = await _get_ads_coverage(db, accounts_query)
+    ads_data_from, ads_data_until = await _get_ads_coverage(db, accounts_query, asin)
 
     total_spend = Decimal(str(overall.spend or 0))
     total_sales = Decimal(str(overall.sales or 0))
@@ -1752,19 +1764,12 @@ async def get_advertising_insights(
             AdvertisingCampaign.campaign_name.label("campaign_name"),
             AdvertisingCampaign.campaign_type.label("campaign_type"),
             AdvertisingCampaign.state.label("state"),
-            func.sum(AdvertisingMetrics.cost).label("spend"),
-            complete_sum(console_sales(AdvertisingMetrics)).label("sales"),
-            func.sum(AdvertisingMetrics.impressions).label("impressions"),
-            func.sum(AdvertisingMetrics.clicks).label("clicks"),
+            *columns,
         )
-        .select_from(AdvertisingMetrics)
-        .join(AdvertisingCampaign, AdvertisingCampaign.id == AdvertisingMetrics.campaign_id)
+        .select_from(model)
+        .join(AdvertisingCampaign, AdvertisingCampaign.id == model.campaign_id)
         .join(AmazonAccount, AmazonAccount.id == AdvertisingCampaign.account_id)
-        .where(
-            AdvertisingCampaign.account_id.in_(accounts_query),
-            AdvertisingMetrics.date >= start_date,
-            AdvertisingMetrics.date <= end_date,
-        )
+        .where(*filters)
         .group_by(
             AmazonAccount.marketplace_country,
             AdvertisingCampaign.account_id,
@@ -1793,6 +1798,7 @@ async def get_advertising_insights(
                 "state": row.state,
                 "spend": spend,
                 "sales": sales,
+                "orders": row.orders,
                 "impressions": impressions,
                 "clicks": clicks,
                 "roas": _decimal_ratio(sales, spend) if spend and sales is not None else None,
@@ -1868,6 +1874,7 @@ async def get_advertising_insights(
         currencies=currencies,
         total_spend=total_spend if amounts_available else None,
         total_sales=total_sales if amounts_available and (overall.sales is not None or not campaign_metrics) else None,
+        total_orders=0 if coverage == "full" and not campaign_metrics else overall.orders,
         total_impressions=total_impressions,
         total_clicks=total_clicks,
         overall_roas=None if mixed_currency or overall.sales is None or not total_spend else overall_roas,

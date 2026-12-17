@@ -2,6 +2,14 @@
 from sqlalchemy import case, func, select
 
 
+def ad_format(column):
+    """Match the same campaign labels as the drill-down (SP or Sponsored Products)."""
+    key = func.lower(column)
+    for separator in ("_", " ", "-"):
+        key = func.replace(key, separator, "")
+    return key
+
+
 def console_metric(model, seven_day, fourteen_day):
     # The uncorrelated campaign set is evaluated independently of the outer
     # query, including in exports that group several accounts together.
@@ -13,7 +21,7 @@ def console_metric(model, seven_day, fourteen_day):
         .join(AmazonAccount, AmazonAccount.id == AdvertisingCampaign.account_id)
         .where(
             AmazonAccount.account_type == AccountType.VENDOR,
-            func.lower(func.replace(AdvertisingCampaign.campaign_type, "_", "")).in_(["sp", "sponsoredproducts"]),
+            ad_format(AdvertisingCampaign.campaign_type).in_(["sp", "sponsoredproducts"]),
         )
         .correlate(None)
     )
@@ -22,6 +30,10 @@ def console_metric(model, seven_day, fourteen_day):
 
 def console_sales(model):
     return console_metric(model, model.attributed_sales_7d, model.attributed_sales_14d)
+
+
+def console_orders(model):
+    return console_metric(model, model.attributed_orders, model.attributed_orders_14d)
 
 
 def console_units(model):

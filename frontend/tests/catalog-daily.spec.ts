@@ -28,6 +28,38 @@ test.beforeEach(async ({ page }) => {
   })
 })
 
+test('new items download the selected Amazon category, never the typed Italian description', async ({ page }) => {
+  await page.route('**/catalog-monitor/new-items/product-types?**', route => {
+    const params = new URL(route.request().url()).searchParams
+    expect(params.get('account_id')).toBe(account)
+    expect(params.get('query')).toBe('pasta senza glutine')
+    return route.fulfill({ json: [
+      { code: 'PASTA_AND_NOODLES', label: 'Pasta e noodles' },
+      { code: 'NOODLE', label: 'Noodle' },
+    ] })
+  })
+  await page.route('**/catalog-monitor/new-items/template?**', route => {
+    const params = new URL(route.request().url()).searchParams
+    expect(params.get('account_id')).toBe(account)
+    expect(params.get('product_type')).toBe('PASTA_AND_NOODLES')
+    return route.fulfill({ body: 'fixture', contentType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' })
+  })
+  await page.goto('/catalog')
+  await page.getByRole('tab', { name: 'Aggiornamento massivo' }).click()
+  const search = page.locator('#cm-new-items-type')
+  const download = page.getByRole('button', { name: 'Scarica modello', exact: true })
+  await search.fill('PASTA')
+  await expect(download).toBeDisabled()
+  await search.fill('pasta senza glutine')
+  await search.press('Enter')
+  await expect(page.getByLabel('Tipo nel marketplace selezionato')).toHaveValue('PASTA_AND_NOODLES')
+  const file = page.waitForEvent('download')
+  await download.click()
+  expect((await file).suggestedFilename()).toContain('PASTA_AND_NOODLES')
+  await search.fill('altro prodotto')
+  await expect(download).toBeDisabled()
+})
+
 test('a missing catalog item can only be inspected, even by an administrator', async ({ page }) => {
   await page.route('**/catalog-monitor/anomalies?**', route => route.fulfill({ json: [{
     id: 'missing', account_id: account, asin, title: 'Missing item', kind: 'catalog_missing',

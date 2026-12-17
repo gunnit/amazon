@@ -772,6 +772,7 @@ export const analyticsApi = {
     start_date: string
     end_date: string
     account_ids?: string[]
+    asin?: string
   }): Promise<AdvertisingInsights> => {
     const response = await api.get('/analytics/advertising', { params })
     return response.data

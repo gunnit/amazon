@@ -84,11 +84,22 @@ async def order_hours(db, accounts, start, end, organization=None):
             HistoryEvidence.start_at < upper, HistoryEvidence.end_at > lower
         ))).all()
         complete &= covers(windows, lower, upper)
-    state = "full" if complete else "partial" if sum(counts) else "none"
+    seller_available = complete or any(counts)
     vendors = [a for a in accounts if a.account_type == AccountType.VENDOR]
-    purchase_orders = await vendor_hours(vendors, organization, start, end)
-    if vendors and not sellers and purchase_orders is not None:
+    try:
+        # Bound the entire live Vendor lookup, including multi-market scopes.
+        purchase_orders = await asyncio.wait_for(vendor_hours(vendors, organization, start, end), 12)
+    except asyncio.TimeoutError:
+        purchase_orders = None
+    if purchase_orders is not None:
+        zones.update(_ZONES.get(a.marketplace_country.upper(), "UTC") for a in vendors)
+    if not seller_available and purchase_orders is None:
+        state = "none"
+    elif (sellers and not complete) or (vendors and purchase_orders is None):
+        state = "partial"
+    else:
         state = "full"
     label = next(iter(zones)) if len(zones) == 1 else "marketplace"
-    return [HourlyOrdersData(hour=h, orders=n, coverage=state, timezone=label, vendor_purchase_orders=purchase_orders[h] if purchase_orders is not None else None)
+    return [HourlyOrdersData(hour=h, orders=n if seller_available else None, coverage=state, timezone=label,
+                             vendor_purchase_orders=purchase_orders[h] if purchase_orders is not None else None)
             for h, n in enumerate(counts)]
