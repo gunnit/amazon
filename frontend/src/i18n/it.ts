@@ -889,6 +889,7 @@ const it: Record<string, string> = {
   'analytics.perProduct.spAttribution': 'Sponsored Products attribuisce gli acquisti entro 7 giorni dal clic per i Seller ed entro 14 giorni per i Vendor.',
   'analytics.perProduct.sdAttribution': 'Sponsored Display usa la finestra del report Amazon e può includere acquisti successivi alla visualizzazione dell’annuncio.',
   'analytics.perProduct.searchPlaceholder': 'Cerca ASIN, SKU o titolo (premi Invio)',
+  'analytics.perProduct.historicalSku': 'Da ordini storici',
   'analytics.perProduct.vendorSku': 'Quando lo SKU manca, verifica la corrispondenza ASIN–SKU nel catalogo Vendor. Puoi importarla da Panoramica → Copertura dello storico.',
   'analytics.perProduct.applySearch': 'Cerca',
   'analytics.perProduct.pageSize': '{n} / pagina',

@@ -885,6 +885,7 @@ const en: Record<string, string> = {
   'analytics.perProduct.spAttribution': 'Sponsored Products attributes purchases within 7 days of a click for sellers and 14 days for vendors.',
   'analytics.perProduct.sdAttribution': 'Sponsored Display uses Amazon’s report window and can include purchases after an ad view.',
   'analytics.perProduct.searchPlaceholder': 'Search ASIN, SKU or title (press Enter)',
+  'analytics.perProduct.historicalSku': 'From past orders',
   'analytics.perProduct.vendorSku': 'For missing SKUs, check the ASIN–SKU mapping in the Vendor catalog. You can import the mapping from Overview → History coverage.',
   'analytics.perProduct.applySearch': 'Search',
   'analytics.perProduct.pageSize': '{n} / page',

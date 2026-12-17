@@ -1446,13 +1446,24 @@ class DataExtractionService:
             return 0
 
         client = self._create_sp_api_client(account, organization)
-        raw_orders = client.fetch_orders(created_after, created_before)
+        raw_orders = await asyncio.to_thread(client.fetch_orders, created_after, created_before)
 
         await self._touch_sync(account)
         synced_orders, synced_items = await self._persist_orders(account, client, raw_orders)
         if synced_orders == len(raw_orders):
             from app.services.history_evidence import record_interval
             await record_interval(self.db, account.id, "orders", created_after, created_before)
+        # A purchase can be cancelled days after its creation window closed.
+        # A separate change feed keeps the hourly counts current without
+        # requesting all line items again or extending purchase-time evidence.
+        try:
+            updates = await asyncio.to_thread(
+                client.fetch_orders, created_before - timedelta(days=7), created_before, by_update=True,
+            )
+        except Exception as exc:
+            logger.warning("Order status refresh unavailable for %s (%s)", account.id, type(exc).__name__)
+        else:
+            await self._refresh_order_statuses(account, updates)
         await self.rebuild_asin_sales_from_orders(
             account, created_after.date(), created_before.date()
         )
@@ -1467,6 +1478,28 @@ class DataExtractionService:
             created_before.isoformat(),
         )
         return synced_orders
+
+    async def _refresh_order_statuses(self, account, updates):
+        batches = {}
+        states = {}
+        for row in updates:
+            key = row.get("AmazonOrderId")
+            state = row.get("OrderStatus")
+            if not key or not state or row.get("MarketplaceId") != account.marketplace_id:
+                continue
+            if states.setdefault(key, state) != state:
+                states[key] = None  # conflicting pages, leave it for the next refresh
+        for key, state in states.items():
+            if state:
+                batches.setdefault(state, []).append(key)
+        for state, keys in batches.items():
+            for offset in range(0, len(keys), 1000):
+                await self.db.execute(update(Order).where(
+                    Order.account_id == account.id,
+                    Order.marketplace_id == account.marketplace_id,
+                    Order.amazon_order_id.in_(keys[offset:offset + 1000]),
+                    Order.order_status != state,
+                ).values(order_status=state))
 
     async def _persist_orders(
         self, account: AmazonAccount, client, raw_orders: List[Dict[str, Any]]
