@@ -279,7 +279,10 @@ export function PerProductPerformanceTable({ dateRange, accountIds, enabled }: P
                       </span>
                     )}
                   </TableCell>
-                  <TableCell className="font-mono text-xs">{item.sku ?? '—'}</TableCell>
+                  <TableCell className="font-mono text-xs">
+                    {item.sku ?? '—'}
+                    {item.historical_sku && <span className="block font-sans text-muted-foreground">{t('analytics.perProduct.historicalSku')}</span>}
+                  </TableCell>
                   <TableCell className="text-right tabular-nums">
                     {item.total_units.toLocaleString()}
                     {showEstimates && item.estimated_units != null && item.estimated_units > 0 &&

@@ -1209,7 +1209,7 @@ async def get_per_product_performance(
 async def _product_performance_page(db, organization_id, start_date, end_date, account_ids,
                                     offset, limit, sort_by, sort_dir, search, asin):
     from app.models.amazon_account import AccountType
-    from app.services.product_sku import catalog_sku
+    from app.services.product_sku import catalog_sku, historical_skus
     from app.services.catalog_service import _CURRENCY_BY_MARKETPLACE
     from app.services.seller_product_reports import current_seller_day, exact_seller_periods, seller_period_products
 
@@ -1306,20 +1306,29 @@ async def _product_performance_page(db, organization_id, start_date, end_date, a
         .subquery()
     )
 
-    sku = catalog_sku()
+    official = catalog_sku()
+    # Historical identifiers are account-specific and must never be shown against
+    # pooled sales from other advertisers.
+    historical = historical_skus(accounts_query) if len(accounts) == 1 else None
+    sku = func.coalesce(official, historical.c.sku) if historical is not None else official
     product_subq = (
         select(
             Product.asin.label("asin"),
             func.max(Product.title).label("title"),
             case((func.count(func.distinct(sku)) == 1, func.min(sku))).label("sku"),
+            func.bool_and(official.is_(None)).label("no_current_sku"),
             case((func.count(func.distinct(Product.current_bsr)) == 1, func.min(Product.current_bsr))).label("current_bsr"),
             func.max(Product.rating).label("rating"),
             func.max(Product.review_count).label("review_count"),
         )
         .where(Product.account_id.in_(accounts_query))
         .group_by(Product.asin)
-        .subquery()
     )
+    if historical is not None:
+        product_subq = product_subq.outerjoin(historical, and_(
+            historical.c.account_id == Product.account_id, historical.c.asin == Product.asin,
+        ))
+    product_subq = product_subq.subquery()
 
     # Latest price/Buy Box snapshot per ASIN (sellers only; vendors have none).
     price_ranked = (
@@ -1408,6 +1417,7 @@ async def _product_performance_page(db, organization_id, start_date, end_date, a
             sales_subq.c.estimated_revenue,
             product_subq.c.title,
             product_subq.c.sku,
+            product_subq.c.no_current_sku,
             product_subq.c.current_bsr,
             product_subq.c.rating,
             product_subq.c.review_count,
@@ -1494,6 +1504,7 @@ async def _product_performance_page(db, organization_id, start_date, end_date, a
             asin=row.asin,
             title=row.title,
             sku=row.sku,
+            historical_sku=bool(row.sku and row.no_current_sku),
             total_units=int(row.total_units or 0),
             total_revenue=Decimal(row.total_revenue or 0) if currency else None,
             total_orders=int(row.total_orders) if row.total_orders is not None else None,

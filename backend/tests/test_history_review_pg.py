@@ -54,6 +54,27 @@ async def scope():
         await engine.dispose()
 
 
+@pytest.mark.asyncio
+async def test_order_changes_exclude_late_cancellations_from_customer_hours(scope):
+    from app.services.data_extraction import DataExtractionService
+
+    db, seller, other = scope
+    stamp = datetime(2026, 11, 12, 12, tzinfo=timezone.utc)
+    rows = [Order(account_id=a.id, amazon_order_id=uuid4().hex, purchase_date=stamp, order_status="Pending",
+                  marketplace_id=seller.marketplace_id) for a in (seller, seller, other, seller)]
+    db.add_all(rows)
+    await db.flush()
+    def update_for(index, state, market=seller.marketplace_id):
+        return {"AmazonOrderId": rows[index].amazon_order_id, "MarketplaceId": market, "OrderStatus": state}
+    await DataExtractionService(db)._refresh_order_statuses(seller, [
+        update_for(0, "Canceled"), update_for(1, "Shipped", "another-market"), update_for(2, "Shipped"),
+        update_for(3, "Shipped"), update_for(3, "Canceled"),
+    ])
+    assert [row.order_status for row in rows] == ["Canceled", "Pending", "Pending", "Pending"]
+    hours = await order_hours(db, [seller], DAY, DAY)
+    assert hours[13].orders == 2 and hours[13].coverage == "partial"
+
+
 def export(account, source, values):
     out = io.StringIO()
     writer = csv.DictWriter(out, fieldnames=columns(source, account.account_type == AccountType.VENDOR))
@@ -262,6 +283,34 @@ async def test_vendor_product_sku_and_attribution_are_scoped_and_consistent(scop
     await db.flush()
     item, = (await page()).items
     assert item.sku == "VERIFIED" and item.ad_orders is None and item.roas == 4
+
+
+@pytest.mark.asyncio
+async def test_historical_sku_requires_one_unambiguous_identifier_in_the_same_account(scope):
+    from app.api.v1.analytics import _product_performance_page
+    from app.models.catalog_monitor import ListingContentVersion
+
+    db, seller, vendor = scope
+    identifiers = [
+        [" H-1 ", "H-1"], ["H-2", "H-3"], ["__DAILY_TOTAL__"], ["N/A"],
+        ["B0TEST0005"], ["B0OTHER111"], ["H-4"], ["H-4"], ["H-5"], ["H-6"], ["H-7"], [None],
+    ]
+    for i, series in enumerate(identifiers, 1):
+        asin = f"B0TEST{i:04d}"
+        db.add(Product(account_id=vendor.id, asin=asin, title="Example", sku="H-5" if i == 10 else None))
+        if i == 11:
+            db.add(ListingContentVersion(account_id=vendor.id, asin=asin, content_hash="live", content={"sku": "LIVE"}))
+        for days, sku in enumerate(series):
+            db.add(SalesData(account_id=vendor.id, asin=asin, date=DAY - timedelta(days=days), sku=sku,
+                             shipped_units=1, shipped_revenue=10, currency="EUR"))
+    db.add(SalesData(account_id=seller.id, date=DAY, asin="B0TEST0012", sku="H-1"))
+    await db.flush()
+    result = await _product_performance_page(db, vendor.organization_id, DAY, DAY, [vendor.id],
+                                             0, 20, "revenue", "desc", None, None)
+    assert result.total == len(identifiers)
+    assert {p.asin: (p.sku, p.historical_sku) for p in result.items if p.sku} == {
+        "B0TEST0001": ("H-1", True), "B0TEST0010": ("H-5", False), "B0TEST0011": ("LIVE", False),
+    }
 
 
 @pytest.mark.asyncio

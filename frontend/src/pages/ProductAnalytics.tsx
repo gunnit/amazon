@@ -194,7 +194,10 @@ export default function ProductAnalytics() {
             {t('analytics.productPage.back')}
           </Link>
           <h1 className="text-3xl font-bold tracking-tight">{productTitle}</h1>
-          <p className="font-mono text-sm text-muted-foreground">{asin}{kpiRow?.sku && ' · SKU ' + kpiRow.sku}</p>
+          <p className="font-mono text-sm text-muted-foreground">
+            {asin}{kpiRow?.sku && ' · SKU ' + kpiRow.sku}
+            {kpiRow?.historical_sku && ' · ' + t('analytics.perProduct.historicalSku')}
+          </p>
         </div>
         <FilterBar onReset={resetDashboard}>
           <DateRangeFilter />

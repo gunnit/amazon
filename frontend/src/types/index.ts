@@ -470,6 +470,7 @@ export interface PerProductPerformanceItem {
   asin: string
   title: string | null
   sku: string | null
+  historical_sku?: boolean
   total_units: number
   estimated_units?: number
   estimated_revenue?: number | string | null

@@ -745,8 +745,10 @@ class SPAPIClient:
         self,
         created_after: datetime,
         created_before: datetime,
+        *,
+        by_update: bool = False,
     ) -> List[Dict[str, Any]]:
-        """Fetch seller orders with pagination."""
+        """Page by purchase time or, separately, by the time an order changed."""
         if self.is_vendor:
             raise AmazonAPIError(
                 "Orders API is only available for seller accounts",
@@ -761,11 +763,12 @@ class SPAPIClient:
             if next_token:
                 response = api.get_orders(NextToken=next_token)
             else:
-                response = api.get_orders(
-                    CreatedAfter=self._format_datetime(created_after),
-                    CreatedBefore=self._format_datetime(created_before),
-                    MarketplaceIds=[self.marketplace.marketplace_id],
-                )
+                prefix = "LastUpdated" if by_update else "Created"
+                response = api.get_orders(**{
+                    prefix + "After": self._format_datetime(created_after),
+                    prefix + "Before": self._format_datetime(created_before),
+                    "MarketplaceIds": [self.marketplace.marketplace_id],
+                })
 
             payload = response.payload or {}
             orders = payload.get("Orders") or payload.get("orders") or []

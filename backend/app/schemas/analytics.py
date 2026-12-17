@@ -231,6 +231,7 @@ class ProductPerformance(BaseModel):
     asin: str
     title: Optional[str]
     sku: Optional[str]
+    historical_sku: bool = False
     total_units: int
     estimated_units: int = 0
     estimated_revenue: Decimal | None = None

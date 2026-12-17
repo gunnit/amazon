@@ -30,6 +30,26 @@ class FakeDb:
         return SimpleNamespace(rowcount=0)
 
 
+def test_seller_status_pages_use_update_time_without_creation_filters():
+    from app.core.amazon.sp_api_client import SPAPIClient
+
+    requests = []
+    def fetch(**params):
+        requests.append(params)
+        if len(requests) == 1:
+            return SimpleNamespace(payload={"Orders": [{"OrderStatus": "Shipped"}], "NextToken": "next"})
+        return SimpleNamespace(payload={"Orders": [{"OrderStatus": "Canceled"}]})
+    client = SPAPIClient({"refresh_token": "fixture"}, SimpleNamespace(marketplace_id="test"))
+    client._orders_api = lambda: SimpleNamespace(get_orders=fetch)
+    changes = client.fetch_orders(datetime(2026, 11, 1), datetime(2026, 11, 2), by_update=True)
+    assert [row["OrderStatus"] for row in changes] == ["Shipped", "Canceled"]
+    assert requests == [
+        {"MarketplaceIds": ["test"], "LastUpdatedAfter": "2026-11-01T00:00:00Z",
+         "LastUpdatedBefore": "2026-11-02T00:00:00Z"},
+        {"NextToken": "next"},
+    ]
+
+
 def _seller(**overrides):
     base = dict(
         id=uuid4(),
@@ -104,7 +124,7 @@ async def test_sync_orders_persists_through_shared_helper(monkeypatch):
     captured = {}
 
     fake_client = SimpleNamespace(
-        fetch_orders=lambda _after, _before: [{"AmazonOrderId": "171-1"}]
+        fetch_orders=lambda _after, _before, by_update=False: [] if by_update else [{"AmazonOrderId": "171-1"}]
     )
     monkeypatch.setattr(service, "_create_sp_api_client", lambda *_a, **_k: fake_client)
 
