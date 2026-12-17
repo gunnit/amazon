@@ -22,7 +22,10 @@ const Catalog = lazy(() => import('@/pages/Catalog'))
 const Recommendations = lazy(() => import('@/pages/Recommendations'))
 const Settings = lazy(() => import('@/pages/Settings'))
 const Advertising = lazy(() => import('@/pages/Advertising'))
-const AdsAutomation = lazy(() => import('@/pages/AdsAutomation'))
+// Gate the import as well as the route so default builds ship no review bundle.
+const AdsAutomation = import.meta.env.VITE_ADS_AUTOMATION_REVIEW === 'true'
+  ? lazy(() => import('@/pages/AdsAutomation'))
+  : null
 const CampaignDetails = lazy(() => import('@/pages/CampaignDetails'))
 const Alerts = lazy(() => import('@/pages/Alerts'))
 const Accounts = lazy(() => import('@/pages/Accounts'))
@@ -111,7 +114,7 @@ function App() {
             <Route path="analytics" element={<LegacyPerformanceLink />} />
             <Route path="analytics/product/:asin" element={<ProductAnalytics />} />
             <Route path="advertising" element={<Advertising />} />
-            {import.meta.env.VITE_ADS_AUTOMATION_REVIEW === 'true' && (
+            {AdsAutomation && (
               <Route path="ads-automation" element={<AdsAutomation />} />
             )}
             <Route path="advertising/campaigns/:accountId/:campaignId" element={<CampaignDetails />} />
