@@ -499,7 +499,6 @@ function PanoramicaTab({
   const hasHourlySeller = hasSeller && ordersByHour?.some(row => row.orders != null)
   const hasHourlyVendor = hasVendor && ordersByHour?.some(row => row.vendor_purchase_orders != null)
   const hourlyAvailable = hourlyCoverage !== 'none' && (hasHourlySeller || hasHourlyVendor)
-    && (hourlyCoverage === 'full' || ordersByHour?.some(row => (row.orders ?? 0) > 0 || (row.vendor_purchase_orders ?? 0) > 0))
   const timezone = ordersByHour?.[0]?.timezone
 
   const { data: kpis, isLoading: kpisLoading } = useQuery({
@@ -1080,7 +1079,7 @@ function PanoramicaTab({
         <CardHeader>
           <CardTitle>{t('analytics.ordersByHour')}</CardTitle>
           <CardDescription>
-            {t('analytics.ordersByHourDesc')}{timezone && !vendorOnly && ' · ' + (timezone === 'marketplace' ? t('analytics.hourly.marketplace') : timezone)}
+            {t('analytics.ordersByHourDesc')}{timezone && hourlyAvailable && ' · ' + (timezone === 'marketplace' ? t('analytics.hourly.marketplace') : timezone)}
           </CardDescription>
         </CardHeader>
         <CardContent>
@@ -1088,6 +1087,7 @@ function PanoramicaTab({
             : hourlyAvailable ? (
             <div className="space-y-2">
               {hourlyCoverage !== 'full' && <p className="text-sm text-muted-foreground">{t('analytics.hourly.partial')}</p>}
+              {isMixed && !hasHourlySeller && <p className="text-sm text-muted-foreground">{t('analytics.hourly.sellerUnavailable')}</p>}
               {isMixed && !hasHourlyVendor && <p className="text-sm text-muted-foreground">{t('analytics.hourly.vendorUnavailable')}</p>}
               {hasHourlyVendor && <p className="text-sm text-muted-foreground">{t('analytics.hourly.vendorNote')}</p>}
               <div className="h-[300px]">
@@ -1334,9 +1334,14 @@ function PanoramicaTab({
                                     </p>
                                   ) : product.acos != null ? (
                                     <p className="text-xs text-muted-foreground mt-0.5">
-                                      ACoS {product.acos.toFixed(1)}%
+                                      ACoS {formatDecimal(Number(product.acos), 1)}%
                                     </p>
                                   ) : null}
+                                  {product.roas != null && product.ad_sales != null && (
+                                    <p className="text-xs text-muted-foreground mt-0.5">
+                                      ROAS {formatDecimal(Number(product.roas))}×
+                                    </p>
+                                  )}
                                 </div>
                               ) : (
                                 <span className="text-muted-foreground">-</span>
@@ -1793,11 +1798,12 @@ function AdsVsOrganicTab({
   })
 
   const { data: advertisingData, isLoading: advertisingLoading, isError: advertisingError } = useQuery<AdvertisingInsights>({
-    queryKey: ['advertising-insights', dateRange, trendAccountIds],
+    queryKey: ['advertising-insights', dateRange, trendAccountIds, selectedAsin],
     queryFn: () => analyticsApi.getAdvertisingInsights({
       start_date: dateRange.start,
       end_date: dateRange.end,
       account_ids: trendAccountIds.length > 0 ? trendAccountIds : undefined,
+      asin: selectedAsin === ALL_ASINS_VALUE ? undefined : selectedAsin,
     }),
     enabled: active,
   })
@@ -1878,7 +1884,7 @@ function AdsVsOrganicTab({
 
   return (
     <div className="space-y-6">
-      {campaignTotals.some(row => row.sales == null) &&
+      {campaignTotals.some(row => row.sales == null || row.orders == null) &&
         <Alert><AlertDescription>{t('analytics.incompleteAttribution')}</AlertDescription></Alert>}
       {showNoAdsBanner && !hasAdsReports && !adsDataFrom && !advertisingData?.campaigns?.length && (
         <Alert variant="warning">
@@ -2074,7 +2080,7 @@ function AdsVsOrganicTab({
       <Card id="campaigns" className="scroll-mt-20">
         <CardHeader>
           <CardTitle>{t('reports.advertisingPerformance')}</CardTitle>
-          <CardDescription>{t('reports.ppcMetrics')}</CardDescription>
+          <CardDescription>{t(selectedAsin === ALL_ASINS_VALUE ? 'reports.ppcMetrics' : 'campaign.asinScope')}</CardDescription>
         </CardHeader>
         <CardContent>
           {advertisingLoading ? (
@@ -2094,7 +2100,8 @@ function AdsVsOrganicTab({
                     <tr className="border-b">
                       <th className="text-left py-3 px-4 font-medium">{t('reports.campaign')}</th>
                       <th className="text-right py-3 px-4 font-medium">{t('reports.spend')}</th>
-                      <th className="text-right py-3 px-4 font-medium">{t('analytics.advertisingSales')}</th>
+                      <th className="text-right py-3 px-4 font-medium">{t('campaign.sales')}</th>
+                      <th className="text-right py-3 px-4 font-medium">{t('campaign.orders')}</th>
                       <th className="text-right py-3 px-4 font-medium">{t('reports.impressions')}</th>
                       <th className="text-right py-3 px-4 font-medium">{t('reports.clicks')}</th>
                       <th className="text-right py-3 px-4 font-medium">{t('reports.ctr')}</th>
@@ -2110,6 +2117,7 @@ function AdsVsOrganicTab({
                         </td>
                         <td className="py-3 px-4 text-right">{formatCurrency(Number(campaign.spend), campaign.currency)}</td>
                         <td className="py-3 px-4 text-right">{campaign.sales == null ? '—' : formatCurrency(Number(campaign.sales), campaign.currency)}</td>
+                        <td className="py-3 px-4 text-right">{campaign.orders == null ? '—' : formatNumber(campaign.orders)}</td>
                         <td className="py-3 px-4 text-right">{formatNumber(campaign.impressions)}</td>
                         <td className="py-3 px-4 text-right">{formatNumber(campaign.clicks)}</td>
                         <td className="py-3 px-4 text-right">

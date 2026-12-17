@@ -110,7 +110,7 @@ export default function ProductAnalytics() {
     enabled: !!asin,
   })
 
-  const trendProduct = trendsData?.products?.[0] ?? null
+  const trendProduct = trendsData?.products?.find(item => item.asin === asin.trim().toUpperCase()) ?? null
   const trendWindowDays = trendsData?.comparison_window_days ?? 0
 
   const { data: insightsData, isFetching: insightsFetching } = useQuery({
@@ -157,14 +157,14 @@ export default function ProductAnalytics() {
 
   const currency = adsData?.currency
   const formatAmount = (value: number) => currency ? formatCurrency(value, currency) : '—'
-  const kpiRow = kpiData?.items.find((item) => item.asin === asin) ?? kpiData?.items[0] ?? null
+  const kpiRow = kpiData?.items.find(item => item.asin === asin.trim().toUpperCase()) ?? null
   const productTitle = kpiRow?.title ?? trendProduct?.title ?? asin
   const formatRetailAmount = (value: string | number | null | undefined) =>
     value != null && kpiData?.currency ? formatCurrency(Number(value), kpiData.currency) : '—'
   const avgPrice = kpiRow?.avg_price
 
   const retailReported = adsData?.retail_coverage === 'full' || adsData?.retail_coverage === 'partial'
-  const fullSplit = adsData?.ads_coverage === 'full' && adsData?.retail_coverage === 'full' && !!currency && (adsData.currencies?.length ?? 0) <= 1
+  const fullSplit = adsData?.granularity !== 'mixed' && adsData?.ads_coverage === 'full' && adsData?.retail_coverage === 'full' && !!currency && (adsData.currencies?.length ?? 0) <= 1
   const revenueChartData = (adsData?.time_series || []).map((point) => ({
     ...point,
     displayDate: formatPeriodLabel(point.date.slice(0, 10), adsData?.group_by ?? 'day', language),
@@ -194,7 +194,7 @@ export default function ProductAnalytics() {
             {t('analytics.productPage.back')}
           </Link>
           <h1 className="text-3xl font-bold tracking-tight">{productTitle}</h1>
-          <p className="font-mono text-sm text-muted-foreground">{asin}</p>
+          <p className="font-mono text-sm text-muted-foreground">{asin}{kpiRow?.sku && ' · SKU ' + kpiRow.sku}</p>
         </div>
         <FilterBar onReset={resetDashboard}>
           <DateRangeFilter />
@@ -226,6 +226,8 @@ export default function ProductAnalytics() {
               <CardTitle>{t('analytics.performanceSummary')}</CardTitle>
               <CardDescription>{t('common.selectedPeriod')}</CardDescription>
               <SellerReportCoverage data={kpiData} />
+              {kpiData?.vendor_only && !kpiRow.sku && <p className="text-xs text-muted-foreground">{t('analytics.perProduct.vendorSku')}</p>}
+              {(kpiRow.ad_sales == null || kpiRow.ad_orders == null) && <p className="text-xs text-muted-foreground">{t('analytics.incompleteAttribution')}</p>}
               {kpiData?.ads_coverage === 'partial' && <p className="text-sm text-muted-foreground">{t('analytics.adsCoverage.partial')}</p>}
               {Boolean(kpiData?.reported_seller_days || kpiData?.exact_seller_accounts) && Boolean(kpiRow.estimated_units) &&
                 <p className="text-xs text-muted-foreground">{t('analytics.perProduct.productEstimate', {
@@ -250,6 +252,7 @@ export default function ProductAnalytics() {
                   value={formatRetailAmount(kpiRow.ad_spend)}
                 />
                 <KpiCell label={t('campaign.sales')} value={formatRetailAmount(kpiRow.ad_sales)} />
+                <KpiCell label={t('campaign.orders')} value={kpiRow.ad_orders == null ? '—' : formatNumber(kpiRow.ad_orders)} />
                 <KpiCell label="ACoS" value={kpiRow.ad_spend != null && kpiRow.ad_sales != null && kpiRow.ad_sales > 0 && kpiRow.acos != null ? `${formatDecimal(Number(kpiRow.acos), 1)}%` : '—'} />
                 <KpiCell label="ROAS" value={kpiRow.ad_spend != null && kpiRow.ad_spend > 0 && kpiRow.ad_sales != null && kpiRow.roas != null ? formatDecimal(Number(kpiRow.roas)) + '×' : '—'} />
               </div>

@@ -16,14 +16,17 @@ after commit, mirroring the brand-analysis notification pattern.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import select, update
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import defer
 
 from app.config import settings
 from app.models.amazon_account import AmazonAccount
@@ -31,6 +34,8 @@ from app.models.brand_intelligence import (
     STATUS_COMPLETED,
     STATUS_FAILED,
     STATUS_GENERATING,
+    STATUS_PENDING,
+    RUNNING_STATUSES,
     BrandIntelligenceReport,
     BrandIntelligenceSchedule,
 )
@@ -134,6 +139,11 @@ class BrandIntelligenceService:
     ) -> List[BrandIntelligenceReport]:
         result = await self.db.execute(
             select(BrandIntelligenceReport)
+            .options(
+                defer(BrandIntelligenceReport.snapshot),
+                defer(BrandIntelligenceReport.diff),
+                defer(BrandIntelligenceReport.intelligence),
+            )
             .where(
                 BrandIntelligenceReport.organization_id == organization_id,
                 BrandIntelligenceReport.account_id == account_id,
@@ -147,7 +157,9 @@ class BrandIntelligenceService:
         self, organization_id: UUID, report_id: UUID
     ) -> Optional[BrandIntelligenceReport]:
         result = await self.db.execute(
-            select(BrandIntelligenceReport).where(
+            select(BrandIntelligenceReport)
+            .options(defer(BrandIntelligenceReport.snapshot), defer(BrandIntelligenceReport.diff))
+            .where(
                 BrandIntelligenceReport.id == report_id,
                 BrandIntelligenceReport.organization_id == organization_id,
             )
@@ -159,6 +171,7 @@ class BrandIntelligenceService:
     ) -> Optional[BrandIntelligenceReport]:
         result = await self.db.execute(
             select(BrandIntelligenceReport)
+            .options(defer(BrandIntelligenceReport.snapshot), defer(BrandIntelligenceReport.diff))
             .where(
                 BrandIntelligenceReport.organization_id == organization_id,
                 BrandIntelligenceReport.account_id == account_id,
@@ -187,23 +200,9 @@ class BrandIntelligenceService:
         previous_end = period_start - timedelta(days=1)
         previous_start = previous_end - timedelta(days=window_days - 1)
 
-        existing = await self.db.execute(
-            select(BrandIntelligenceReport).where(
-                BrandIntelligenceReport.account_id == account.id,
-                BrandIntelligenceReport.period_start == period_start,
-                BrandIntelligenceReport.period_end == period_end,
-            )
-        )
-        report = existing.scalars().first()
-        if report is not None:
-            report.status = "pending"
-            report.error_message = None
-            report.generated_by = generated_by
-            report.heartbeat_at = utcnow()
-            await self.db.flush()
-            return report
-
-        report = BrandIntelligenceReport(
+        # A retry can arrive while a manual or scheduled run is still in
+        # flight. Let Postgres arbitrate concurrent first inserts for a week.
+        statement = insert(BrandIntelligenceReport).values(
             organization_id=organization_id,
             account_id=account.id,
             brand_label=account.account_name or "Brand",
@@ -213,11 +212,28 @@ class BrandIntelligenceService:
             previous_end=previous_end,
             window_days=window_days,
             week_label=week_label_for(period_start, period_end),
-            status="pending",
+            status=STATUS_PENDING,
             generated_by=generated_by,
             heartbeat_at=utcnow(),
-        )
-        self.db.add(report)
+        ).on_conflict_do_nothing(constraint="uq_bir_account_period").returning(BrandIntelligenceReport)
+        report = (await self.db.execute(statement)).scalar_one_or_none()
+        if report is not None:
+            return report
+
+        report = (await self.db.execute(
+            select(BrandIntelligenceReport).where(
+                BrandIntelligenceReport.organization_id == organization_id,
+                BrandIntelligenceReport.account_id == account.id,
+                BrandIntelligenceReport.period_start == period_start,
+                BrandIntelligenceReport.period_end == period_end,
+            ).with_for_update()
+        )).scalar_one()
+        if report.status in RUNNING_STATUSES:
+            return report
+        report.status = STATUS_PENDING
+        report.error_message = None
+        report.generated_by = generated_by
+        report.heartbeat_at = utcnow()
         await self.db.flush()
         return report
 
@@ -716,7 +732,7 @@ def _llm_sections(brand_label: str, diff: Dict[str, Any], api_key: str) -> Optio
     try:
         import anthropic
 
-        client = anthropic.Anthropic(api_key=api_key)
+        client = anthropic.Anthropic(api_key=api_key, timeout=60, max_retries=0)
         section_list = "\n".join(f'  - "{k}": {t}' for k, t in SECTION_DEFS)
         prompt = f"""You are an Amazon brand strategy analyst writing a weekly brand-intelligence briefing for "{brand_label}".
 
@@ -748,8 +764,8 @@ Each item: {{"title": str, "detail": str, "source": str, "confidence": "high"|"m
             text = "\n".join(lines)
         parsed = json.loads(text)
         return _validate_sections(parsed.get("sections"))
-    except Exception:
-        logger.exception("Brand intelligence LLM generation failed; using fallback")
+    except Exception as exc:
+        logger.warning("Brand Intelligence using fallback (%s)", type(exc).__name__)
         return None
 
 
@@ -828,12 +844,14 @@ def report_to_summary(report: BrandIntelligenceReport) -> Dict[str, Any]:
         "period_end": report.period_end,
         "week_label": report.week_label,
         "status": report.status,
-        "generated_at": report.generated_at,
+        "generated_at": report.generated_at if report.status == STATUS_COMPLETED else None,
     }
 
 
 def report_to_detail(report: BrandIntelligenceReport) -> Dict[str, Any]:
-    intelligence = report.intelligence or {}
+    # A refresh reuses the same row. Its old output is not the new result.
+    completed = report.status == STATUS_COMPLETED
+    intelligence = (report.intelligence or {}) if completed else {}
     exec_summary = intelligence.get("exec_summary") or {"headline": "", "kpis": []}
     sections = intelligence.get("sections") or []
     return {
@@ -849,9 +867,9 @@ def report_to_detail(report: BrandIntelligenceReport) -> Dict[str, Any]:
             "window_days": report.window_days,
         },
         "status": report.status,
-        "generated_at": report.generated_at,
-        "model": report.model,
-        "coverage_note": report.coverage_note or intelligence.get("coverage_note"),
+        "generated_at": report.generated_at if completed else None,
+        "model": report.model if completed else None,
+        "coverage_note": (report.coverage_note or intelligence.get("coverage_note")) if completed else None,
         "exec_summary": exec_summary,
         "sections": sections,
     }
@@ -861,67 +879,94 @@ def report_to_detail(report: BrandIntelligenceReport) -> Dict[str, Any]:
 # Worker entry: run the full pipeline for one persisted report row
 # --------------------------------------------------------------------------
 def process_brand_intelligence_report_job(report_id: str) -> None:
-    """Synchronous Celery entry point — runs the async pipeline via run_async."""
-    from workers.tasks.scheduled_reports import run_async
+    """Use a private worker loop and engine for both local and Celery runs.
 
-    return run_async(lambda: _process_report(report_id))
-
-
-async def _process_report(report_id: str) -> None:
+    The Celery run_async helper replaces the process-wide session factory,
+    disrupting concurrent requests when called from the web server's threads.
+    """
     from app.db import session as db_session
 
-    async with db_session.AsyncSessionLocal() as db:
-        report = await db.get(BrandIntelligenceReport, UUID(report_id))
-        if report is None:
-            logger.warning("Brand intelligence report %s vanished before processing", report_id)
-            return
+    async def run():
+        engine = db_session._build_engine(use_null_pool=True)
+        try:
+            await _process_report(UUID(report_id), db_session._build_session_factory(engine))
+        finally:
+            await engine.dispose()
 
-        report.status = STATUS_GENERATING
-        report.heartbeat_at = utcnow()
+    asyncio.run(run())
+
+
+async def _process_report(report_id: UUID, session_factory) -> None:
+    async with session_factory() as db:
+        # A broker retry, two clicks or an overlapping scheduler tick may
+        # dispatch the same ID. Only the worker claiming pending can proceed.
+        row = BrandIntelligenceReport
+        claimed_at = utcnow()
+        report = (await db.execute(
+            update(row).where(row.id == report_id, row.status == STATUS_PENDING)
+            .values(status=STATUS_GENERATING, heartbeat_at=claimed_at)
+            .returning(
+                row.organization_id, row.account_id, row.brand_label, row.period_start,
+                row.period_end, row.previous_start, row.previous_end,
+            )
+        )).one_or_none()
+        if report is None:
+            return
         await db.commit()
 
         organization_id = report.organization_id
         account_id = report.account_id
         brand_label = report.brand_label
+        # A late response cannot overwrite a stalled run or its replacement.
+        finish = update(row).where(
+            row.id == report_id, row.status == STATUS_GENERATING, row.heartbeat_at == claimed_at,
+        )
         try:
+            account = await BrandIntelligenceService(db).resolve_account(organization_id, account_id)
+            if account is None:
+                raise ValueError("Brand Intelligence account no longer available")
             analytics = AnalyticsService(db)
-            account_ids = [account_id] if account_id else []
             snapshot = await aggregate_snapshot(
                 analytics,
-                account_ids,
+                [account_id],
                 period_start=report.period_start,
                 period_end=report.period_end,
                 previous_start=report.previous_start,
                 previous_end=report.previous_end,
             )
+            # Release the database connection before the network call.
+            await db.commit()
             diff = diff_snapshot(snapshot)
             intelligence, model = generate_intelligence(
                 brand_label, diff, api_key=settings.ANTHROPIC_API_KEY
             )
 
-            report.snapshot = snapshot
-            report.diff = diff
-            report.intelligence = intelligence
-            report.coverage_note = intelligence.get("coverage_note")
-            report.model = model
-            report.status = STATUS_COMPLETED
-            report.generated_at = utcnow()
-            report.heartbeat_at = utcnow()
+            result = await db.execute(finish.values(
+                snapshot=snapshot, diff=diff, intelligence=intelligence,
+                coverage_note=intelligence.get("coverage_note"), model=model,
+                status=STATUS_COMPLETED, generated_at=utcnow(), heartbeat_at=utcnow(),
+            ))
             await db.commit()
-        except Exception:
-            logger.exception("Brand intelligence pipeline failed for %s", report_id)
-            report.status = STATUS_FAILED
-            report.error_message = "Generation failed before completion"
-            report.heartbeat_at = utcnow()
+            if not result.rowcount:
+                return
+        except Exception as exc:
+            logger.warning("Brand Intelligence pipeline failed for %s (%s)", report_id, type(exc).__name__)
+            await db.rollback()
+            await db.execute(finish.values(
+                status=STATUS_FAILED, error_message="Generation failed before completion",
+                heartbeat_at=utcnow(),
+            ))
             await db.commit()
             return
 
     # Emit the completion alert on a fresh session, after the job's own commit,
     # mirroring the brand-analysis notification pattern.
+    if not settings.ENABLE_WEEKLY_BRAND_INTELLIGENCE:
+        return
     try:
-        await _emit_ready_alert(organization_id, account_id, brand_label, report.id)
+        await _emit_ready_alert(organization_id, account_id, brand_label, report_id, session_factory)
     except Exception as exc:  # best-effort; never fail the job on notification
-        logger.warning("Brand intelligence notification emit failed for %s: %s", organization_id, exc)
+        logger.warning("Brand Intelligence alert failed for %s (%s)", report_id, type(exc).__name__)
 
 
 async def _ensure_alert_rule(db: AsyncSession, organization_id: UUID, alert_type: str):
@@ -954,9 +999,8 @@ async def _ensure_alert_rule(db: AsyncSession, organization_id: UUID, alert_type
 
 
 async def _emit_ready_alert(
-    organization_id: UUID, account_id: Optional[UUID], brand_label: str, report_id: UUID
+    organization_id: UUID, account_id: Optional[UUID], brand_label: str, report_id: UUID, session_factory
 ) -> None:
-    from app.db import session as db_session
     from app.models.alert import Alert
 
     alert_type = BRAND_INTELLIGENCE_READY_ALERT_TYPE
@@ -964,7 +1008,7 @@ async def _emit_ready_alert(
     message = f"Il report settimanale di Brand Intelligence per {brand_label} è pronto."
     now = datetime.utcnow()
 
-    async with db_session.AsyncSessionLocal() as ndb:
+    async with session_factory() as ndb:
         rule = await _ensure_alert_rule(ndb, organization_id, alert_type)
         existing = await ndb.execute(
             select(Alert).where(Alert.rule_id == rule.id, Alert.dedup_key == dedup_key)
@@ -998,6 +1042,8 @@ def run_brand_intelligence_scan() -> None:
     and runs the pipeline inline (one at a time — the 512MB web instance should
     not run several report pipelines concurrently).
     """
+    if not settings.ENABLE_WEEKLY_BRAND_INTELLIGENCE:
+        return
     from app.models.brand_intelligence import BrandIntelligenceSchedule
     from app.services.alert_check_service import _run_with_private_engine
 

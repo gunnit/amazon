@@ -82,7 +82,7 @@ export function PerProductPerformanceTable({ dateRange, accountIds, enabled }: P
   const showRating = items.some((item) => item.rating != null)
   const showBuyBox = items.some((item) => item.buy_box_owned != null)
   const showMargin = items.some((item) => item.net_margin_pct != null || item.estimated_fees != null)
-  const columnCount = 9 + [showOrders, showBsr, showRating, showBuyBox, showMargin].filter(Boolean).length
+  const columnCount = 10 + [showOrders, showBsr, showRating, showBuyBox, showMargin].filter(Boolean).length
   const page = Math.floor(offset / limit) + 1
   const lastPage = total === 0 ? 1 : Math.ceil(total / limit)
 
@@ -121,7 +121,9 @@ export function PerProductPerformanceTable({ dateRange, accountIds, enabled }: P
         </details>
         <SellerReportCoverage data={query.data} />
         {query.data?.ads_coverage === 'partial' && <p className="text-sm text-muted-foreground">{t('analytics.adsCoverage.partial')}</p>}
-        {items.some(item => item.ad_sales == null || item.ad_spend == null) &&
+        {query.data?.vendor_only && items.some(item => !item.sku) &&
+          <p className="text-xs text-muted-foreground">{t('analytics.perProduct.vendorSku')}</p>}
+        {items.some(item => item.ad_sales == null || item.ad_spend == null || item.ad_orders == null) &&
           <p className="text-xs text-muted-foreground">{t('analytics.incompleteAttribution')}</p>}
         {items.length > 0 && !currency && (
           <p className="text-xs text-muted-foreground">{t('comparison.unavailable.mixed_currency')}</p>
@@ -217,6 +219,7 @@ export function PerProductPerformanceTable({ dateRange, accountIds, enabled }: P
                   {sortIcon('ad_spend')}
                 </TableHead>
                 <TableHead className="text-right">{t('campaign.sales')}</TableHead>
+                <TableHead className="text-right">{t('campaign.orders')}</TableHead>
                 <TableHead
                   className="text-right cursor-pointer select-none"
                   onClick={() => toggleSort('acos')}
@@ -299,6 +302,9 @@ export function PerProductPerformanceTable({ dateRange, accountIds, enabled }: P
                   </TableCell>
                   <TableCell className="text-right tabular-nums">
                     {money(item.ad_sales)}
+                  </TableCell>
+                  <TableCell className="text-right tabular-nums">
+                    {item.ad_orders?.toLocaleString() ?? '—'}
                   </TableCell>
                   <TableCell className="text-right tabular-nums">
                     {item.ad_spend != null && item.ad_sales != null && item.ad_sales > 0 && item.acos != null

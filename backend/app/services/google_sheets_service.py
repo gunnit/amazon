@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import threading
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Optional
@@ -20,6 +19,7 @@ from app.core.security import decrypt_value, encrypt_value
 from app.models.advertising import AdvertisingCampaign, AdvertisingMetrics
 from app.models.amazon_account import AccountType, AmazonAccount
 from app.services.inventory_metrics import inventory_quantity, latest_inventory_dates
+from app.services.job_dispatch import dispatch_job
 from app.models.forecast import Forecast
 from app.models.google_sheets import (
     GoogleSheetsConnection,
@@ -1413,14 +1413,12 @@ def _trend_from_change(change: Optional[float]) -> str:
 
 def enqueue_google_sheets_run_processing(run_id: str) -> None:
     """Queue background execution for a Google Sheets sync run."""
-    from workers.tasks.google_sheets import process_google_sheets_sync_task
+    def publish(job_id):
+        from workers.tasks.google_sheets import process_google_sheets_sync_task
 
-    try:
-        process_google_sheets_sync_task.delay(run_id)
-    except Exception:
-        logger.exception("Failed to enqueue Google Sheets run %s; using in-process thread fallback", run_id)
-        thread = threading.Thread(target=process_google_sheets_sync_job, args=(run_id,), daemon=True)
-        thread.start()
+        process_google_sheets_sync_task.delay(job_id)
+
+    dispatch_job(run_id, publish, process_google_sheets_sync_job)
 
 
 def process_google_sheets_sync_job(run_id: str) -> None:

@@ -35,6 +35,10 @@ def process_brand_intelligence_report(self, report_id: str):
 @celery_app.task
 def scan_brand_intelligence_due():
     """Find enabled weekly schedules that are due and enqueue a report run."""
+    from app.config import settings
+
+    if not settings.ENABLE_WEEKLY_BRAND_INTELLIGENCE:
+        return {"queued": 0, "paused": True}
     from app.models.brand_intelligence import BrandIntelligenceSchedule
     from app.services.brand_intelligence_service import (
         BrandIntelligenceService,

@@ -6,29 +6,32 @@ client polls GET /reports/{id} until status reaches a terminal value.
 """
 from __future__ import annotations
 
-import logging
-from datetime import datetime
+import asyncio
 from typing import List
 from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Query, status
 
 from app.api.deps import CurrentOrganization, CurrentUser, DbSession
+from app.config import settings
+from app.models.brand_intelligence import STATUS_PENDING
 from app.schemas.brand_intelligence import (
     GenerateRequest,
     GenerateResponse,
     ReportDetail,
     ReportSummary,
     ScheduleConfig,
+    ScheduleStatus,
 )
 from app.services.brand_intelligence_service import (
     BrandIntelligenceService,
+    process_brand_intelligence_report_job,
     report_to_detail,
     report_to_summary,
     resolve_week_period,
 )
+from app.services.job_dispatch import dispatch_job
 
-logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
@@ -101,11 +104,14 @@ async def generate_report(
     )
     await db.commit()
 
-    _enqueue(str(report.id))
-    return GenerateResponse(id=report.id, status="pending")
+    if report.status == STATUS_PENDING:
+        # A configured broker can still stall during connection or publish.
+        # Keep that work off the loop that serves polling and health probes.
+        await asyncio.to_thread(_enqueue, str(report.id))
+    return GenerateResponse(id=report.id, status=report.status)
 
 
-@router.get("/schedule", response_model=ScheduleConfig)
+@router.get("/schedule", response_model=ScheduleStatus)
 async def get_schedule(
     current_user: CurrentUser,
     organization: CurrentOrganization,
@@ -117,17 +123,16 @@ async def get_schedule(
     if account is None:
         raise HTTPException(status_code=404, detail="Account not found")
     schedule = await service.get_schedule(organization.id, account_id)
-    if schedule is None:
-        return ScheduleConfig(account_id=account_id, is_enabled=False, day_of_week=0, timezone="UTC")
-    return ScheduleConfig(
+    return ScheduleStatus(
         account_id=account_id,
-        is_enabled=schedule.is_enabled,
-        day_of_week=schedule.day_of_week,
-        timezone=schedule.timezone,
+        is_enabled=schedule.is_enabled if schedule else False,
+        day_of_week=schedule.day_of_week if schedule else 0,
+        timezone=schedule.timezone if schedule else "UTC",
+        is_paused=not settings.ENABLE_WEEKLY_BRAND_INTELLIGENCE,
     )
 
 
-@router.put("/schedule", response_model=ScheduleConfig)
+@router.put("/schedule", response_model=ScheduleStatus)
 async def update_schedule(
     payload: ScheduleConfig,
     current_user: CurrentUser,
@@ -140,6 +145,8 @@ async def update_schedule(
     account = await service.resolve_account(organization.id, payload.account_id)
     if account is None:
         raise HTTPException(status_code=404, detail="Account not found")
+    if payload.is_enabled and not settings.ENABLE_WEEKLY_BRAND_INTELLIGENCE:
+        raise HTTPException(status_code=409, detail="Weekly Brand Intelligence is paused")
     schedule = await service.upsert_schedule(
         organization.id,
         payload.account_id,
@@ -148,31 +155,19 @@ async def update_schedule(
         timezone_name=payload.timezone,
     )
     await db.commit()
-    return ScheduleConfig(
+    return ScheduleStatus(
         account_id=payload.account_id,
         is_enabled=schedule.is_enabled,
         day_of_week=schedule.day_of_week,
         timezone=schedule.timezone,
+        is_paused=not settings.ENABLE_WEEKLY_BRAND_INTELLIGENCE,
     )
 
 
 def _enqueue(report_id: str) -> None:
-    """Enqueue the pipeline on Celery; fall back to an in-process thread if the
-    broker is unreachable (mirrors Brand Analysis)."""
-    from workers.tasks.brand_intelligence import process_brand_intelligence_report
+    def publish(job_id):
+        from workers.tasks.brand_intelligence import process_brand_intelligence_report
 
-    try:
-        process_brand_intelligence_report.delay(report_id)
-    except Exception:
-        logger.exception(
-            "Failed to enqueue brand intelligence %s on Celery; falling back to in-process thread",
-            report_id,
-        )
-        import threading
+        process_brand_intelligence_report.delay(job_id)
 
-        from app.services.brand_intelligence_service import process_brand_intelligence_report_job
-
-        thread = threading.Thread(
-            target=process_brand_intelligence_report_job, args=(report_id,), daemon=True
-        )
-        thread.start()
+    dispatch_job(report_id, publish, process_brand_intelligence_report_job)

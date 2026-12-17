@@ -106,6 +106,30 @@ async def test_archive_reconciles_and_preserves_existing_totals(scope):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("label", ["Sponsored Products", "sponsored-products", "sponsored_products", "SP"])
+async def test_archive_preserves_existing_campaign_rows_across_format_aliases(scope, label):
+    from app.models.advertising import AdvertisingCampaign, AdvertisingMetrics
+
+    db, seller, _ = scope
+    campaign = AdvertisingCampaign(account_id=seller.id, campaign_id="987", campaign_type=label, state="enabled")
+    db.add(campaign)
+    await db.flush()
+    db.add(AdvertisingMetrics(campaign_id=campaign.id, date=DAY, impressions=100, clicks=3, cost=2,
+                              attributed_sales_7d=8, attributed_units_ordered_7d=1, attributed_orders=1))
+    await db.flush()
+    scope_fields = dict(date=DAY, currency="EUR", profile_id="1234", window="7d")
+    empty = dict(scope_fields, campaign_id="__EMPTY_REPORT__")
+    with pytest.raises(ValueError, match="existing advertising keys missing"):
+        await apply(db, seller, "sp_campaigns", [empty])
+    assert not await db.scalar(select(Receipt).where(Receipt.account_id == seller.id))
+    row = dict(scope_fields, campaign_id="987", campaign_name="SP IT", impressions=100,
+               clicks=3, cost=2, sales=8, units=1, orders=1)
+    assert (await apply(db, seller, "sp_campaigns", [row]))["applied"]
+    assert await db.scalar(select(func.count()).select_from(AdvertisingMetrics).where(
+        AdvertisingMetrics.campaign_id == campaign.id)) == 1
+
+
+@pytest.mark.asyncio
 async def test_italy_november_14_day_detail_and_targeted_repair(scope):
     db, _, vendor = scope
     row = dict(date=DAY, currency="EUR", profile_id="1234", campaign_id="987", campaign_name="SP IT test",
@@ -193,6 +217,82 @@ async def test_partial_overlap_ratios(scope):
     summary = response.comparable_summary
     assert [getattr(summary, k).value for k in ("ad_share_pct", "organic_share_pct", "tacos", "acos", "roas")] == [30, 70, 6, 20, 5]
     assert summary.total_sales.value == 1000 and response.summary.total_sales.value == 2000
+
+
+@pytest.mark.asyncio
+async def test_vendor_product_sku_and_attribution_are_scoped_and_consistent(scope):
+    from app.api.v1.analytics import _product_performance_page, get_advertising_insights
+    from app.models.catalog_monitor import ListingContentVersion
+
+    db, seller, vendor = scope
+    stamp = datetime(2026, 11, 12, tzinfo=timezone.utc)
+    product = Product(account_id=vendor.id, asin=ASIN, title="Vendor item")
+    db.add_all([product, SalesData(account_id=vendor.id, date=DAY, asin=ASIN, currency="EUR",
+                                  shipped_revenue=100, shipped_units=5)])
+    for account, sku, days in [(seller, "OTHER", 3), (vendor, "OLD", 1), (vendor, "MT-42", 2)]:
+        db.add(ListingContentVersion(account_id=account.id, asin=ASIN, content_hash=sku,
+                                     content={"sku": sku}, last_seen_at=stamp + timedelta(days=days)))
+    await db.flush()
+    row = dict(date=DAY, currency="EUR", profile_id="1234", campaign_id="987", campaign_name="SP IT",
+               window="14d", impressions=250, clicks=35, cost=10, sales=40, units=5, orders=3,
+               sales7d=15, units7d=2, orders7d=1, asin=ASIN)
+    await apply(db, vendor, "sp_advertised_product", [row, dict(row, asin="B0TEST0002", cost=20, sales=90)])
+    org = await db.get(Organization, vendor.organization_id)
+    ads = await get_advertising_insights(None, org, db, DAY, DAY, [vendor.id], ASIN.lower())
+    assert (ads.total_spend, ads.total_sales, ads.total_orders, ads.overall_roas) == (10, 40, 3, 4)
+    assert ads.ads_data_from == ads.ads_data_until == DAY
+    assert len(ads.campaigns) == 1 and ads.campaigns[0]["orders"] == 3
+    assert ads.campaigns[0]["sales"] == 40
+
+    async def page(search=None):
+        return await _product_performance_page(db, vendor.organization_id, DAY, DAY, [vendor.id],
+                                               0, 10, "revenue", "desc", search, None)
+
+    results = await page("mt-42")
+    assert results.vendor_only and results.total == 1
+    item, = results.items
+    assert item.sku == "MT-42" and item.total_orders is None
+    assert (item.ad_spend, item.ad_sales, item.ad_orders, item.acos, item.roas) == (10, 40, 3, 25, 4)
+    assert (await page("OTHER")).total == (await page("OLD")).total == 0
+    assert (await audit(db, vendor, DAY, DAY, TODAY))["missing_sku"] == 0
+    product.sku = "VERIFIED"
+    metric = await db.scalar(select(AdvertisingMetricsByAsin).where(
+        AdvertisingMetricsByAsin.account_id == vendor.id, AdvertisingMetricsByAsin.asin == ASIN))
+    metric.attributed_orders_14d = None
+    await db.flush()
+    item, = (await page()).items
+    assert item.sku == "VERIFIED" and item.ad_orders is None and item.roas == 4
+
+
+@pytest.mark.asyncio
+async def test_legacy_native_orders_prompt_only_matching_format_repair(scope):
+    from app.models.advertising import AdvertisingCampaign, AdvertisingMetrics
+
+    db, _, vendor = scope
+    row = dict(date=DAY, currency="EUR", profile_id="1234", campaign_id="765", campaign_name="SB IT",
+               window="native", impressions=250, clicks=35, cost=10, sales=40, units=5, orders=3)
+    await apply(db, vendor, "sb_campaigns", [row])
+    assert not plan(await audit(db, vendor, DAY, DAY, TODAY), "sb_campaigns", 1)
+    metric = await db.scalar(select(AdvertisingMetrics).join(
+        AdvertisingCampaign, AdvertisingCampaign.id == AdvertisingMetrics.campaign_id
+    ).where(AdvertisingCampaign.account_id == vendor.id))
+    metric.attributed_orders = None
+    await db.flush()
+    report = await audit(db, vendor, DAY, DAY, TODAY)
+    assert plan(report, "sb_campaigns", 1) == [[DAY, DAY]]
+    missing = {s["source"] for s in report["sections"] if s["missing_conversions"]}
+    assert missing == {"sb_campaigns"}
+
+
+@pytest.mark.asyncio
+async def test_hourly_seller_absence_does_not_hide_reported_vendor_orders(scope, monkeypatch):
+    from unittest.mock import AsyncMock
+    db, seller, vendor = scope
+    monkeypatch.setattr("app.services.order_hours.vendor_hours", AsyncMock(return_value=[1] + [0] * 23))
+    result = await order_hours(db, [seller, vendor], DAY, DAY)
+    assert result[0].vendor_purchase_orders == 1 and result[0].coverage == "partial"
+    assert all(r.orders is None for r in result)
+    assert (await order_hours(db, [vendor], DAY, DAY))[0].coverage == "full"
 
 
 @pytest.mark.asyncio

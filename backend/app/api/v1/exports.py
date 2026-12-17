@@ -2,6 +2,7 @@
 from typing import Annotated, Dict, List, Literal, Optional
 from datetime import date, timedelta
 from uuid import UUID
+import asyncio
 import io
 import os
 import logging
@@ -23,7 +24,9 @@ from app.services.forecast_export_service import (
     ForecastExportService,
     build_forecast_excel_filename,
     build_forecast_workbook_bytes,
+    process_forecast_export_job,
 )
+from app.services.job_dispatch import dispatch_job
 from app.models.advertising import AdvertisingCampaign, AdvertisingMetrics
 from app.services.strategic_recommendations_export import (
     build_recommendations_workbook_bytes,
@@ -1272,23 +1275,7 @@ async def create_forecast_export_package(
             raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=message)
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=message)
 
-    try:
-        process_forecast_export.delay(str(job.id))
-    except Exception:
-        logger.exception(
-            "Failed to enqueue forecast export %s on Celery; falling back to in-process thread",
-            job.id,
-        )
-        import threading
-
-        from app.services.forecast_export_service import process_forecast_export_job
-
-        thread = threading.Thread(
-            target=process_forecast_export_job,
-            args=(str(job.id),),
-            daemon=True,
-        )
-        thread.start()
+    await asyncio.to_thread(dispatch_job, str(job.id), process_forecast_export.delay, process_forecast_export_job)
 
     return _forecast_export_job_to_response(job)
 

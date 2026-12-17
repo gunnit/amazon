@@ -537,6 +537,14 @@ EVALUATORS = {
 }
 
 
+def _deliverable_rule():
+    """Keep earlier weekly alerts out of deliveries and digests while paused."""
+    from app.models.alert import AlertRule
+    from app.services.brand_intelligence_service import BRAND_INTELLIGENCE_READY_ALERT_TYPE
+
+    return settings.ENABLE_WEEKLY_BRAND_INTELLIGENCE or AlertRule.alert_type != BRAND_INTELLIGENCE_READY_ALERT_TYPE
+
+
 async def _deliver_pending_alerts(db) -> int:
     """Deliver unsent alerts through their rule's channels, inline.
 
@@ -551,6 +559,7 @@ async def _deliver_pending_alerts(db) -> int:
         select(Alert, AlertRule)
         .join(AlertRule, Alert.rule_id == AlertRule.id)
         .where(
+            _deliverable_rule(),
             Alert.resolved_at.is_(None),
             or_(
                 Alert.notification_status.in_(["pending", "failed"]),
@@ -711,6 +720,7 @@ async def send_daily_digests_once(SessionLocal) -> dict:
                     select(Alert)
                     .join(AlertRule, Alert.rule_id == AlertRule.id)
                     .where(
+                        _deliverable_rule(),
                         AlertRule.organization_id == org.id,
                         Alert.triggered_at >= datetime.utcnow() - timedelta(hours=24),
                     )

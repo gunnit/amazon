@@ -88,3 +88,8 @@ class ScheduleConfig(BaseModel):
     is_enabled: bool
     day_of_week: int = 0  # 0 = Monday
     timezone: str = "UTC"
+
+
+class ScheduleStatus(ScheduleConfig):
+    """Keep the saved subscription distinct from the service-wide pause."""
+    is_paused: bool

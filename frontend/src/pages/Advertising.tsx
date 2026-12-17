@@ -6,6 +6,7 @@ import {
   MousePointerClick,
   DollarSign,
   ShoppingCart,
+  ShoppingBag,
   Eye,
   TrendingUp,
   AlertTriangle,
@@ -101,13 +102,14 @@ function CampaignTypeLabel({ type }: { type: string }) {
 
 function FormatTotals({ campaigns }: { campaigns: CampaignInsight[] }) {
   const { t, language } = useTranslation()
-  const groups = new Map<string, { spend: number; sales: number | null; clicks: number; impressions: number; currency: string }>()
+  const groups = new Map<string, { spend: number; sales: number | null; orders: number | null; clicks: number; impressions: number; currency: string }>()
   for (const row of campaigns) {
     const key = adFormat(row.campaign_type) + ' · ' + row.currency
-    const total = groups.get(key) ?? { spend: 0, sales: 0, clicks: 0, impressions: 0, currency: row.currency }
+    const total = groups.get(key) ?? { spend: 0, sales: 0, orders: 0, clicks: 0, impressions: 0, currency: row.currency }
     total.spend += Number(row.spend)
     // A missing attribution row invalidates the combined sales and ratios, but not spend.
     total.sales = total.sales == null || row.sales == null ? null : total.sales + Number(row.sales)
+    total.orders = total.orders == null || row.orders == null ? null : total.orders + Number(row.orders)
     total.clicks += Number(row.clicks)
     total.impressions += Number(row.impressions)
     groups.set(key, total)
@@ -123,7 +125,7 @@ function FormatTotals({ campaigns }: { campaigns: CampaignInsight[] }) {
       <CardContent className="overflow-x-auto">
         <table className="w-full whitespace-nowrap text-right text-sm tabular-nums">
           <thead><tr className="border-b text-xs text-muted-foreground">
-            {[t('reports.context.type'), t('reports.spend'), t('campaign.sales'), t('reports.impressions'), t('reports.clicks'), 'ROAS', 'ACoS'].map(label =>
+            {[t('reports.context.type'), t('reports.spend'), t('campaign.sales'), t('campaign.orders'), t('reports.impressions'), t('reports.clicks'), 'ROAS', 'ACoS'].map(label =>
               <th key={label} scope="col" className="pb-2 pr-4 font-medium first:text-left">{label}</th>)}
           </tr></thead>
           <tbody>
@@ -132,6 +134,7 @@ function FormatTotals({ campaigns }: { campaigns: CampaignInsight[] }) {
                 <th scope="row" className="text-left font-medium">{key}</th>
                 <td>{formatCurrency(row.spend, row.currency)}</td>
                 <td>{row.sales == null ? '—' : formatCurrency(row.sales, row.currency)}</td>
+                <td>{row.orders == null ? '—' : formatNumber(row.orders)}</td>
                 <td>{formatNumber(row.impressions)}</td>
                 <td>{formatNumber(row.clicks)}</td>
                 <td>{row.sales != null && row.spend > 0 ? formatDecimal(row.sales / row.spend) + '×' : '—'}</td>
@@ -202,7 +205,8 @@ function CampaignTable({
                   <th className="pb-2 pr-4 font-medium">{t('reports.context.type')}</th>
                   <th className="pb-2 pr-4 font-medium">{t('reports.status')}</th>
                   <th className="pb-2 pr-4 font-medium text-right">{t('reports.spend')}</th>
-                  <th className="pb-2 pr-4 font-medium text-right">{t('reports.sales')}</th>
+                  <th className="pb-2 pr-4 font-medium text-right">{t('campaign.sales')}</th>
+                  <th className="pb-2 pr-4 font-medium text-right">{t('campaign.orders')}</th>
                   <th className="pb-2 pr-4 font-medium text-right">{t('reports.impressions')}</th>
                   <th className="pb-2 pr-4 font-medium text-right">{t('reports.clicks')}</th>
                   <th className="pb-2 pr-4 font-medium text-right">ROAS</th>
@@ -221,6 +225,7 @@ function CampaignTable({
                     <td className="py-2.5 pr-4"><CampaignStateBadge state={c.state} /></td>
                     <td className="py-2.5 pr-4 text-right tabular-nums">{formatCurrency(Number(c.spend), c.currency)}</td>
                     <td className="py-2.5 pr-4 text-right tabular-nums">{c.sales == null ? '—' : formatCurrency(Number(c.sales), c.currency)}</td>
+                    <td className="py-2.5 pr-4 text-right tabular-nums">{c.orders == null ? '—' : formatNumber(c.orders)}</td>
                     <td className="py-2.5 pr-4 text-right tabular-nums">{formatNumber(Number(c.impressions))}</td>
                     <td className="py-2.5 pr-4 text-right tabular-nums">{formatNumber(Number(c.clicks))}</td>
                     <td className="py-2.5 pr-4 text-right tabular-nums">
@@ -228,7 +233,7 @@ function CampaignTable({
                         '—'
                       ) : (
                         <span className={cn(Number(c.roas) >= 1 ? 'text-emerald-600' : 'text-rose-600')}>
-                          {formatDecimal(Number(c.roas))}
+                          {formatDecimal(Number(c.roas))}×
                         </span>
                       )}
                     </td>
@@ -325,7 +330,7 @@ export default function Advertising() {
         </FilterBar>
       </div>
 
-      {data?.campaigns?.some(row => row.sales == null) &&
+      {data?.campaigns?.some(row => row.sales == null || row.orders == null) &&
         <Alert><AlertDescription>{t('analytics.incompleteAttribution')}</AlertDescription></Alert>}
       {data?.coverage === 'partial' && <Alert><AlertDescription>{t('analytics.adsCoverage.partial')}</AlertDescription></Alert>}
       {showNoAdsBanner && showAdsAwaitingState && (
@@ -384,14 +389,16 @@ export default function Advertising() {
       ) : (
         <>
       {/* KPI Overview */}
-      <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6">
+      <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
         {/* A missing conversion is not a measured zero. */}
         <MetricCard label={t('advertising.totalSpend')} value={data?.total_spend != null && data.currency ? formatCurrency(data.total_spend, data.currency) : "—"} icon={DollarSign} />
-        <MetricCard label={t('advertising.adSales')} value={data?.total_sales != null && data.currency ? formatCurrency(data.total_sales, data.currency) : "—"} icon={ShoppingCart} />
-        <MetricCard label="ROAS" value={data?.total_sales != null && data.overall_roas != null ? formatDecimal(Number(data.overall_roas)) : "—"} icon={Target} />
+        <MetricCard label={t('campaign.sales')} value={data?.total_sales != null && data.currency ? formatCurrency(data.total_sales, data.currency) : "—"} icon={ShoppingCart} />
+        <MetricCard label={t('campaign.orders')} value={data?.total_orders != null ? formatNumber(data.total_orders) : "—"} icon={ShoppingBag} />
+        <MetricCard label="ROAS" value={data?.total_sales != null && data.overall_roas != null ? formatDecimal(Number(data.overall_roas)) + '×' : "—"} icon={Target} />
         <MetricCard label="ACoS" value={data?.total_sales != null && data.overall_acos != null ? `${formatDecimal(Number(data.overall_acos), 1)}%` : "—"} icon={Megaphone} />
         <MetricCard label="CTR" value={data?.overall_ctr != null ? `${formatDecimal(Number(data.overall_ctr), 2)}%` : '—'} icon={MousePointerClick} />
         <MetricCard label={t('advertising.impressions')} value={formatNumber(data?.total_impressions || 0)} icon={Eye} />
+        <MetricCard label={t('reports.clicks')} value={data?.total_clicks == null ? '—' : formatNumber(data.total_clicks)} icon={MousePointerClick} />
       </div>
 
       {!!data?.campaigns?.length && <FormatTotals campaigns={data.campaigns} />}

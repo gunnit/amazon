@@ -13,8 +13,10 @@ from app.models.product import Product
 from app.models.sales_data import SalesData
 from app.models.vendor_sales_report import PENDING_SALES_STATUSES, VendorSalesReportRequest as VendorReceipt
 from app.services.catalog_service import _marketplace_currency
-from app.services.data_extraction import (ADS_LOOKBACK_DAYS, ADS_REPORTS_BY_PRODUCT,
+from app.services.data_extraction import (ADS_CAMPAIGN_TYPES, ADS_LOOKBACK_DAYS, ADS_REPORTS_BY_PRODUCT,
                                           VENDOR_REPORT_LAG_DAYS)
+from app.services.ads_attribution import ad_format
+from app.services.product_sku import catalog_sku
 from app.services.analytics_service import AnalyticsService
 
 ONE = timedelta(days=1)
@@ -122,19 +124,23 @@ async def audit(db, account, first, last, today=None):
             latest_error[src] = row.last_error_code
     # A legacy, otherwise completed report can lack conversions for just one day.
     incomplete = defaultdict(set)
+    formats = {name.lower(): code for code, name in ADS_CAMPAIGN_TYPES.items()}
+    format_key = ad_format(Campaign.campaign_type)
     for model, suffix in [(AdvertisingMetrics, "campaigns"), (AdvertisingMetricsByAsin, "advertised_product"),
                           (AdvertisingKeywordMetrics, "keyword_targeting")]:
-        checks = [model.attributed_orders.is_(None), model.attributed_sales_7d.is_(None)]
+        missing = or_(model.attributed_orders.is_(None), model.attributed_sales_7d.is_(None))
         if vendor:
-            checks = [model.attributed_orders_14d.is_(None), model.attributed_sales_14d.is_(None),
-                      model.attributed_units_ordered_14d.is_(None)]
-        query = select(model.date).join(Campaign, Campaign.id == model.campaign_id).where(
-            Campaign.account_id == account.id, model.date.between(first, last),
-            func.lower(func.replace(Campaign.campaign_type, "_", "")).in_(["sp", "sponsoredproducts"]),
-            or_(*checks)).distinct()
-        src = "sp_" + suffix
-        incomplete[src] = set(await db.scalars(query))
-        valid[src] -= incomplete[src]
+            sp = format_key.in_(["sp", "sponsoredproducts"])
+            missing_14d = or_(model.attributed_orders_14d.is_(None), model.attributed_sales_14d.is_(None),
+                              model.attributed_units_ordered_14d.is_(None))
+            missing = (sp & missing_14d) | (~sp & missing)
+        query = select(model.date, format_key).join(Campaign, Campaign.id == model.campaign_id).where(
+            Campaign.account_id == account.id, model.date.between(first, last), missing).distinct()
+        for day, key in await db.execute(query):
+            src = f"{formats.get(key, key)}_{suffix}"
+            if src in AD_REPORTS:
+                incomplete[src].add(day)
+                valid[src].discard(day)
     sections = []
     sources = ["retail", "asin", *AD_REPORTS]
     if not vendor:
@@ -145,7 +151,7 @@ async def audit(db, account, first, last, today=None):
                              missing_conversions=len(incomplete[src]), **partition(
                                  days, valid[src], pending[src] - valid[src], lo, hi)))
     no_sku = await db.scalar(select(func.count()).select_from(Product).where(
-        Product.account_id == account.id, Product.is_active.is_(True), func.coalesce(Product.sku, "") == ""))
+        Product.account_id == account.id, Product.is_active.is_(True), catalog_sku().is_(None)))
     return dict(account_id=account.id, name=account.account_name, market=account.marketplace_country,
                 currency=_marketplace_currency(account.marketplace_country),
                 spend=spend[0], spend_days=spend[1], expected=len(days),
