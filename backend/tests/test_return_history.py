@@ -20,6 +20,21 @@ FBA_ROW = "2026-01-30\tA1\tb000123456\tSKU1\t2\tDAMAGED\tRefund\n"
 MFN_ROW = "A2\t2026-01-02\tB123456789\tSKU2\t1\tDAMAGED\tRefund\n"
 
 
+def test_merchant_report_uses_named_english_months_and_checks_calendar_and_scope():
+    client = object.__new__(SPAPIClient)
+    header = "Order ID\tOrder date\tReturn request date\tASIN\tMerchant SKU\tReturn quantity\tReturn Reason\tResolution\n"
+    def parse(stamp):
+        body = header + f"A1\t28-Nov-2026\t{stamp}\tB000123456\tTEST-01\t1\tDAMAGED\tRefund\n"
+        return return_history._parse(client, "mfn", date(2026, 12, 1), date(2026, 12, 16), body.encode())
+    for stamp in ("02-Dec-2026", "2-DEC-2026"):
+        row, = parse(stamp)
+        assert row["return_date"] == date(2026, 12, 2)
+        assert row["quantity"] == 1 and row["reason"]
+    for stamp in ("30-Nov-2026", "00-Dec-2026", "31-Feb-2026", "01-xxx-2026", "02-Dec-2026extra"):
+        with pytest.raises(ValueError):
+            parse(stamp)
+
+
 @pytest.fixture
 def setup(monkeypatch):
     account = SimpleNamespace(account_type=AccountType.SELLER, account_name="Seller IT", id=uuid4())

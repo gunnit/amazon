@@ -435,6 +435,17 @@ class SPAPIClient:
         if not text:
             return None
 
+        # Merchant-fulfilled returns use English month names even in EU
+        # marketplaces. Parse them independently of the host's LC_TIME.
+        named = re.fullmatch(r"([0-9]{1,2})-([A-Za-z]{3})-([0-9]{4})", text)
+        if named:
+            months = "jan feb mar apr may jun jul aug sep oct nov dec".split()
+            day, month, year = named.groups()
+            try:
+                return date(int(year), months.index(month.lower()) + 1, int(day))
+            except ValueError:
+                return None
+
         try:
             return datetime.fromisoformat(text.replace("Z", "+00:00")).date()
         except ValueError:
