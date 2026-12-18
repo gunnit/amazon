@@ -33,7 +33,7 @@ from app.models.amazon_account import (
     BackfillStatus,
     SyncStatus,
 )
-from app.services.data_extraction import ADS_REPORT_MAX_WINDOW_DAYS, DataExtractionService
+from app.services.data_extraction import DataExtractionService
 
 logger = logging.getLogger(__name__)
 
@@ -79,9 +79,6 @@ SALES_GAP_LOOKBACK_DAYS = 730
 SALES_GAP_PUBLISH_LAG_DAYS = 2
 SALES_GAP_MAX_WINDOWS_PER_ACCOUNT = 5
 VENDOR_GAP_RETRY_DAYS = 7
-
-# The daily report refresh revisits this many dates for delayed conversions.
-ADS_SYNC_WINDOW_DAYS = ADS_REPORT_MAX_WINDOW_DAYS
 
 
 def _subtract_calendar_months(value: date, months: int) -> date:
@@ -313,68 +310,33 @@ async def _backfill_history_extras(
     return failed
 
 
-def _ads_backfill_needed(
-    oldest: Optional[date], newest: Optional[date], *, today: Optional[date] = None
-) -> bool:
-    """Ads coverage is only complete when it reaches back to Amazon's retention
-    bound AND forward into the daily sync's rolling window. Looking at the
-    oldest row alone hides holes the daily sync can no longer reach — an auth
-    outage leaves exactly that."""
-    from app.services.data_extraction import ADS_LOOKBACK_DAYS
-
-    if oldest is None or newest is None:
-        return True
-    today = today or date.today()
-    retention_bound = today - timedelta(days=max(ADS_LOOKBACK_DAYS.values()) - 7)
-    # ponytail: endpoints only, so an account that genuinely stopped advertising
-    # looks like a hole and re-runs the backfill; scan per-day coverage if that
-    # ever costs real quota.
-    return oldest > retention_bound or newest < today - timedelta(days=ADS_SYNC_WINDOW_DAYS)
-
-
 async def _backfill_ads_history(account_id: UUID, session_factory) -> List[str]:
-    """Best-effort advertising history backfill, isolated like the other
-    history extras. Runs for any account with an Ads token — sellers, vendors,
-    and ads-only accounts. Returns ["advertising"] when it failed."""
+    """Queue missing windows for a connected Ads profile independently of sales."""
     async with session_factory() as db:
         result = await db.execute(select(AmazonAccount).where(AmazonAccount.id == account_id))
         account = result.scalar_one_or_none()
-        if account is None or not account.advertising_refresh_token_encrypted:
-            return []
-        account_name = account.account_name
-        # Resume sweeps re-enter this path; skip when coverage is intact so we
-        # don't re-request every report window.
-        from app.models.advertising import AdvertisingCampaign, AdvertisingMetrics
-
-        oldest, newest = (
-            await db.execute(
-                select(func.min(AdvertisingMetrics.date), func.max(AdvertisingMetrics.date))
-                .join(AdvertisingCampaign, AdvertisingMetrics.campaign_id == AdvertisingCampaign.id)
-                .where(AdvertisingCampaign.account_id == account_id)
-            )
-        ).one()
-        if not _ads_backfill_needed(oldest, newest):
-            logger.info(
-                "Skipping advertising history backfill for %s: coverage %s..%s is complete",
-                account_name, oldest, newest,
-            )
+        if (
+            account is None
+            or not account.is_active
+            or not account.advertising_refresh_token_encrypted
+            or not account.advertising_profile_id
+        ):
             return []
         service = DataExtractionService(db)
         try:
             organization = await service._load_organization(account)
+            # The queue tracks coverage per report type, including interior
+            # holes that a campaign's first and last metric dates cannot show.
             count = await service.backfill_advertising_history(account, organization)
             await db.commit()
-            logger.info(
-                "History backfill (advertising) completed for %s: %d records",
-                account_name, count,
-            )
+            logger.info("Queued %d new advertising history windows for account %s", count, account_id)
             return []
         except Exception:
             try:
                 await db.rollback()
             except Exception:
                 pass
-            logger.exception("History backfill (advertising) failed for %s", account_name)
+            logger.exception("Could not queue advertising history for account %s", account_id)
             return ["advertising"]
 
 

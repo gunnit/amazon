@@ -195,8 +195,8 @@ async def test_spend_gaps_are_not_retail_and_partial_overlap_is_explicit(scope):
     assert len(observed) == 150
     lo, hi = horizons(seller, "sp_campaigns", TODAY)
     evidence = partition(days, observed, set(), lo, hi)
-    assert evidence["recoverable"] == [[date(2026, 9, 13), date(2026, 10, 31)]]
-    assert evidence["archive"] == [[first, date(2026, 4, 27)], [date(2026, 8, 12), date(2026, 9, 12)]]
+    assert evidence["recoverable"] == [[first, date(2026, 4, 27)], [date(2026, 8, 12), date(2026, 10, 31)]]
+    assert evidence["archive"] == []
     # A synthetic distribution exercises spend and missing spans.
     # No daily amounts or expected totals are imported into the demo or live accounts.
     rows = [dict(date=day, currency="EUR", profile_id="1234", campaign_id=2,
@@ -207,6 +207,7 @@ async def test_spend_gaps_are_not_retail_and_partial_overlap_is_explicit(scope):
     snapshot = await audit(db, seller, first, last, TODAY)
     assert snapshot["spend"] == Decimal("4531.25") and snapshot["spend_days"] == 150 and snapshot["expected"] == 348
     assert next(s for s in snapshot["sections"] if s["source"] == "sp_campaigns")["observed"] == 150
+    assert plan(snapshot, "sp_campaigns", 2) == evidence["recoverable"]
     values = await AnalyticsService(db).get_ads_vs_organic([seller.id], first, last)
     assert values["summary"]["ad_spend"]["value"] == 4531.25
     assert values["summary"]["total_sales"]["value"] is None
@@ -392,6 +393,84 @@ async def test_vendor_return_replay_is_pending_in_coverage_and_archive(scope):
         await apply(db, vendor, "vendor_sourcing", [
             dict(date=DAY, currency="EUR", asin=DAILY_TOTAL_ASIN, sales=120, units=4)
         ])
+
+
+@pytest.mark.asyncio
+async def test_history_uses_only_its_own_linked_ads_profile(scope, monkeypatch):
+    from app.config import settings
+
+    db, seller, _ = scope
+    monkeypatch.setattr(settings, "AMAZON_ADS_PROFILE_ID", "1234")
+    db.add(Receipt(account_id=seller.id, profile_id="1234", report_id="empty", report_type="sp_campaigns",
+                   start_date=DAY, end_date=DAY, status="completed"))
+    await db.flush()
+
+    async def coverage():
+        report = await audit(db, seller, DAY, DAY, TODAY)
+        section = next(s for s in report["sections"] if s["source"] == "sp_campaigns")
+        return report["ads_connected"], section["observed"]
+
+    assert await coverage() == (False, 1)
+    seller.advertising_refresh_token_encrypted = "synthetic"
+    assert await coverage() == (True, 1)
+    seller.advertising_profile_id = None
+    assert await coverage() == (False, 0)
+    seller.advertising_profile_id = "5678"
+    assert await coverage() == (True, 0)
+
+
+@pytest.mark.asyncio
+async def test_queued_ads_history_reserves_exact_sources_without_hiding_completed_days(scope):
+    from app.models.advertising import AdvertisingCampaign, AdvertisingMetrics
+    from app.models.ads_history import AdsHistoryBatch
+
+    db, seller, vendor = scope
+    one = timedelta(days=1)
+    seller.advertising_refresh_token_encrypted = "synthetic"
+    member = [str(seller.id), seller.advertising_profile_id, "IT", "seller", seller.marketplace_id]
+    org = Organization(name="Test", slug=uuid4().hex)
+    db.add(org)
+    await db.flush()
+
+    def batch(source, status, binding=member, org_id=seller.organization_id):
+        return AdsHistoryBatch(organization_id=org_id, members=[binding], fingerprint=uuid4().hex,
+                               source=source, start_date=DAY - one, end_date=DAY + one, status=status)
+
+    db.add_all([
+        batch("campaigns", "queued"),
+        batch("sp_keyword_targeting", "waiting"),
+        batch("sb_keyword_targeting", "completed"),
+        batch("sb_keyword_targeting", "failed"),
+        batch("sp_advertised_product", "queued", [member[0], "old", *member[2:]]),
+        batch("sp_advertised_product", "waiting", org_id=org.id),
+        batch("sd_advertised_product", "waiting", [*member[:4], "another-market"]),
+        Receipt(account_id=seller.id, profile_id=seller.advertising_profile_id, report_id="completed",
+                report_type="sp_campaigns", start_date=DAY, end_date=DAY + one, status="completed"),
+    ])
+    campaign = AdvertisingCampaign(account_id=seller.id, campaign_id="123", campaign_type="sponsoredProducts", state="enabled")
+    db.add(campaign)
+    await db.flush()
+    db.add(AdvertisingMetrics(campaign_id=campaign.id, date=DAY + one, cost=1,
+                              attributed_sales_7d=0, attributed_units_ordered_7d=0, attributed_orders=None))
+    await db.flush()
+    snapshot = await audit(db, seller, DAY, DAY + 2 * one, TODAY)
+    sections = {row["source"]: row for row in snapshot["sections"]}
+    assert (sections["sp_campaigns"]["pending"], sections["sp_campaigns"]["observed"]) == (1, 1)
+    assert sections["sp_campaigns"]["missing_conversions"] == 1
+    for source in ("sb_campaigns", "sd_campaigns", "sp_keyword_targeting"):
+        assert sections[source]["pending"] == 2
+    for source in ("sp_campaigns", "sb_campaigns", "sd_campaigns", "sp_keyword_targeting"):
+        assert plan(snapshot, source, 1) == [[DAY + 2 * one, DAY + 2 * one]]
+    for source in ("sb_keyword_targeting", "sp_advertised_product", "sd_advertised_product"):
+        assert sections[source]["pending"] == 0
+    other = await audit(db, vendor, DAY, DAY + one, TODAY)
+    assert all(s["pending"] == 0 for s in other["sections"])
+
+    empty = dict(date=DAY + one, currency="EUR", profile_id="1234", campaign_id="__EMPTY_REPORT__", window="native")
+    with pytest.raises(ValueError, match="pending"):
+        await apply(db, seller, "sb_campaigns", [empty])
+    assert (await apply(db, seller, "sb_keyword_targeting", [empty]))["applied"]
+    assert (await apply(db, seller, "sb_campaigns", [dict(empty, date=DAY + 2 * one)]))["applied"]
 
 
 @pytest.mark.asyncio

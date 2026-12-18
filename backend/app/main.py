@@ -60,6 +60,7 @@ async def lifespan(app: FastAPI):
                 run_sales_gap_repair_all,
             )
             from app.services.alert_check_service import run_alert_check, run_daily_digest
+            from app.services.ads_history import run_ads_history
             from app.services.brand_intelligence_service import (
                 run_brand_intelligence_recovery,
                 run_brand_intelligence_scan,
@@ -109,6 +110,15 @@ async def lifespan(app: FastAPI):
                 max_instances=1,
                 coalesce=True,
                 misfire_grace_time=3600,
+            )
+            scheduler.add_job(
+                run_ads_history,
+                IntervalTrigger(minutes=2, start_date=started_at + timedelta(minutes=1)),
+                id="amazon-ads-history",
+                executor="report_recovery",
+                max_instances=1,
+                coalesce=True,
+                misfire_grace_time=120,
             )
             scheduler.add_job(
                 run_pending_advertising_reports,

@@ -8,6 +8,7 @@ The API process runs its own scheduler, so there is no Celery worker in producti
 | Job id | Entrypoint | Trigger |
 | --- | --- | --- |
 | `daily-account-sync` | `run_daily_sync_all` | `CronTrigger(hour=settings.INPROCESS_SYNC_HOUR_UTC, minute=settings.INPROCESS_SYNC_MINUTE_UTC)` |
+| `amazon-ads-history` | `run_ads_history` | `IntervalTrigger(minutes=2)` |
 | `advertising-report-recovery` | `run_pending_advertising_reports` | `IntervalTrigger(minutes=5)` |
 | `recent-seller-sales-refresh` | `run_recent_seller_sales_sync_all` | `CronTrigger(hour=settings.INPROCESS_SALES_REFRESH_HOURS_UTC, minute=settings.INPROCESS_SALES_REFRESH_MINUTE_UTC)` |
 | `scheduled-report-scan` | `run_scheduled_report_scan` | `IntervalTrigger(minutes=settings.SCHEDULED_REPORT_SCAN_INTERVAL_MINUTES)` |

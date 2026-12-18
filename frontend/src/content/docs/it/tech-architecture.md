@@ -63,9 +63,9 @@ These settings include provider limits and application defaults. See `app/servic
 | Vendor sales report, `reportPeriod=DAY` | 15 days per request; Amazon FATALs on longer windows | `VENDOR_DAY_WINDOW_MAX_DAYS` |
 | Vendor publish lag | 4 days — the current incomplete period is never requested | `VENDOR_REPORT_LAG_DAYS` |
 | Routine vendor sync window | 35 days rolling, to absorb restatements | `VENDOR_SYNC_DEFAULT_DAYS` |
-| Ads backfill batch | Up to 31 dates per request | `ADS_REPORT_MAX_WINDOW_DAYS` |
-| Ads backfill targets | SP 95 / SB 60 / SD 65 days from today | `ADS_LOOKBACK_DAYS` |
-| Daily Ads sync | Most recent 31 dates, including today | `ADS_SYNC_WINDOW_DAYS` |
+| Ads history batch | Up to 120 days and five profiles per request | `ads_history_plan.MAX_WINDOW_DAYS` |
+| Ads history target | 24 calendar months through yesterday | `ads_history_plan.earliest` |
+| Daily Ads sync | Most recent 31 dates, including today | `ADS_REPORT_MAX_WINDOW_DAYS` |
 | Sales gap repair | 730 days back, 2-day publish lag, max 5 re-pulled windows per account per run | `SALES_GAP_*` |
 
 Throttling is handled with explicit cooldowns rather than generic retries: `createReport` defaults to roughly one request per minute, so a backfill waits a full quota window (65s) before giving up on a month — 3 attempts for seller windows, 2 for vendor ones, with a short pause between windows.
@@ -74,9 +74,9 @@ The vendor inventory report has its own shape constraint: a **Sunday-aligned wee
 
 ### Ads history and attribution
 
-Amazon Ads Reporting v1 requires one approved advertiser for the linked profile and country. The daily sync refreshes recent dates to capture delayed conversions. Older gaps require a history backfill. `_ads_backfill_needed` checks the oldest and newest stored dates to catch gaps at either end. A gap inside the period can still escape this check.
+Amazon Ads Reporting v1 requires one approved advertiser for the linked profile and country. The daily sync refreshes recent dates to capture delayed conversions. The history queue tracks separate date ranges for campaigns, advertised products and keyword targets. It groups up to five eligible profiles within the same organization and API region, then verifies the advertiser, market and currency on each row. A restart resumes accepted reports by their Amazon IDs. Each completed interval and its measurements are saved together.
 
-The scheduler’s 31-day batches and product lookbacks are application settings. Actual coverage depends on the account, report and available history. Sponsored Products uses 7-day attribution for Sellers and 14-day attribution for Vendors. Sponsored Brands and Sponsored Display use Amazon’s reported totals. Missing alternate windows remain null on new rows, and a refresh preserves earlier measurements for those windows.
+The daily refresh covers the latest 31 dates. Older requests cover up to 120 days each, starting with the oldest available date. Large reports are split into smaller windows. Actual coverage depends on the account, report and available history. Sponsored Products uses 7-day attribution for Sellers and 14-day attribution for Vendors. Sponsored Brands and Sponsored Display use Amazon’s reported totals. Missing alternate windows remain null on new rows, and a refresh preserves earlier measurements for those windows.
 
 ## Backfill: phases, resume, and what PARTIAL means
 
@@ -88,7 +88,7 @@ Details that exist because something broke:
 - **The backfill is stamped as started before phase 1.** A phase-1 failure used to return before stamping, leaving `last_backfill_status` NULL — and neither recovery sweep claims NULL, so the account stayed on the rolling 30-day window forever.
 - **Each history extra runs in its own session and try/except**, so one failure never affects the others.
 - **Failures of non-sales sources degrade the status to PARTIAL** and record which sources failed, reusing the existing status column and counter rather than adding new columns. Before this, orders, economics, returns and ads could all fail while the UI reported a completed backfill.
-- **Ads history runs even when the sales backfill failed**, because it has its own API and its own lookback caps — and ads-only accounts have no SP-API token at all.
+- **Ads recovery runs independently of sales.** Its queue also accepts active Ads-only profiles. Check history coverage for each source before comparing periods.
 
 `PARTIAL` means: the backfill finished, but at least one monthly window was skipped — throttled past its retries, or Amazon had no report for it — so the stored history may have **gaps inside the requested range** (`BackfillStatus` docstring in `app/models/amazon_account.py`). It is not "still running" and not "failed".
 

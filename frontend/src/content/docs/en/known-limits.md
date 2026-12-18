@@ -6,6 +6,8 @@ Some things are not there, or are only partly there. These are not faults: they 
 
 The first available date depends on the connected Ads profile, ad format and report. Check that both periods cover the same marketplace and formats. Campaign totals can be available for dates with no keyword or advertised product breakdown. **A missing row does not establish zero spend or zero sales.**
 
+Amazon Ads provides up to 24 months of daily history in requests of up to 120 days each. Recovery starts with the oldest dates. Shared request limits can delay an individual account. Check **History coverage** for progress by report.
+
 For **Sponsored Products**, Amazon attributes sales over 7 days for Sellers and 14 days for Vendors. Recent figures can change as purchases arrive. **Sponsored Brands** and **Sponsored Display** use the attribution figures Amazon supplies for each format.
 
 Use attributed sales when comparing ROAS and ACoS. For example, a Vendor campaign can have attributed sales even when the 7-day column is blank. Compare periods with the same attribution window.

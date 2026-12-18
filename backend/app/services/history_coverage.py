@@ -5,17 +5,17 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy import func, or_, select
 
-from app.config import settings
 from app.models.advertising import (AdvertisingReportRequest as Receipt, AdvertisingCampaign as Campaign,
                                     AdvertisingMetrics, AdvertisingMetricsByAsin, AdvertisingKeywordMetrics)
+from app.models.ads_history import AdsHistoryBatch
 from app.models.amazon_account import AccountType
 from app.models.product import Product
 from app.models.sales_data import SalesData
 from app.models.vendor_sales_report import PENDING_SALES_STATUSES, VendorSalesReportRequest as VendorReceipt
 from app.services.catalog_service import _marketplace_currency
-from app.services.data_extraction import (ADS_CAMPAIGN_TYPES, ADS_LOOKBACK_DAYS, ADS_REPORTS_BY_PRODUCT,
-                                          VENDOR_REPORT_LAG_DAYS)
 from app.services.ads_attribution import ad_format
+from app.services.ads_history_plan import earliest
+from app.services.data_extraction import ADS_CAMPAIGN_TYPES, ADS_REPORTS_BY_PRODUCT, VENDOR_REPORT_LAG_DAYS
 from app.services.product_sku import catalog_sku
 from app.services.analytics_service import AnalyticsService
 
@@ -24,8 +24,35 @@ SELLER_REPORTS = ["orders", "returns"]
 AD_REPORTS = [kind for kinds in ADS_REPORTS_BY_PRODUCT.values() for kind in kinds]
 
 
+def has_ads_grant(account):
+    return bool((account.advertising_profile_id or "").strip()
+                and (account.advertising_refresh_token_encrypted or "").strip())
+
+
 def span(first, last):
     return {first + timedelta(days=n) for n in range((last - first).days + 1)}
+
+
+async def pending_ads_days(db, account, first, last):
+    """Reserve only active batches for the exact profile, market and account type."""
+    pending = defaultdict(set)
+    if not account.advertising_profile_id:
+        return pending
+    batch = AdsHistoryBatch
+    member = batch.member(account)
+    query = select(batch.members, batch.source, batch.start_date, batch.end_date).where(
+        batch.organization_id == account.organization_id,
+        batch.status.in_(("queued", "waiting")),
+        batch.start_date <= last, batch.end_date >= first,
+    )
+    for members, source, start, end in await db.execute(query):
+        if member not in members:
+            continue
+        days = span(max(first, start), min(last, end))
+        for report in AD_REPORTS:
+            if source == report or (source == "campaigns" and report.endswith("_campaigns")):
+                pending[report].update(days)
+    return pending
 
 
 def runs(days, limit=5000):
@@ -40,7 +67,7 @@ def runs(days, limit=5000):
 
 def horizons(account, source, today):
     if source in AD_REPORTS:
-        return today - (ADS_LOOKBACK_DAYS[source[:2]] - 1) * ONE, today - ONE
+        return earliest(today), today - ONE
     vendor = account.account_type == AccountType.VENDOR
     year = today.year - (4 if vendor else 2)
     try:
@@ -108,7 +135,8 @@ async def audit(db, account, first, last, today=None):
                     pending[src].update(span(max(first, row.start_date), min(last, row.end_date)))
             if row.last_error_code:
                 latest_error["retail"] = row.last_error_code
-    profile = account.advertising_profile_id or settings.AMAZON_ADS_PROFILE_ID
+    # Only the profile explicitly linked to this account can prove its coverage.
+    profile = account.advertising_profile_id or None
     for row in (await db.scalars(select(Receipt).where(
         Receipt.account_id == account.id, Receipt.profile_id == profile, Receipt.start_date <= last,
         Receipt.end_date >= first, Receipt.report_type.in_(AD_REPORTS)
@@ -141,6 +169,10 @@ async def audit(db, account, first, last, today=None):
             if src in AD_REPORTS:
                 incomplete[src].add(day)
                 valid[src].discard(day)
+    # An older completed receipt may still lack conversions. Keep a queued
+    # replacement pending for those dates, and prefer all fully verified days.
+    for src, reserved in (await pending_ads_days(db, account, first, last)).items():
+        pending[src].update(reserved)
     sections = []
     sources = ["retail", "asin", *AD_REPORTS]
     if not vendor:
@@ -156,4 +188,4 @@ async def audit(db, account, first, last, today=None):
                 currency=_marketplace_currency(account.marketplace_country),
                 spend=spend[0], spend_days=spend[1], expected=len(days),
                 kind=account.account_type.value, missing_sku=no_sku,
-                ads_connected=bool(profile), sync_error=account.sync_error_code, sections=sections)
+                ads_connected=has_ads_grant(account), sync_error=account.sync_error_code, sections=sections)
