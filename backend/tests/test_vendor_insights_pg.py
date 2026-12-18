@@ -390,6 +390,79 @@ async def test_vendor_document_bridge_normalizes_before_caching(scope, monkeypat
 
 
 @pytest.mark.asyncio
+async def test_get_finds_recent_distinct_vendor_windows_even_without_an_exact_match(scope):
+    from app.api.v1.vendor_insights import get_report
+
+    today = datetime.now(timezone(timedelta(hours=-8))).date()
+    day = today - timedelta(days=4)
+    other = AmazonAccount(
+        organization_id=scope.org.id, account_type=AccountType.VENDOR, account_name="other",
+        marketplace_id=scope.account.marketplace_id, marketplace_country="IT",
+        sp_api_refresh_token_encrypted="configured",
+    )
+    scope.db.add(other)
+    await scope.db.flush()
+
+    def add(kind, start, end, status="ready", **overrides):
+        scope.clock[0] += timedelta(seconds=1)
+        values = dict(
+            account_id=scope.account.id, marketplace_id=scope.account.marketplace_id,
+            grant_fingerprint=journal.token_fingerprint("configured"), kind=kind,
+            start_date=start, end_date=end, status=status, requested_at=scope.clock[0],
+            updated_at=scope.clock[0], report_id=str(uuid4()), rows=[{"hidden": True}],
+        )
+        scope.db.add(Receipt(**{**values, **overrides}))
+
+    # Newer requests can be for older periods. A retry replaces its prior status.
+    for ago in range(5, 16):
+        d = today - timedelta(days=ago)
+        add("traffic", d, d)
+    add("margin", day, day)
+    add("traffic", day, day, "pending")
+    add("margin", day, day, "error")
+    add("traffic", day, day + timedelta(days=1))
+    add("forecast", None, None)
+    add("margin", day, today)
+    add("margin", today - timedelta(days=1461), today - timedelta(days=1460))
+    add("traffic", day, day, account_id=other.id)
+    add("traffic", day, day, marketplace_id="OTHER")
+    add("traffic", day, day, grant_fingerprint="old")
+    await scope.db.commit()
+
+    report = await get_report(scope.account.id, "traffic", scope.org, None, scope.db, day, today - timedelta(days=1))
+    assert report["status"] == "none" and report["rows"] == []
+    assert report.get("recent") == [
+        dict(kind="traffic", start_date=str(day), end_date=str(day + timedelta(days=1)), status="ready"),
+        dict(kind="margin", start_date=str(day), end_date=str(day), status="error"),
+        dict(kind="traffic", start_date=str(day), end_date=str(day), status="pending"),
+        *[dict(kind="traffic", start_date=str(d), end_date=str(d), status="ready")
+          for d in (today - timedelta(days=i) for i in range(15, 6, -1))],
+    ]
+    scope.make.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_get_hides_recent_windows_if_vendor_reconnects_during_read(scope, monkeypatch):
+    from app.api.v1.vendor_insights import get_report
+
+    day = datetime.now(timezone.utc).date() - timedelta(days=10)
+    await scope.fetch("margin", day, day)
+    latest = journal._latest
+
+    async def reconnect(*args):
+        result = await latest(*args)
+        async with scope.factory() as other:
+            await other.execute(update(AmazonAccount).where(AmazonAccount.id == scope.account.id)
+                                .values(sp_api_refresh_token_encrypted="new"))
+            await other.commit()
+        return result
+
+    monkeypatch.setattr(journal, "_latest", reconnect)
+    report = await get_report(scope.account.id, "traffic", scope.org, None, scope.db, day, day)
+    assert report["status"] == "error" and report["rows"] == [] and report["recent"] == []
+
+
+@pytest.mark.asyncio
 async def test_scheduler_and_get_join_only_exact_ordered_units_without_modifying_receipt(scope):
     from app.api.v1.vendor_insights import get_report
     from app.models.sales_data import SalesData

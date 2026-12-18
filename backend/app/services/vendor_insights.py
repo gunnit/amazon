@@ -107,6 +107,24 @@ async def _latest(db, scope):
     )
 
 
+async def _recent(db, account, grant, today):
+    """Keep the latest request per selectable window before limiting the list."""
+    window = (Receipt.kind, Receipt.start_date, Receipt.end_date)
+    latest = (
+        select(*window, Receipt.status, Receipt.requested_at, Receipt.id)
+        .where(Receipt.account_id == account.id, Receipt.marketplace_id == account.marketplace_id,
+               Receipt.grant_fingerprint == grant, Receipt.kind.in_(("traffic", "margin")),
+               Receipt.start_date >= today - timedelta(days=1460), Receipt.end_date < today)
+        .distinct(*window).order_by(*window, Receipt.requested_at.desc(), Receipt.id.desc())
+        .subquery()
+    )
+    c = latest.c
+    rows = await db.execute(select(c.kind, c.start_date, c.end_date, c.status)
+                            .order_by(c.requested_at.desc(), c.id.desc()).limit(12))
+    return [dict(kind=kind, start_date=start.isoformat(), end_date=end.isoformat(), status=status)
+            for kind, start, end, status in rows]
+
+
 def _fail(receipt, code, now):
     receipt.status, receipt.error = "error", code
     receipt.updated_at, receipt.poll_after = now, None
@@ -142,7 +160,7 @@ async def _exchange(db, account, organization, kind, start, end, report_id):
     return rows
 
 
-async def _process(db, account, organization, kind, start, end, *, request, due_id=None):
+async def _process(db, account, organization, kind, start, end, *, request, due_id=None, recent_as_of=None):
     if not _valid_window(kind, start, end):
         return _response(kind, error="REPORT_SCOPE_MISMATCH")
 
@@ -156,10 +174,13 @@ async def _process(db, account, organization, kind, start, end, *, request, due_
     scope = _scope(account, grant, kind, start, end)
     latest = await _latest(db, scope)
     if not request:
-        # A concurrent reconnect between lookup and read cannot expose old rows.
-        if latest and await _grant(db, account, organization, lock=False) != grant:
+        report = _response(kind, latest)
+        if recent_as_of:
+            report["recent"] = await _recent(db, account, grant, recent_as_of)
+        # Recheck after both reads, even when only historical windows were found.
+        if (latest or recent_as_of) and await _grant(db, account, organization, lock=False) != grant:
             return _response(kind, error=VENDOR_MARKETPLACE_MISMATCH)
-        return _response(kind, latest)
+        return report
     now = _now()
     if due_id is not None and (not latest or latest.id != due_id or latest.status != "pending"):
         await db.commit()
@@ -228,9 +249,13 @@ async def _process(db, account, organization, kind, start, end, *, request, due_
     return _response(kind, current)
 
 
-async def vendor_insights(db, account, organization, kind, start, end, *, request=False):
+async def vendor_insights(db, account, organization, kind, start, end, *, request=False, recent_as_of=None):
     """A read never contacts Amazon. An explicit request starts or polls one exact scope."""
-    return await _process(db, account, organization, kind, start, end, request=request)
+    report = await _process(db, account, organization, kind, start, end,
+                            request=request, recent_as_of=recent_as_of)
+    if recent_as_of and not request:
+        report.setdefault("recent", [])
+    return report
 
 
 async def resume_vendor_insights(db, account, organization) -> int:

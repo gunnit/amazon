@@ -26,6 +26,7 @@ def _check_window(kind, start, end):
     if (not start or not end or not 0 <= (end - start).days < 15
             or end >= today or (today - start).days > 1460):
         raise HTTPException(422, "Choose 1 to 15 complete Pacific days within the last 1460 days")
+    return today
 
 
 def _attach_sales(rows, orders):
@@ -42,7 +43,7 @@ def _attach_sales(rows, orders):
 
 
 async def _report(account_id, kind, start, end, organization, user, db, request):
-    _check_window(kind, start, end)
+    today = _check_window(kind, start, end)
     if request:
         role = await db.scalar(select(OrganizationMember.role).where(
             OrganizationMember.organization_id == organization.id,
@@ -56,7 +57,8 @@ async def _report(account_id, kind, start, end, organization, user, db, request)
     ))
     if account is None:
         raise HTTPException(404, "Active Vendor account not found")
-    report = await vendor_insights(db, account, organization, kind, start, end, request=request)
+    report = await vendor_insights(db, account, organization, kind, start, end, request=request,
+                                   recent_as_of=None if request else today)
     if kind == "traffic" and report["status"] == "ready" and report["rows"]:
         sales = await db.execute(select(SalesData.date, SalesData.asin, SalesData.units_ordered).where(
             SalesData.account_id == account.id, SalesData.date.between(start, end),
