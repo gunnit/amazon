@@ -16,6 +16,7 @@ from app.models.amazon_account import AmazonAccount
 from app.models.brand_analysis import BrandAnalysisCapability
 from app.models.product import Product
 from app.models.sales_data import SalesData
+from app.services.catalog_service import _CURRENCY_BY_MARKETPLACE
 
 logger = logging.getLogger(__name__)
 
@@ -206,6 +207,7 @@ async def detect_brand_analysis_capabilities(
         sample_sku = sample_sku or discovered_sku
         sample_price = sample_price if sample_price is not None else discovered_price
 
+    account_type = getattr(account.account_type, "value", account.account_type)
     result = CapabilityProbeResult(
         organization_id=str(account.organization_id),
         account_id=str(account.id),
@@ -215,7 +217,7 @@ async def detect_brand_analysis_capabilities(
             "sample_asin": sample_asin,
             "sample_sku_present": bool(sample_sku),
             "sample_price_present": sample_price is not None,
-            "account_type": getattr(getattr(account, "account_type", None), "value", account.account_type),
+            "account_type": account_type,
         },
     )
 
@@ -255,29 +257,26 @@ async def detect_brand_analysis_capabilities(
                 result.missing_roles.append(reason)
             logger.info("Brand Analysis capability %s unavailable for account %s: %s", capability, account.id, reason)
 
-    def reports_get(report_type: str) -> Any:
+    is_vendor = account_type == "vendor" or getattr(client, "is_vendor", False)
+
+    def reports_get(*report_types: str) -> Any:
         api = client._reports_api()
         return api.get_reports(
-            reportTypes=[report_type],
+            reportTypes=list(report_types),
             marketplaceIds=[client.marketplace.marketplace_id],
             pageSize=1,
         ).payload
 
-    if not result.capabilities["sales_and_traffic_available"]:
-        probe(
-            "sales_and_traffic_available",
-            lambda: reports_get("GET_SALES_AND_TRAFFIC_REPORT"),
-            role_name="Reports/Sales and Traffic",
-        )
-    else:
-        # Still probe Reports permissions when possible so missing role reasons
-        # are visible even if warehouse rows already exist.
-        probe(
-            "sales_and_traffic_available",
-            lambda: reports_get("GET_SALES_AND_TRAFFIC_REPORT"),
-            role_name="Reports/Sales and Traffic",
-        )
-        result.capabilities["sales_and_traffic_available"] = True
+    # A failed remote probe leaves any existing warehouse evidence intact.
+    retail_types = (
+        ("GET_VENDOR_SALES_REPORT", "GET_VENDOR_TRAFFIC_REPORT")
+        if is_vendor else ("GET_SALES_AND_TRAFFIC_REPORT",)
+    )
+    probe(
+        "sales_and_traffic_available",
+        lambda: reports_get(*retail_types),
+        role_name="Vendor Retail Analytics" if is_vendor else "Reports/Sales and Traffic",
+    )
 
     def completed_search_terms():
         from datetime import date
@@ -304,19 +303,20 @@ async def detect_brand_analysis_capabilities(
         raise ValueError("No completed weekly Search Terms report for this marketplace")
 
     probe("brand_analytics_available", completed_search_terms, role_name="Brand Analytics")
-    probe(
-        "settlement_reports_available",
-        lambda: reports_get("GET_V2_SETTLEMENT_REPORT_DATA_FLAT_FILE"),
-        role_name="Settlement Reports",
-    )
-    probe(
-        "finance_reports_available",
-        lambda: client._finances_api().list_financial_event_groups(
-            MaxResultsPerPage=1,
-            FinancialEventGroupStartedAfter=(checked_at - timedelta(days=30)).isoformat(),
-        ).payload,
-        role_name="Finances",
-    )
+    if not is_vendor:
+        probe(
+            "settlement_reports_available",
+            lambda: reports_get("GET_V2_SETTLEMENT_REPORT_DATA_FLAT_FILE_V2"),
+            role_name="Settlement Reports",
+        )
+        probe(
+            "finance_reports_available",
+            lambda: client._finances_api().list_financial_event_groups(
+                MaxResultsPerPage=1,
+                FinancialEventGroupStartedAfter=(checked_at - timedelta(days=30)).isoformat(),
+            ).payload,
+            role_name="Finances",
+        )
     probe(
         "data_kiosk_available",
         lambda: client._data_kiosk_api().get_queries(pageSize=1).payload,
@@ -333,40 +333,40 @@ async def detect_brand_analysis_capabilities(
             ).payload,
             role_name="Catalog Items",
         )
-        if not getattr(client, "is_vendor", False):
+        if not is_vendor:
             probe(
                 "product_pricing_available",
                 lambda: client._products_api().get_item_offers(asin=sample_asin, item_condition="New").payload,
                 role_name="Product Pricing",
             )
-        else:
-            result.last_error_by_capability["product_pricing_available"] = "Product Pricing: seller-only SP-API endpoint"
     else:
         result.last_error_by_capability["catalog_items_available"] = "Catalog Items: no sample ASIN available for a safe probe"
-        result.last_error_by_capability["product_pricing_available"] = "Product Pricing: no sample ASIN available for a safe probe"
+        if not is_vendor:
+            result.last_error_by_capability["product_pricing_available"] = "Product Pricing: no sample ASIN available for a safe probe"
 
-    if sample_asin and sample_price is not None and not getattr(client, "is_vendor", False):
+    currency = _CURRENCY_BY_MARKETPLACE.get((getattr(account, "marketplace_country", None) or "").upper())
+    if not is_vendor and sample_asin and sample_price is not None and currency:
         probe(
             "product_fees_available",
             lambda: client._product_fees_api().get_product_fees_estimate_for_asin(
                 sample_asin,
                 price=float(sample_price),
-                currency="EUR",
+                currency=currency,
                 marketplace_id=client.marketplace.marketplace_id,
                 is_fba=True,
             ).payload,
             role_name="Product Fees",
         )
-    else:
+    elif not is_vendor:
         result.last_error_by_capability["product_fees_available"] = (
-            "Product Fees: no sample ASIN/price available for a safe estimate"
+            "Product Fees: unknown marketplace currency" if not currency
+            else "Product Fees: no sample ASIN/price available for a safe estimate"
         )
 
     probe(
         "aplus_available",
         lambda: client._aplus_content_api().search_content_documents(
             marketplaceId=client.marketplace.marketplace_id,
-            pageSize=1,
         ).payload,
         role_name="A+ Content / Brand Registry",
     )
@@ -374,11 +374,19 @@ async def detect_brand_analysis_capabilities(
     if not result.capabilities["aplus_available"] and "aplus_available" in result.last_error_by_capability:
         result.last_error_by_capability["brand_registry_available_or_inferred"] = result.last_error_by_capability["aplus_available"]
 
-    if sample_sku and account.seller_id:
+    listing_id = account.seller_id if not is_vendor else None
+    if sample_sku and is_vendor:
+        # Vendor group IDs do not identify a listing. Reuse the vendor code
+        # already resolved for this account by the catalogue monitor.
+        from app.services.catalog_monitor.repository import CatalogMonitorRepository
+
+        capability = await CatalogMonitorRepository(db).capability(account.id)
+        listing_id = capability.vendor_code if capability else None
+    if sample_sku and listing_id:
         probe(
             "listings_available",
             lambda: client._listings_api().get_listings_item(
-                sellerId=account.seller_id,
+                sellerId=listing_id,
                 sku=sample_sku,
                 marketplaceIds=[client.marketplace.marketplace_id],
                 includedData=["summaries"],
@@ -386,7 +394,7 @@ async def detect_brand_analysis_capabilities(
             role_name="Listings Items",
         )
     else:
-        result.last_error_by_capability["listings_available"] = "Listings Items: no seller_id/SKU available for a safe probe"
+        result.last_error_by_capability["listings_available"] = "Listings Items: no listing identifier/SKU available for a safe probe"
 
     if persist:
         await persist_brand_analysis_capabilities(db, result)

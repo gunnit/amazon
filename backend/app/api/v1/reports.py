@@ -365,7 +365,7 @@ async def get_advertising_data(
     offset: int = Query(default=0, ge=0),
 ):
     """Get advertising performance data in the campaign's console window."""
-    from app.services.ads_attribution import console_metric, console_sales, console_units
+    from app.services.ads_attribution import console_orders, console_sales, console_units, is_sponsored_products
     from app.services.catalog_service import _marketplace_currency
     if start_date > end_date:
         raise HTTPException(
@@ -386,8 +386,7 @@ async def get_advertising_data(
             AmazonAccount.marketplace_country,
             console_sales(AdvertisingMetrics).label("native_sales"),
             console_units(AdvertisingMetrics).label("native_units"),
-            console_metric(AdvertisingMetrics, AdvertisingMetrics.attributed_orders,
-                           AdvertisingMetrics.attributed_orders_14d).label("native_orders"),
+            console_orders(AdvertisingMetrics).label("native_orders"),
             AdvertisingCampaign.campaign_id.label("external_campaign_id"),
             AdvertisingCampaign.campaign_name,
             AdvertisingCampaign.campaign_type,
@@ -426,8 +425,13 @@ async def get_advertising_data(
             attributed_sales=row.native_sales,
             attributed_units=row.native_units,
             attributed_orders=row.native_orders,
-            attributed_sales_7d=row.AdvertisingMetrics.attributed_sales_7d,
-            attributed_units_ordered_7d=row.AdvertisingMetrics.attributed_units_ordered_7d,
+            # SB/SD store native metrics in the historical 7d columns.
+            attributed_sales_7d=(
+                row.AdvertisingMetrics.attributed_sales_7d if is_sponsored_products(row.campaign_type) else None
+            ),
+            attributed_units_ordered_7d=(
+                row.AdvertisingMetrics.attributed_units_ordered_7d if is_sponsored_products(row.campaign_type) else None
+            ),
             ctr=row.AdvertisingMetrics.ctr,
             cpc=row.AdvertisingMetrics.cpc,
             acos=row.AdvertisingMetrics.cost * 100 / row.native_sales if row.native_sales else None,

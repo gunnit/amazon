@@ -319,11 +319,19 @@ class AdvertisingAPIClient:
         self.client_secret = client_secret
         self.refresh_token = refresh_token
         self.base_url = (base_url or resolve_ads_base_url(marketplace_country)).rstrip("/")
+        self.marketplace_country = marketplace_country.upper()
+        self.reporting_v1 = None
         self.timeout = timeout
         self._client = httpx.Client(timeout=self.timeout)
         self._access_token: str | None = None
         self._access_token_expires_at: datetime | None = None
         self.report_creation_times: dict[str, datetime] = {}
+
+    def configure_reporting(self, account_type: str) -> None:
+        """Select the attribution window and enable unified reporting for this account."""
+        from app.core.amazon.reporting_v1 import ReportingV1
+
+        self.reporting_v1 = ReportingV1(self, account_type)
 
     def close(self) -> None:
         """Close the underlying HTTP client."""
@@ -397,8 +405,9 @@ class AdvertisingAPIClient:
         request_headers = dict(headers or {})
         if authenticated:
             request_headers["Authorization"] = f"Bearer {self._ensure_access_token()}"
-            request_headers["Amazon-Advertising-API-ClientId"] = self.client_id
-            if profile_id:
+            unified = path.startswith("/adsApi/v1/")
+            request_headers["Amazon-Ads-ClientId" if unified else "Amazon-Advertising-API-ClientId"] = self.client_id
+            if profile_id and not unified:
                 request_headers["Amazon-Advertising-API-Scope"] = str(profile_id)
 
         response = self._client.request(
@@ -419,9 +428,21 @@ class AdvertisingAPIClient:
                 headers=request_headers,
             )
 
+        if path.startswith("/adsApi/v1/") and response.status_code >= 400 and response.status_code != 429:
+            code = {401: "ADS_UNAUTHORIZED", 403: "ADS_UNAUTHORIZED", 410: "REPORT_EXPIRED"}.get(
+                response.status_code, "ADVERTISING_REQUEST_FAILED"
+            )
+            raise AmazonAPIError(f"Reporting v1 returned HTTP {response.status_code} on {path}", error_code=code)
+
+        # Signed report locations must never be included in journal errors.
+        if not authenticated and not response.is_success and response.status_code != 429:
+            raise AmazonAPIError(f"Report download returned HTTP {response.status_code}",
+                                 error_code="REPORT_DOWNLOAD_FAILED")
+
         if response.status_code == 429:
+            target = path if authenticated else "report download"
             exc = AmazonAPIError(
-                f"Advertising API throttled on {method} {url}",
+                f"Advertising API throttled on {method} {target}",
                 error_code="THROTTLED",
             )
             setattr(exc, "retry_after", self._extract_retry_after(response))
@@ -472,53 +493,22 @@ class AdvertisingAPIClient:
     @with_throttle_retry(max_retries=3, base_delay=2.0)
     def list_campaigns(self, profile_id: str) -> list[dict[str, Any]]:
         """Return campaigns across SP, SB, and SD for a profile."""
-        # Paths and media types verified live 2026-07-31: SP/SB list endpoints
-        # return 415 without their versioned Content-Type; SD only has the GET.
-        campaign_types = {
-            "sponsoredProducts": {
-                "primary_path": "/sp/campaigns/list",
-                "media_type": "application/vnd.spCampaign.v3+json",
-                "legacy_path": "/v2/sp/campaigns",
-            },
-            "sponsoredBrands": {
-                "primary_path": "/sb/v4/campaigns/list",
-                "media_type": "application/vnd.sbcampaignresource.v4+json",
-                "legacy_path": "/v2/hsa/campaigns",
-            },
-            "sponsoredDisplay": {
-                "primary_path": None,
-                "legacy_path": "/sd/campaigns",
-            },
-        }
         campaigns: list[dict[str, Any]] = []
 
-        for campaign_type, config in campaign_types.items():
+        # SP and SB use versioned POST endpoints. Preserve failures from these
+        # calls instead of masking them with requests to legacy v2 routes.
+        for campaign_type, path, media_type in (
+            ("sponsoredProducts", "/sp/campaigns/list", "application/vnd.spCampaign.v3+json"),
+            ("sponsoredBrands", "/sb/v4/campaigns/list", "application/vnd.sbcampaignresource.v4+json"),
+        ):
             next_token: str | None = None
+            seen_tokens = set()
             while True:
-                if config["primary_path"]:
-                    media_type = config["media_type"]
-                    try:
-                        response = self._request(
-                            "POST",
-                            config["primary_path"],
-                            profile_id=profile_id,
-                            json_body=self._campaign_list_payload(next_token),
-                            headers={"Content-Type": media_type, "Accept": media_type},
-                        )
-                    except AmazonAPIError as exc:
-                        if exc.error_code != "ADVERTISING_REQUEST_FAILED":
-                            raise
-                        response = self._request(
-                            "GET",
-                            config["legacy_path"],
-                            profile_id=profile_id,
-                        )
-                else:
-                    response = self._request(
-                        "GET",
-                        config["legacy_path"],
-                        profile_id=profile_id,
-                    )
+                response = self._request(
+                    "POST", path, profile_id=profile_id,
+                    json_body=self._campaign_list_payload(next_token),
+                    headers={"Content-Type": media_type, "Accept": media_type},
+                )
                 payload = response.json()
                 items = payload if isinstance(payload, list) else (
                     payload.get("campaigns")
@@ -542,6 +532,28 @@ class AdvertisingAPIClient:
                 )
                 if not next_token:
                     break
+                if next_token in seen_tokens:
+                    raise AmazonAPIError(f"Repeated campaign page token on {path}", error_code="ADS_PAGINATION")
+                seen_tokens.add(next_token)
+
+        # SD returns an array, using a zero-based offset rather than a token.
+        offset, count = 0, 100
+        seen_pages = set()
+        while True:
+            page = self._request(
+                "GET", "/sd/campaigns", profile_id=profile_id,
+                params={"startIndex": offset, "count": count},
+            ).json()
+            if not isinstance(page, list):
+                raise AmazonAPIError("Expected a campaign array on /sd/campaigns", error_code="ADS_PAGINATION")
+            page_ids = tuple(item.get("campaignId") for item in page)
+            if page_ids in seen_pages:
+                raise AmazonAPIError("Repeated campaign page on /sd/campaigns", error_code="ADS_PAGINATION")
+            seen_pages.add(page_ids)
+            campaigns.extend({**item, "campaignType": "sponsoredDisplay"} for item in page)
+            if len(page) < count:
+                break
+            offset += len(page)
 
         return campaigns
 
@@ -613,6 +625,9 @@ class AdvertisingAPIClient:
     def request_report_once(self, profile_id: str, report_type: str | dict[str, Any], date_range: Any) -> str:
         """Submit once so a durable caller can defer a throttle without holding locks."""
         start_date, end_date = self._normalize_date_range(date_range)
+        if self.reporting_v1 is not None:
+            return self.reporting_v1.submit(profile_id, report_type, start_date, end_date)
+
         config = self._resolve_report_config(report_type)
 
         body = {
@@ -733,6 +748,11 @@ class AdvertisingAPIClient:
 
     def download_report_if_ready(self, profile_id: str, report_id: str) -> Any:
         """Check status once; a later scheduled run resumes a pending report."""
+        if report_id.startswith("v1:"):
+            if self.reporting_v1 is None:
+                raise AmazonAPIError("Reporting account required", error_code="ADS_PROFILE_CHANGED")
+            return self.reporting_v1.download_if_ready(profile_id, report_id)
+        # Unprefixed receipts were issued by v3 before cutover. Drain them in place.
         location = self._report_location_if_ready(profile_id, report_id)
         if location is None:
             return None
@@ -744,4 +764,12 @@ class AdvertisingAPIClient:
     @with_throttle_retry(max_retries=3, base_delay=2.0)
     def download_report(self, profile_id: str, report_id: str) -> Any:
         """Poll until a report is ready, then download and decode the GZIP JSON payload."""
+        if report_id.startswith("v1:"):
+            for attempt in range(settings.AMAZON_ADS_REPORT_POLL_MAX_ATTEMPTS):
+                rows = self.download_report_if_ready(profile_id, report_id)
+                if rows is not None:
+                    return rows
+                if attempt + 1 < settings.AMAZON_ADS_REPORT_POLL_MAX_ATTEMPTS:
+                    time.sleep(settings.AMAZON_ADS_REPORT_POLL_INTERVAL_SECONDS)
+            raise AmazonAPIError("Advertising report timed out", error_code="REPORT_TIMEOUT")
         return self._download_report_location(self._poll_report_location(profile_id, report_id))

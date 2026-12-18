@@ -725,8 +725,8 @@ export interface AdvertisingMetricsItem {
   attributed_sales: number | string | null
   attributed_units: number | null
   attributed_orders: number | null
-  attributed_sales_7d: number | string
-  attributed_units_ordered_7d: number
+  attributed_sales_7d: number | string | null
+  attributed_units_ordered_7d: number | null
   ctr: number | string | null
   cpc: number | string | null
   acos: number | string | null

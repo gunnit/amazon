@@ -50,6 +50,43 @@ async def scope():
         await engine.dispose()
 
 
+async def test_search_orders_replay_replaces_own_lines_and_never_moves_an_order(scope):
+    from decimal import Decimal
+
+    from app.core.amazon.seller_orders import normalize_order
+    from app.models.order import Order, OrderItem
+
+    db, account, _ = scope
+    service = DataExtractionService(db)
+    other = AmazonAccount(organization_id=account.organization_id, account_type=AccountType.SELLER,
+                          account_name="other", marketplace_id=account.marketplace_id, marketplace_country="IT")
+    db.add(other)
+    await db.flush()
+    raw = {
+        "orderId": uuid4().hex, "createdTime": "2026-11-21T10:15:00Z",
+        "salesChannel": {"marketplaceId": account.marketplace_id},
+        "fulfillment": {"fulfillmentStatus": "SHIPPED", "fulfilledBy": "MERCHANT"},
+        "proceeds": {"grandTotal": {"currencyCode": "EUR", "amount": "34.50"}},
+        "orderItems": [{"quantityOrdered": 2, "product": {"asin": "B0TEST0001"}, "proceeds": {
+            "breakdowns": [{"type": "ITEM", "subtotal": {"currencyCode": "EUR", "amount": "31.20"}}],
+        }}],
+    }
+    order = normalize_order(raw, account.marketplace_id, status_only=False)
+    assert await service._persist_orders(account, [order]) == (1, 1)
+    assert await service._persist_orders(account, [order]) == (1, 1)
+    with pytest.raises(AmazonAPIError, match="identity conflict"):
+        await service._persist_orders(other, [order])
+    raw["fulfillment"]["fulfillmentStatus"] = "CANCELLED"
+    await service._refresh_order_statuses(account, [normalize_order(raw, account.marketplace_id, status_only=True)])
+    header, item = (await db.execute(select(Order, OrderItem).join(OrderItem).where(
+        Order.amazon_order_id == raw["orderId"]
+    ))).one()
+    assert header.account_id == account.id and header.order_status == "Canceled"
+    assert header.number_of_items == item.quantity == 2
+    assert header.fulfillment_channel == "MFN" and header.currency == "EUR"
+    assert header.order_total == Decimal("34.50") and item.item_price == Decimal("31.20")
+
+
 def _report(day, units, orders=1, child=True):
     values = {"unitsOrdered": units, "totalOrderItems": orders,
               "orderedProductSales": {"amount": 10 * units, "currencyCode": "EUR"}}

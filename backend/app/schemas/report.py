@@ -123,8 +123,8 @@ class AdvertisingMetricsResponse(BaseModel):
     attributed_units: int | None
     attributed_orders: int | None
     cost: Decimal
-    attributed_sales_7d: Decimal
-    attributed_units_ordered_7d: int
+    attributed_sales_7d: Decimal | None
+    attributed_units_ordered_7d: int | None
     ctr: Optional[Decimal]
     cpc: Optional[Decimal]
     acos: Optional[Decimal]

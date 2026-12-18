@@ -1,7 +1,6 @@
 """Fetch one complete, scoped observation using authenticated first-party reads."""
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, ROUND_CEILING
-import re
 from zoneinfo import ZoneInfo
 
 from app.core.amazon.advertising_client import ADS_API_ENDPOINTS, AdvertisingAPIClient
@@ -26,21 +25,32 @@ class ReadClient(AdvertisingAPIClient):
                          config.ads_refresh_token.get_secret_value(), config.country,
                          base_url=ADS_API_ENDPOINTS["EU"], timeout=15)
 
+    def list_profiles(self):
+        """Resolve v1 currency without widening the collector's profile grant."""
+        return [self._request("GET", f"/v2/profiles/{self.grant.profile_id}").json()]
+
     def _request(self, method, path, **kwargs):
         g = self.grant
         profile = f"/v2/profiles/{g.profile_id}"
         allowed = (
-            method == "GET" and (path in {
+            method == "GET" and path in {
                 profile, f"/sp/campaigns/{g.campaign_id}/budgetRules", "/streams/subscriptions",
-            } or re.fullmatch(r"/reporting/reports/[A-Za-z0-9_-]{1,100}", path))
+            }
             or method == "POST" and path in {
-                "/reporting/reports", "/sp/rules/optimization/search", "/sp/campaigns/budget/usage",
+                "/adsApi/v1/query/advertiserAccounts", "/adsApi/v1/create/reports", "/adsApi/v1/retrieve/reports",
+                "/sp/rules/optimization/search", "/sp/campaigns/budget/usage",
                 *(f"/sp/{entity}/list" for entity in MEDIA),
             }
         )
         require(allowed and not kwargs.get("absolute_url") and kwargs.get("authenticated", True)
                 and kwargs.get("profile_id") == (None if path == profile else g.profile_id)
                 and self.base_url == ADS_API_ENDPOINTS["EU"] and not self._client.follow_redirects)
+        if path == "/adsApi/v1/create/reports":
+            # Reporting v1 places the advertiser scope in the request body.
+            reporter, body = self.reporting_v1, kwargs.get("json_body")
+            require(reporter and reporter.profile == g.profile_id and reporter.advertiser
+                    and isinstance(body, dict)
+                    and body.get("accessRequestedAccounts") == [{"advertiserAccountId": reporter.advertiser}])
         return super()._request(method, path, **kwargs)
 
 
@@ -99,7 +109,8 @@ def _daily_reports(client, cfg):
         history = reports.fetch_reports(*args, cfg.account_type, g.timezone, clock(), cfg.state_dir)
     except reports.Pending:
         history = None
-    cost, created = reports.fetch_spend(*args, g.campaign_id, g.timezone, clock(), cfg.state_dir)
+    cost, created = reports.fetch_spend(*args, g.campaign_id, g.timezone, clock(), cfg.state_dir,
+                                        account_type=cfg.account_type)
     if not history:
         raise reports.Pending()
     return history, cost, created

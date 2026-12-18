@@ -22,7 +22,7 @@ from app.services.ads_automation.provider import ProviderError
 from test_ads_automation_api import DB, NOW, WINDOW, export, qa
 from test_ads_automation_execution import live
 from test_ads_collector_mapping import AUTH, SETTINGS, item, page, wire
-from test_ads_collector_reports import api
+from test_ads_collector_reports import api, v1_row
 
 integration = pytest.mark.skipif(not DB, reason="local ADS_AUTOMATION_TEST_DATABASE_URL required")
 
@@ -69,7 +69,12 @@ def test_never_echo_secrets_or_sign_an_upload(tmp_path, isolated, monkeypatch, c
 @pytest.mark.parametrize("method,path,profile", [
     ("PUT", "/sp/keywords", "112"), ("PUT", "/sp/campaigns", "112"),
     ("POST", "/sp/campaigns", "112"), ("GET", "/v2/profiles/999", None),
+    ("GET", "/v2/profiles", None),
     ("POST", "/reporting/reports", "999"), ("GET", "/reporting/reports/../other", "112"),
+    ("POST", "/reporting/reports", "112"), ("GET", "/reporting/reports/receipt", "112"),
+    ("POST", "/adsApi/v1/delete/reports", "112"), ("POST", "/adsApi/v1/create/campaigns", "112"),
+    ("POST", "/adsApi/v1/query/advertiserAccounts", "999"), ("POST", "/adsApi/v1/create/reports", "999"),
+    ("POST", "/adsApi/v1/retrieve/reports", None),
     ("POST", "/streams/subscriptions", "112"),
 ])
 def test_read_client_denies_mutations_and_cross_profile_requests(method, path, profile):
@@ -79,6 +84,26 @@ def test_read_client_denies_mutations_and_cross_profile_requests(method, path, p
     client._client = SimpleNamespace(follow_redirects=False)
     with pytest.raises(Stop):
         client._request(method, path, profile_id=profile)
+
+
+def test_read_client_allows_scoped_v1_reports_without_live_provider_or_database(api):
+    from test_ads_collector_reports import NOW as report_time
+    config = SimpleNamespace(
+        grant=SimpleNamespace(profile_id="111", campaign_id="123", client_id="fixture"),
+        country="IT", ads_client_secret=SimpleNamespace(get_secret_value=lambda: "secret"),
+        ads_refresh_token=SimpleNamespace(get_secret_value=lambda: "private-refresh"),
+    )
+    with patch("app.core.amazon.advertising_client.httpx.Client", return_value=api.client._client):
+        client = sources.ReadClient(config)
+    args = (client, "111", "acct", "seller", "Europe/Rome", report_time, api.path)
+    with pytest.raises(reports.Pending):
+        reports.fetch_reports(*args)
+    targeting, products = reports.fetch_reports(*args)
+    assert targeting.rows[0].adGroupId == products.rows[0].adGroupId == "32"
+    assert len(api.created) == len(api.polls) == len(api.fetched) == 2
+    with pytest.raises(Stop):
+        client._request("POST", "/adsApi/v1/create/reports", profile_id="111",
+                        json_body={"accessRequestedAccounts": [{"advertiserAccountId": "another-advertiser"}]})
 
 
 @pytest.mark.asyncio
@@ -146,8 +171,8 @@ async def setup(isolated, live, api, wire, monkeypatch, tmp_path):
 
     def request(req):
         assert req.method in {"GET", "POST"}
-        if req.url.path.startswith("/reporting"):
-            assert req.headers["amazon-advertising-api-scope"] == "112"
+        if req.url.path.startswith("/adsApi/v1/"):
+            assert "amazon-advertising-api-scope" not in req.headers
             assert req.headers["authorization"] == "Bearer fake-token"
             req.headers["authorization"] = "Bearer fixture-oauth"
             return api.client._client.send(req)
@@ -178,15 +203,17 @@ async def setup(isolated, live, api, wire, monkeypatch, tmp_path):
         await worker.run(path)
     assert not root.submissions and len(api.created) == 3
     for doc in api.status.values():
-        doc.update(createdAt=NOW.isoformat(), generatedAt=NOW.isoformat(), updatedAt=NOW.isoformat(),
-                   urlExpiresAt=(NOW + timedelta(hours=1)).isoformat(),
-                   url=doc["url"].replace("20261216", "20261217"))
+        doc.update(creationDateTime=NOW.isoformat(), completedDateTime=NOW.isoformat(),
+                   lastUpdatedDateTime=NOW.isoformat())
+        part = doc["completedReportParts"][0]
+        part.update(urlExpirationDateTime=(NOW + timedelta(hours=1)).isoformat(),
+                    url=part["url"].replace("20261216", "20261217"))
     original = export(live.qa.account)
     for name in ("targeting", "products"):
         report = original["bundle"][name]
         rows = report["rows"]
-        api.documents[report["report_type"]] = rows + [dict(rows[0], campaignId=999)]
-    api.documents["spCampaigns"] = [dict(campaignId="123", date="2026-12-18", cost=3.25)]
+        api.documents[report["report_type"]] = [v1_row(row, "112") for row in rows + [dict(rows[0], campaignId=999)]]
+    api.documents["spCampaigns"] = [v1_row(dict(campaignId="123", date="2026-12-18", cost=3.25), "112")]
     root.wire = wire[1]
     root.wire.extend([AUTH, page(item("SKU-1", "B00000TEST"))])
     return root
@@ -229,9 +256,9 @@ async def test_untrusted_or_incomplete_sources_do_not_reach_a_proposal(setup, de
     elif defect == "stale":
         r.skew = timedelta(minutes=6)
     elif defect == "spend":
-        r.docs["spCampaigns"][0]["campaignId"] = "777"
+        r.docs["spCampaigns"][0]["campaign.id"] = "777"
     elif defect == "report":
-        r.receipts["spTargeting"]["url"] = "https://untrusted.invalid/malicious"
+        r.receipts["spTargeting"]["completedReportParts"][0]["url"] = "https://untrusted.invalid/malicious"
     elif defect == "key":
         r.cfg["grant"]["collector_public_key"] = "X" * 44
     elif defect == "scope":
@@ -275,7 +302,7 @@ async def test_subscription_binding_and_hourly_preview(setup, monkeypatch):
         await worker.run(r.path)
     assert not r.submissions
     r.subscriptions[0]["status"] = "ACTIVE"
-    r.docs["spCampaigns"][0]["cost"] = 6.50
+    r.docs["spCampaigns"][0]["metric.totalCost"] = 6.50
     await worker.run(r.path)
     assert float(r.submissions[0]["export"]["bundle"]["daily_spend"]) == 6.5
     assert (await r.live.plan(rule=WINDOW))["operation"]["status"] == "preview"

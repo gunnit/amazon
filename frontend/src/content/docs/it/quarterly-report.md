@@ -41,6 +41,6 @@ Gli insight sono scritti dall'intelligenza artificiale quando il servizio è dis
 - Gli account **vendor** non hanno i termini di ricerca di Brand Analytics.
 - La spesa pubblicitaria non si può calcolare con un filtro per brand o categoria.
 - Gli importi di paesi con valuta diversa sono sommati senza conversione in euro.
-- I dati pubblicitari partono dal 28/04/2026 (vedi Limiti noti).
+- Prima di interpretare le variazioni di spesa o vendite, verifica la copertura dei dati Ads per ogni trimestre e formato pubblicitario (vedi Limiti noti).
 
 Ogni mancanza è elencata nelle **Note sui dati**.

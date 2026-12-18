@@ -197,7 +197,8 @@ def _normalize_ads_profile(profile: dict) -> AdvertisingProfileResponse:
         or profile.get("type")
     )
     marketplace_id = (
-        profile.get("marketplaceId")
+        account_info.get("marketplaceStringId")
+        or profile.get("marketplaceId")
         or profile.get("marketplace_id")
         or account_info.get("marketplaceId")
         or account_info.get("marketplace_id")

@@ -943,7 +943,7 @@ class ExportService:
                              _percent_change(current_summary["attributed_sales"], previous_summary["attributed_sales"]) if previous_summary else None, current_summary["currency"] or ""),
             self._metric_row(lang, "advertising", "attributed_units", current_summary["attributed_units"],
                              previous_summary["attributed_units"] if previous_summary else "",
-                             _percent_change(float(current_summary["attributed_units"]), float(previous_summary["attributed_units"])) if previous_summary else None, "units_unit"),
+                             _percent_change(current_summary["attributed_units"], previous_summary["attributed_units"]) if previous_summary else None, "units_unit"),
             self._metric_row(lang, "advertising", "impressions", current_summary["impressions"],
                              previous_summary["impressions"] if previous_summary else "",
                              _percent_change(float(current_summary["impressions"]), float(previous_summary["impressions"])) if previous_summary else None, "count_unit"),
@@ -1159,7 +1159,7 @@ class ExportService:
                     "attributed_units",
                     current_summary["attributed_units"],
                     previous_summary["attributed_units"] if previous_summary else "",
-                    _percent_change(float(current_summary["attributed_units"]), float(previous_summary["attributed_units"])) if previous_summary else None,
+                    _percent_change(current_summary["attributed_units"], previous_summary["attributed_units"]) if previous_summary else None,
                     "units_unit",
                 ),
                 self._metric_row(
@@ -1709,8 +1709,8 @@ class ExportService:
                 func.sum(AdvertisingMetrics.impressions).label("impressions"),
                 func.sum(AdvertisingMetrics.clicks).label("clicks"),
                 func.sum(AdvertisingMetrics.cost).label("spend"),
-                func.sum(console_sales(AdvertisingMetrics)).label("sales"),
-                func.sum(console_units(AdvertisingMetrics)).label("units"),
+                complete_sum(console_sales(AdvertisingMetrics)).label("sales"),
+                complete_sum(console_units(AdvertisingMetrics)).label("units"),
                 func.count(func.distinct(AdvertisingMetrics.campaign_id)).label("campaigns"),
             )
             .where(
@@ -1728,7 +1728,8 @@ class ExportService:
         impressions = _as_int(row.impressions)
         clicks = _as_int(row.clicks)
         spend = _round(_as_float(row.spend))
-        sales = _round(_as_float(row.sales))
+        confirmed_empty = not row.campaigns and coverage == "full"
+        sales = _round(_as_float(row.sales)) if row.sales is not None or confirmed_empty else None
 
         return {
             "impressions": impressions,
@@ -1737,11 +1738,11 @@ class ExportService:
             "currency": currency,
             "spend": spend if currency and coverage != "none" else None,
             "attributed_sales": sales if currency and coverage != "none" else None,
-            "attributed_units": _as_int(row.units),
+            "attributed_units": _as_int(row.units) if row.units is not None or confirmed_empty else None,
             "ctr": _round(clicks * 100 / impressions) if impressions else None,
             "cpc": _round(spend / clicks) if currency and clicks else None,
             "acos": _round(spend * 100 / sales) if currency and sales else None,
-            "roas": _round(sales / spend) if currency and spend else None,
+            "roas": _round(sales / spend) if currency and spend and sales is not None else None,
             "active_campaigns": _as_int(row.campaigns),
         }
 
@@ -1807,8 +1808,8 @@ class ExportService:
                 func.sum(AdvertisingMetrics.impressions).label("impressions"),
                 func.sum(AdvertisingMetrics.clicks).label("clicks"),
                 func.sum(AdvertisingMetrics.cost).label("spend"),
-                func.sum(console_sales(AdvertisingMetrics)).label("attributed_sales"),
-                func.sum(console_units(AdvertisingMetrics)).label("attributed_units"),
+                complete_sum(console_sales(AdvertisingMetrics)).label("attributed_sales"),
+                complete_sum(console_units(AdvertisingMetrics)).label("attributed_units"),
             )
             .select_from(AdvertisingMetrics)
             .join(AdvertisingCampaign, AdvertisingCampaign.id == AdvertisingMetrics.campaign_id)
@@ -1828,7 +1829,7 @@ class ExportService:
                 AdvertisingCampaign.state,
                 AdvertisingCampaign.daily_budget,
             )
-            .order_by(func.sum(AdvertisingMetrics.cost).desc(), func.sum(console_sales(AdvertisingMetrics)).desc())
+            .order_by(func.sum(AdvertisingMetrics.cost).desc(), complete_sum(console_sales(AdvertisingMetrics)).desc())
         )
 
         rows = (await self.db.execute(query)).all()
@@ -1839,7 +1840,7 @@ class ExportService:
         clicks = _as_int(row.clicks)
         impressions = _as_int(row.impressions)
         spend = _as_float(row.spend)
-        sales = _as_float(row.attributed_sales)
+        sales = _as_float(row.attributed_sales) if row.attributed_sales is not None else None
 
         data = {
             "account_name": row.account_name,
@@ -1852,12 +1853,12 @@ class ExportService:
             "impressions": impressions,
             "clicks": clicks,
             "spend": _round(spend),
-            "attributed_sales": _round(sales),
-            "attributed_units": _as_int(row.attributed_units),
+            "attributed_sales": _round(sales) if sales is not None else None,
+            "attributed_units": _as_int(row.attributed_units) if row.attributed_units is not None else None,
             "ctr": _round(clicks * 100 / impressions) if impressions else None,
             "cpc": _round(spend / clicks) if clicks else None,
             "acos": _round(spend * 100 / sales) if sales else None,
-            "roas": _round(sales / spend) if spend else None,
+            "roas": _round(sales / spend) if spend and sales is not None else None,
         }
         if include_date:
             data["report_date"] = row.report_date

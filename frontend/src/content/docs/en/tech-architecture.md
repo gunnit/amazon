@@ -52,29 +52,31 @@ That is why it gets its own terminal error code, `LWA_SECRET_EXPIRED`, in `class
 
 The UI age indicator does not need a migration: the age is read from the **Fernet timestamp embedded in the stored token** (bytes 1..9, no decryption). It therefore measures when the secret was *saved here*, not when Amazon *issued* it, so it under-estimates the true age — which is why the preventive notice in Settings starts at 120 days, well before 180.
 
-## Real window caps per data source
+## Sync windows by data source
 
-These numbers are not guesses; they are Amazon's limits, several of them measured live against the API. They live as commented constants in `app/services/data_extraction.py` and `app/services/extraction_runner.py`.
+These settings include provider limits and application defaults. See `app/services/data_extraction.py` and `app/services/extraction_runner.py`.
 
-| Source | Cap | Constant |
+| Source | Window | Constant |
 | --- | --- | --- |
 | Seller sales history | 24 months (Sales & Traffic hard 2-year cap) | `DEFAULT_BACKFILL_MONTHS` |
 | Vendor sales history | 48 months — verified live: 48 months back returned data, 51 months FATALed | `VENDOR_BACKFILL_MAX_MONTHS` |
 | Vendor sales report, `reportPeriod=DAY` | 15 days per request; Amazon FATALs on longer windows | `VENDOR_DAY_WINDOW_MAX_DAYS` |
 | Vendor publish lag | 4 days — the current incomplete period is never requested | `VENDOR_REPORT_LAG_DAYS` |
 | Routine vendor sync window | 35 days rolling, to absorb restatements | `VENDOR_SYNC_DEFAULT_DAYS` |
-| Ads report request | 31 days per report | `ADS_REPORT_MAX_WINDOW_DAYS` |
-| Ads lookback, per product | SP 95 / SB 60 / SD 65 days from today | `ADS_LOOKBACK_DAYS` |
-| Daily ads sync | trailing 7 days only | `ADS_SYNC_WINDOW_DAYS` |
+| Ads backfill batch | Up to 31 dates per request | `ADS_REPORT_MAX_WINDOW_DAYS` |
+| Ads backfill targets | SP 95 / SB 60 / SD 65 days from today | `ADS_LOOKBACK_DAYS` |
+| Daily Ads sync | Most recent 31 dates, including today | `ADS_SYNC_WINDOW_DAYS` |
 | Sales gap repair | 730 days back, 2-day publish lag, max 5 re-pulled windows per account per run | `SALES_GAP_*` |
 
 Throttling is handled with explicit cooldowns rather than generic retries: `createReport` defaults to roughly one request per minute, so a backfill waits a full quota window (65s) before giving up on a month — 3 attempts for seller windows, 2 for vendor ones, with a short pause between windows.
 
 The vendor inventory report has its own shape constraint: a **Sunday-aligned weekly window**, because Amazon FATALs on anything else (commit *"Vendor inventory sync"*).
 
-### The trap: ads data older than 7 days is unreachable
+### Ads history and attribution
 
-The daily ads sync only re-pulls a trailing 7-day window. Anything older is unreachable **unless the history backfill runs**. A 16-day auth outage produced exactly that hole. The backfill guard used to look only at the oldest stored row, so once coverage reached Amazon's retention bound it skipped forever and the hole was permanent. `_ads_backfill_needed` now requires coverage at **both ends** and re-runs when the newest row falls outside the sync window.
+Amazon Ads Reporting v1 requires one approved advertiser for the linked profile and country. The daily sync refreshes recent dates to capture delayed conversions. Older gaps require a history backfill. `_ads_backfill_needed` checks the oldest and newest stored dates to catch gaps at either end. A gap inside the period can still escape this check.
+
+The scheduler’s 31-day batches and product lookbacks are application settings. Actual coverage depends on the account, report and available history. Sponsored Products uses 7-day attribution for Sellers and 14-day attribution for Vendors. Sponsored Brands and Sponsored Display use Amazon’s reported totals. Missing alternate windows remain null on new rows, and a refresh preserves earlier measurements for those windows.
 
 ## Backfill: phases, resume, and what PARTIAL means
 

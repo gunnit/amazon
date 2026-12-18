@@ -108,8 +108,8 @@ SELLER_BACKFILL_WINDOW_PAUSE_SECONDS = 2.0
 SELLER_BACKFILL_THROTTLE_COOLDOWN_SECONDS = 65.0
 SELLER_BACKFILL_MAX_WINDOW_ATTEMPTS = 3
 
-# Ads Reporting v3 caps each report request at 31 days and serves a different
-# lookback per ad product (days back from today).
+# Keep the existing journal boundaries, routine refresh and backfill horizons
+# during the v1 transition. These are application choices, not v1 API limits.
 ADS_REPORT_MAX_WINDOW_DAYS = 31
 ADS_LOOKBACK_DAYS = {"sp": 95, "sb": 60, "sd": 65}
 ADS_REPORTS_BY_PRODUCT = {
@@ -118,6 +118,22 @@ ADS_REPORTS_BY_PRODUCT = {
     "sd": ["sd_campaigns", "sd_advertised_product"],
 }
 ADS_CAMPAIGN_TYPES = {"sp": "sponsoredProducts", "sb": "sponsoredBrands", "sd": "sponsoredDisplay"}
+
+
+def _ads_metric_updates(stmt, model, values):
+    """A missing conversion window cannot restate an earlier Amazon measurement."""
+    updates = {}
+    for name in values:
+        if name in {"campaign_id", "date", "asin", "keyword", "match_type"}:
+            continue
+        incoming = stmt.excluded[name]
+        updates[name] = (func.coalesce(incoming, getattr(model, name))
+                         if name.startswith("attributed_") else incoming)
+    return updates
+
+
+def _vendor_sp(report_type, account):
+    return report_type.startswith("sp_") and getattr(account, "account_type", None) == "vendor"
 
 
 def _day_windows(
@@ -297,6 +313,7 @@ class DataExtractionService:
             marketplace_country=account.marketplace_country,
             base_url=credentials.get("base_url"),
         )
+        client.configure_reporting(account.account_type)
         return client, credentials["profile_id"]
 
     async def _touch_sync(self, account: AmazonAccount) -> None:
@@ -427,8 +444,12 @@ class DataExtractionService:
         stmt = pg_insert(Order).values(**values)
         stmt = stmt.on_conflict_do_update(
             index_elements=["amazon_order_id"],
+            # The unique index is global. An overlapping authorization must
+            # never move an existing order and its items to another account.
+            where=(Order.account_id == stmt.excluded.account_id) & (
+                Order.marketplace_id.is_(None) | (Order.marketplace_id == stmt.excluded.marketplace_id)
+            ),
             set_={
-                "account_id": stmt.excluded.account_id,
                 "purchase_date": stmt.excluded.purchase_date,
                 "order_status": stmt.excluded.order_status,
                 "fulfillment_channel": stmt.excluded.fulfillment_channel,
@@ -439,7 +460,10 @@ class DataExtractionService:
             },
         ).returning(Order.id)
         result = await self.db.execute(stmt)
-        return result.scalar_one()
+        order_id = result.scalar_one_or_none()
+        if order_id is None:
+            raise AmazonAPIError("Seller order identity conflict", error_code="ORDER_SCOPE_MISMATCH")
+        return order_id
 
     async def _replace_order_items(self, order_id: int, item_values: List[dict]) -> None:
         """Replace stored order items with the latest payload."""
@@ -478,13 +502,20 @@ class DataExtractionService:
         if not campaign_id:
             return None
 
-        budget = (
-            payload.get("dailyBudget")
-            or payload.get("budget")
-            or payload.get("budgetAmount")
-        )
+        # SP v3 nests the configured amount and period. SB v4 and SD put
+        # them at the top level. Rule-adjusted effectiveBudget is separate.
+        budget_type = payload.get("budgetType")
+        budget = payload.get("dailyBudget")
+        if budget in (None, ""):
+            budget = payload.get("budget")
+        if budget in (None, ""):
+            budget = payload.get("budgetAmount")
         if isinstance(budget, dict):
-            budget = budget.get("amount")
+            budget_type = budget.get("budgetType", budget_type)
+            budget = budget.get("budget", budget.get("amount"))
+        non_daily = str(budget_type or "").upper() not in ("", "DAILY")
+        if non_daily:
+            budget = None
 
         values = {
             "account_id": account.id,
@@ -499,6 +530,9 @@ class DataExtractionService:
         # Breakdown reports can mention a campaign missing from the list feed
         # and omit its name/status. Preserve any metadata already on its row.
         supplied = {key for key, value in values.items() if value is not None}
+        if non_daily:
+            # Clear a previously imported lifetime amount on the next campaign sync.
+            supplied.add("daily_budget")
         values["campaign_name"] = values["campaign_name"] or campaign_id
         values["campaign_type"] = values["campaign_type"] or "unknown"
         values["state"] = values["state"] or "unknown"
@@ -516,26 +550,8 @@ class DataExtractionService:
         """Insert or update campaign/day metrics."""
         stmt = pg_insert(AdvertisingMetrics).values(**values)
         stmt = stmt.on_conflict_do_update(
-            constraint="uq_ad_metrics_campaign_date",
-            set_={
-                "impressions": stmt.excluded.impressions,
-                "clicks": stmt.excluded.clicks,
-                "cost": stmt.excluded.cost,
-                "attributed_sales_1d": stmt.excluded.attributed_sales_1d,
-                "attributed_sales_7d": stmt.excluded.attributed_sales_7d,
-                "attributed_sales_14d": stmt.excluded.attributed_sales_14d,
-                "attributed_sales_30d": stmt.excluded.attributed_sales_30d,
-                "attributed_orders": stmt.excluded.attributed_orders,
-                "attributed_orders_14d": stmt.excluded.attributed_orders_14d,
-                "attributed_units_ordered_1d": stmt.excluded.attributed_units_ordered_1d,
-                "attributed_units_ordered_7d": stmt.excluded.attributed_units_ordered_7d,
-                "attributed_units_ordered_14d": stmt.excluded.attributed_units_ordered_14d,
-                "attributed_units_ordered_30d": stmt.excluded.attributed_units_ordered_30d,
-                "ctr": stmt.excluded.ctr,
-                "cpc": stmt.excluded.cpc,
-                "acos": stmt.excluded.acos,
-                "roas": stmt.excluded.roas,
-            },
+            index_elements=["campaign_id", "date"],
+            set_=_ads_metric_updates(stmt, AdvertisingMetrics, values),
         )
         await self.db.execute(stmt)
 
@@ -1448,21 +1464,23 @@ class DataExtractionService:
         client = self._create_sp_api_client(account, organization)
         raw_orders = await asyncio.to_thread(client.fetch_orders, created_after, created_before)
 
-        await self._touch_sync(account)
-        synced_orders, synced_items = await self._persist_orders(account, client, raw_orders)
-        if synced_orders == len(raw_orders):
-            from app.services.history_evidence import record_interval
-            await record_interval(self.db, account.id, "orders", created_after, created_before)
         # A purchase can be cancelled days after its creation window closed.
-        # A separate change feed keeps the hourly counts current without
-        # requesting all line items again or extending purchase-time evidence.
+        # Finish both reads before this sync takes row locks. The change
+        # feed can be throttled and does not prove purchase-time coverage.
         try:
             updates = await asyncio.to_thread(
                 client.fetch_orders, created_before - timedelta(days=7), created_before, by_update=True,
             )
         except Exception as exc:
             logger.warning("Order status refresh unavailable for %s (%s)", account.id, type(exc).__name__)
-        else:
+            updates = []
+
+        await self._touch_sync(account)
+        synced_orders, synced_items = await self._persist_orders(account, raw_orders)
+        if synced_orders == len(raw_orders):
+            from app.services.history_evidence import record_interval
+            await record_interval(self.db, account.id, "orders", created_after, created_before)
+        if updates:
             await self._refresh_order_statuses(account, updates)
         await self.rebuild_asin_sales_from_orders(
             account, created_after.date(), created_before.date()
@@ -1502,15 +1520,11 @@ class DataExtractionService:
                 ).values(order_status=state))
 
     async def _persist_orders(
-        self, account: AmazonAccount, client, raw_orders: List[Dict[str, Any]]
+        self, account: AmazonAccount, raw_orders: List[Dict[str, Any]]
     ) -> tuple[int, int]:
-        """Upsert raw orders and their items; returns (orders, items) written.
-
-        Fetches items per order with 1 req/s pacing to stay inside the Orders
-        API getOrderItems rate limit."""
+        """Upsert headers and inline items from searchOrders together."""
         synced_orders = 0
         synced_items = 0
-        last_orders_request_at = time.monotonic() - 1.0
 
         for index, raw_order in enumerate(raw_orders, start=1):
             amazon_order_id = raw_order.get("AmazonOrderId") or raw_order.get("amazonOrderId")
@@ -1522,19 +1536,12 @@ class DataExtractionService:
                 logger.debug("Skipping order without required identifiers: %s", raw_order)
                 continue
 
-            elapsed = time.monotonic() - last_orders_request_at
-            if elapsed < 1.0:
-                time.sleep(1.0 - elapsed)
-
-            raw_items = client.fetch_order_items(amazon_order_id)
-            last_orders_request_at = time.monotonic()
+            if raw_order.get("MarketplaceId") != account.marketplace_id:
+                raise AmazonAPIError("Seller order does not belong to this marketplace", error_code="ORDER_SCOPE_MISMATCH")
+            raw_items = raw_order["OrderItems"]
 
             order_total, currency = self._extract_money(
                 raw_order.get("OrderTotal") or raw_order.get("orderTotal")
-            )
-            number_of_items = (
-                self._parse_int(raw_order.get("NumberOfItemsShipped"))
-                + self._parse_int(raw_order.get("NumberOfItemsUnshipped"))
             )
 
             item_values = []
@@ -1562,8 +1569,7 @@ class DataExtractionService:
                     "item_tax": item_tax,
                 })
 
-            if number_of_items == 0 and item_values:
-                number_of_items = sum(item["quantity"] for item in item_values)
+            number_of_items = sum(item["quantity"] for item in item_values)
 
             order_id = await self._upsert_order_record({
                 "account_id": account.id,
@@ -1718,10 +1724,8 @@ class DataExtractionService:
             )
             if window_start_dt >= window_end_dt:
                 continue
-            raw_orders = client.fetch_orders(window_start_dt, window_end_dt)
-            synced_orders, synced_items = await self._persist_orders(
-                account, client, raw_orders
-            )
+            raw_orders = await asyncio.to_thread(client.fetch_orders, window_start_dt, window_end_dt)
+            synced_orders, synced_items = await self._persist_orders(account, raw_orders)
             if synced_orders == len(raw_orders):
                 from app.services.history_evidence import record_interval
                 await record_interval(self.db, account.id, "orders", window_start_dt, window_end_dt)
@@ -2445,20 +2449,24 @@ class DataExtractionService:
 
     def _advertising_rows(self, report_type, payload, account):
         rows = self._extract_report_rows(payload)
-        if report_type.startswith("sp_") and getattr(account, "account_type", None) == "vendor":
-            # Validate the entire source before restating any historical row.
-            for row in rows:
-                try:
-                    sales = Decimal(str(row["sales14d"]))
-                    units = Decimal(str(row["unitsSoldClicks14d"]))
-                    orders = Decimal(str(row["purchases14d"]))
-                    if not all(value.is_finite() for value in (sales, units, orders)):
-                        raise ValueError
-                    if units != int(units) or orders != int(orders):
-                        raise ValueError
-                except (KeyError, TypeError, ValueError, InvalidOperation) as exc:
-                    raise AmazonAPIError(f"{report_type} returned incomplete 14-day conversions",
-                                         error_code="INCOMPLETE_ADS_REPORT") from exc
+        vendor_sp = _vendor_sp(report_type, account)
+        # Validate the entire source before restating any historical row.
+        window = ("14d" if vendor_sp else "7d") if report_type.startswith("sp_") else ""
+        for row in rows:
+            if not vendor_sp and not row.get("_reporting_v1"):
+                continue
+            try:
+                sales = Decimal(str(row["sales" + window]))
+                units = Decimal(str(row["unitsSoldClicks" + window if window else "unitsSold"]))
+                orders = Decimal(str(row["purchases" + window]))
+                if not all(value.is_finite() for value in (sales, units, orders)):
+                    raise ValueError
+                if units != int(units) or orders != int(orders):
+                    raise ValueError
+            except (KeyError, TypeError, ValueError, InvalidOperation) as exc:
+                label = "14-day" if vendor_sp else "native"
+                raise AmazonAPIError(f"{report_type} returned incomplete {label} conversions",
+                                     error_code="INCOMPLETE_ADS_REPORT") from exc
         return rows
 
     def _extract_report_date(self, row: dict[str, Any]) -> date | None:
@@ -2473,7 +2481,7 @@ class DataExtractionService:
         except ValueError:
             return None
 
-    def _extract_units(self, row: dict[str, Any], window: str) -> int:
+    def _extract_units(self, row: dict[str, Any], window: str) -> int | None:
         """Read attributed units sold for a window across SP/SB/SD reports.
 
         Sponsored Products expose per-window ``unitsSoldClicks{window}``.
@@ -2487,9 +2495,9 @@ class DataExtractionService:
             value = row.get(key)
             if value not in (None, ""):
                 return self._int_value(value)
-        return 0
+        return None
 
-    def _extract_sales_amount(self, row: dict[str, Any], window: str) -> Decimal:
+    def _extract_sales_amount(self, row: dict[str, Any], window: str) -> Decimal | None:
         """Read attributed sales for a window across SP/SB/SD reports.
 
         SP exposes ``sales{window}``; SB/SD report a single unsuffixed total
@@ -2502,29 +2510,14 @@ class DataExtractionService:
             value = row.get(key)
             if value not in (None, ""):
                 return self._decimal(value)
-        return Decimal("0")
+        return None
 
     async def _upsert_advertising_asin_metrics(self, values: dict[str, Any]) -> None:
         """Insert or update ASIN-level advertising metrics."""
         stmt = pg_insert(AdvertisingMetricsByAsin).values(**values)
         stmt = stmt.on_conflict_do_update(
             index_elements=["campaign_id", "asin", "date"],
-            set_={
-                "account_id": stmt.excluded.account_id,
-                "impressions": stmt.excluded.impressions,
-                "clicks": stmt.excluded.clicks,
-                "cost": stmt.excluded.cost,
-                "attributed_sales_7d": stmt.excluded.attributed_sales_7d,
-                "attributed_units_ordered_7d": stmt.excluded.attributed_units_ordered_7d,
-                "attributed_orders": stmt.excluded.attributed_orders,
-                "attributed_sales_14d": stmt.excluded.attributed_sales_14d,
-                "attributed_units_ordered_14d": stmt.excluded.attributed_units_ordered_14d,
-                "attributed_orders_14d": stmt.excluded.attributed_orders_14d,
-                "ctr": stmt.excluded.ctr,
-                "cpc": stmt.excluded.cpc,
-                "acos": stmt.excluded.acos,
-                "roas": stmt.excluded.roas,
-            },
+            set_=_ads_metric_updates(stmt, AdvertisingMetricsByAsin, values),
         )
         await self.db.execute(stmt)
 
@@ -2562,6 +2555,7 @@ class DataExtractionService:
                 text("SELECT id FROM amazon_accounts WHERE id = :id FOR KEY SHARE"),
                 {"id": account.id},
             )).scalar_one()
+            unified = getattr(client, "reporting_v1", None) is not None
             if retry_only:
                 from app.config import settings
 
@@ -2572,12 +2566,13 @@ class DataExtractionService:
                     func.coalesce(func.nullif(AmazonAccount.advertising_profile_id, ""),
                                   settings.AMAZON_ADS_PROFILE_ID) == profile_id,
                 ).with_for_update(read=True))
-                if not active or end_date < now.date() - timedelta(days=1):
+                retention = ADS_LOOKBACK_DAYS[report_type[:2]] - 1 if unified else 1
+                if not active or end_date < now.date() - timedelta(days=retention):
                     return None
             requested_at = datetime.now(timezone.utc)
             daily = (end_date == now.date() and (end_date - start_date).days == ADS_REPORT_MAX_WINDOW_DAYS - 1)
             submit = client.request_report
-            if daily or retry_only:
+            if daily or retry_only or unified:
                 submit = getattr(client, "request_report_once", submit)
             try:
                 report_id = await asyncio.to_thread(
@@ -2585,13 +2580,17 @@ class DataExtractionService:
                 )
             except (AmazonAPIError, httpx.HTTPError) as exc:
                 throttled = getattr(exc, "error_code", None) == "THROTTLED"
-                if not retry_only and not (daily and throttled):
+                if not retry_only and not ((daily or unified) and throttled):
                     raise
                 # A 429 has no provider ID to poll. Commit this retry in the
                 # independent journal, even if the outer account sync rolls back.
                 attempts = retry.attempts + 1 if retry else 1
-                if attempts <= 3 and (throttled or isinstance(exc, httpx.HTTPError)):
-                    delay = max(900 * 2 ** (attempts - 1), getattr(exc, "retry_after", None) or 0)
+                # A single LWA application may serve dozens of independent reports.
+                # Keep them eligible across the day, including explicit backfills.
+                shared_limit = unified and throttled
+                if attempts <= (96 if shared_limit else 3) and (throttled or isinstance(exc, httpx.HTTPError)):
+                    base_delay = min(900, 300 * attempts) if shared_limit else 900 * 2 ** (attempts - 1)
+                    delay = max(base_delay, getattr(exc, "retry_after", None) or 0)
                     if delay <= 86400:
                         journal.add(Retry(account_id=account.id, profile_id=profile_id, report_type=report_type,
                                           start_date=start_date, end_date=end_date, attempts=attempts,
@@ -2865,11 +2864,12 @@ class DataExtractionService:
             units_14d = self._extract_units(row, "14d")
             units_30d = self._extract_units(row, "30d")
             purchases = row.get("purchases7d") if report_type == "sp_campaigns" else row.get("purchases")
+            native_sales = (sales_14d if _vendor_sp(report_type, account) else sales_7d) or Decimal(0)
 
             ctr = self._metric_ratio(Decimal(clicks) * Decimal("100"), Decimal(impressions)) if impressions > 0 else Decimal("0")
             cpc = self._metric_ratio(cost, Decimal(clicks)) if clicks > 0 else Decimal("0")
-            acos = self._metric_ratio(cost * Decimal("100"), sales_7d) if sales_7d > 0 else Decimal("0")
-            roas = self._metric_ratio(sales_7d, cost) if cost > 0 else Decimal("0")
+            acos = self._metric_ratio(cost * Decimal("100"), native_sales) if native_sales > 0 else Decimal("0")
+            roas = self._metric_ratio(native_sales, cost) if cost > 0 else Decimal("0")
 
             await self._upsert_advertising_metrics(
                 {
@@ -2989,7 +2989,12 @@ class DataExtractionService:
                 "attributed_orders": 0,
                 "attributed_sales_14d": Decimal(0), "attributed_units_ordered_14d": 0, "attributed_orders_14d": 0,
             })
+            # SB/SD native figures use the legacy unsuffixed/7d columns.
+            # A total requires a measurement from every contributing ad group.
             for name, field, parse in (
+                ("attributed_sales_7d", sales_field, self._decimal),
+                ("attributed_units_ordered_7d", units_field, self._int_value),
+                ("attributed_orders", orders_field, self._int_value),
                 ("attributed_sales_14d", "sales14d", self._decimal),
                 ("attributed_units_ordered_14d", "unitsSoldClicks14d", self._int_value),
                 ("attributed_orders_14d", "purchases14d", self._int_value),
@@ -3001,13 +3006,6 @@ class DataExtractionService:
             metrics["impressions"] += self._int_value(row.get("impressions"))
             metrics["clicks"] += self._int_value(row.get("clicks"))
             metrics["cost"] += self._decimal(row.get("cost"))
-            # The legacy column names also store native SB/SD attribution, as in campaign totals.
-            metrics["attributed_sales_7d"] += self._decimal(row.get(sales_field))
-            metrics["attributed_units_ordered_7d"] += self._int_value(row.get(units_field))
-            if row.get(orders_field) in (None, ""):
-                metrics["attributed_orders"] = None
-            elif metrics["attributed_orders"] is not None:
-                metrics["attributed_orders"] += self._int_value(row[orders_field])
 
         if has_reportable_rows and product != "sp":
             # A complete populated report replaces the entire account/format/date
@@ -3019,10 +3017,16 @@ class DataExtractionService:
                 func.lower(func.replace(AdvertisingCampaign.campaign_type, "_", "")).in_(
                     [product, ADS_CAMPAIGN_TYPES[product].lower()]),
             )
-            replacement = delete(model).where(model.campaign_id.in_(campaigns), model.date.between(start_date, end_date))
+            # Retain rows that will be updated by the upsert, so it can
+            # preserve any historical window omitted by the new report.
+            dimensions = (model.keyword, model.match_type) if by_keyword else (model.asin,)
+            keys = (model.campaign_id, model.date, *dimensions)
+            existing = select(*keys).where(model.campaign_id.in_(campaigns), model.date.between(start_date, end_date))
             if protected_days:
-                replacement = replacement.where(model.date.not_in(protected_days))
-            await self.db.execute(replacement)
+                existing = existing.where(model.date.not_in(protected_days))
+            withdrawn = [tuple(key) for key in await self.db.execute(existing) if tuple(key) not in grouped]
+            for offset in range(0, len(withdrawn), 500):
+                await self.db.execute(delete(model).where(tuple_(*keys).in_(withdrawn[offset:offset + 500])))
 
         if by_keyword:
             rows = list(grouped.values())
@@ -3030,15 +3034,12 @@ class DataExtractionService:
                 stmt = pg_insert(AdvertisingKeywordMetrics).values(rows[start:start + 500])
                 await self.db.execute(stmt.on_conflict_do_update(
                     index_elements=["campaign_id", "date", "keyword", "match_type"],
-                    set_={name: stmt.excluded[name] for name in (
-                        "impressions", "clicks", "cost", "attributed_sales_7d",
-                        "attributed_units_ordered_7d", "attributed_orders", "attributed_sales_14d",
-                        "attributed_units_ordered_14d", "attributed_orders_14d",
-                    )},
+                    set_=_ads_metric_updates(stmt, AdvertisingKeywordMetrics, rows[start]),
                 ))
         else:
+            sales_key = "attributed_sales_14d" if _vendor_sp(report_type, account) else "attributed_sales_7d"
             for metrics in grouped.values():
-                cost, sales = metrics["cost"], metrics["attributed_sales_7d"]
+                cost, sales = metrics["cost"], metrics[sales_key] or Decimal(0)
                 clicks, impressions = metrics["clicks"], metrics["impressions"]
                 await self._upsert_advertising_asin_metrics({
                     **metrics, "account_id": account.id,

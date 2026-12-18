@@ -6,6 +6,7 @@ from decimal import Decimal
 from pathlib import Path
 import sys
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import pandas as pd
@@ -141,6 +142,27 @@ def test_manual_upload_data_source_raises_insufficient_when_year_missing():
         assert exc.source_name == "manual_upload"
     else:
         raise AssertionError("Expected InsufficientDataError")
+
+
+@pytest.mark.parametrize("country, currency", [("GB", "GBP"), ("US", "USD"), ("IT", "EUR"), ("ZZ", None)])
+def test_brand_enrichment_uses_marketplace_currency_for_fba_fees(monkeypatch, country, currency):
+    from app.services import market_research_service
+
+    source = AmazonAccountDataSource(db=FakeDb([]), account_id=uuid4(), organization_id=uuid4())
+    client = SimpleNamespace(
+        is_vendor=False,
+        marketplace=SimpleNamespace(name=country),
+        estimate_fba_fee_for_asin=Mock(return_value=Decimal("2.50")),
+    )
+    monkeypatch.setattr(source, "_build_sp_api_client", AsyncMock(return_value=client))
+    monkeypatch.setattr(market_research_service, "_fetch_product_data", lambda *_args, **_kw: {"price": 14.50})
+    product = _run(source._fetch_catalog_via_market_research("B0TEST0001"))
+    if currency:
+        client.estimate_fba_fee_for_asin.assert_called_once_with("B0TEST0001", 14.50, currency=currency)
+        assert product["estimated_fba_fees"] == 2.50
+    else:
+        client.estimate_fba_fee_for_asin.assert_not_called()
+        assert product["fee_source"] == "unavailable"
 
 
 def test_amazon_account_data_source_success_path_enriches_internal_rows():

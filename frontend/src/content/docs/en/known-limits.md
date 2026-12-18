@@ -2,15 +2,13 @@
 
 Some things are not there, or are only partly there. These are not faults: they are Amazon's limits or deliberate scope choices. Reading this page before opening a support request saves you time, and gives you a ready answer when the client is the one asking.
 
-## Advertising data starts on 28/04/2026
+## Check Ads coverage before comparing periods
 
-Before that date, campaign data **does not exist** in the platform, and it cannot be recovered.
+The first available date depends on the connected Ads profile, ad format and report. Check that both periods cover the same marketplace and formats. Campaign totals can be available for dates with no keyword or advertised product breakdown. **A missing row does not establish zero spend or zero sales.**
 
-The reason is an Amazon limit: it only makes the last ~95 days of **Sponsored Products** available. When the historical load ran, 28/04/2026 was as far back as it could reach — and that boundary never moves again.
+For **Sponsored Products**, Amazon attributes sales over 7 days for Sellers and 14 days for Vendors. Recent figures can change as purchases arrive. **Sponsored Brands** and **Sponsored Display** use the attribution figures Amazon supplies for each format.
 
-There is a detail that causes plenty of needless alarm: the other two campaign types have even shorter windows. **Sponsored Brands** keeps around 60 days and **Sponsored Display** around 65. So those two start **later** than 28/04.
-
-Practical consequence: any "collapse" in advertising spend or sales that you see **before June** is almost always **missing data**, not worse performance. Before writing it into a report, check that the period is covered.
+Use attributed sales when comparing ROAS and ACoS. For example, a Vendor campaign can have attributed sales even when the 7-day column is blank. Compare periods with the same attribution window.
 
 ## Competitor reviews and ratings
 

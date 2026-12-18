@@ -150,6 +150,34 @@ def resolve_marketplace(country_code: str) -> Marketplaces:
 MAX_SP_RETRY_AFTER_SECONDS = 30.0
 
 
+def _next_page_token(response: Any, seen: set[str]) -> Optional[str]:
+    """Read a token once per query from an SDK response or the raw Amazon envelope."""
+    # python-amazon-sp-api 1.7.1 moves top-level pagination out of payload.
+    if isinstance(response, Mapping):
+        payload = response.get("payload", response)
+        pagination = response.get("pagination")
+        token = response.get("nextToken")
+    else:
+        payload = response.payload
+        pagination = getattr(response, "pagination", None)
+        token = getattr(response, "next_token", None)
+    if isinstance(payload, Mapping):
+        if pagination is None:
+            pagination = payload.get("pagination")
+        if token is None:
+            token = payload.get("nextToken", payload.get("NextToken"))
+    if pagination is not None:
+        if not isinstance(pagination, Mapping):
+            raise AmazonAPIError("Invalid Amazon pagination", error_code="INVALID_PAGINATION")
+        token = pagination.get("nextToken", token)
+    if token is None:
+        return None
+    if not isinstance(token, str) or not token.strip() or token in seen:
+        raise AmazonAPIError("Invalid or repeated Amazon pagination token", error_code="INVALID_PAGINATION")
+    seen.add(token)
+    return token
+
+
 def with_throttle_retry(max_retries: int = 3, base_delay: float = 2.0):
     """Decorator for retrying on SP-API throttling exceptions with exponential backoff."""
 
@@ -271,7 +299,7 @@ class SPAPIClient:
     def _orders_api(self) -> Orders:
         if Orders is None:
             raise AmazonAPIError("Orders API client is not available in installed sp_api package", error_code="API_CLIENT_UNAVAILABLE")
-        return Orders(**self._api_kwargs)
+        return Orders(**self._api_kwargs, timeout=30)
 
     def _vendor_orders_api(self) -> VendorOrders:
         if VendorOrders is None:
@@ -521,20 +549,21 @@ class SPAPIClient:
 
     @with_throttle_retry(max_retries=3, base_delay=2.0)
     def smoke_test(self) -> dict:
-        """Validate SP-API authentication with a lightweight call."""
+        """Check the Reports access needed for the account's primary sync.
+
+        Procurement and Seller Orders have separate permissions. Neither
+        should block retail analytics when its permission is missing.
+        """
         try:
-            if self.is_vendor:
-                api = self._vendor_orders_api()
-                api.get_purchase_orders(
-                    createdAfter=(datetime.utcnow()).isoformat(),
-                )
-            else:
-                api = self._orders_api()
-                api.get_orders(
-                    CreatedAfter=(datetime.utcnow()).isoformat(),
-                )
+            report = "GET_VENDOR_SALES_REPORT" if self.is_vendor else "GET_SALES_AND_TRAFFIC_REPORT"
+            response = self._reports_api().get_reports(
+                reportTypes=[report], marketplaceIds=[self.marketplace.marketplace_id], pageSize=1,
+            )
+            if not isinstance((response.payload or {}).get("reports"), list):
+                raise ValueError("Missing reports collection")
             return {
                 "status": "ok",
+                "report_type": report,
                 "marketplace": self.marketplace.name,
                 "account_type": self.account_type,
                 "timestamp": datetime.utcnow().isoformat(),
@@ -643,19 +672,29 @@ class SPAPIClient:
         return {**api.get_report_document(doc_id).payload, "reportDocumentId": doc_id}
 
     @with_throttle_retry(max_retries=3, base_delay=2.0)
-    def _data_kiosk_create_query(self, query: str) -> Dict[str, Any]:
-        return self._data_kiosk_api().create_query(query=query).payload
+    def _data_kiosk_create_query(self, query: str, token: Optional[str]) -> Dict[str, Any]:
+        return self._data_kiosk_api().create_query(query=query, pagination_token=token).payload
 
     @with_throttle_retry(max_retries=3, base_delay=2.0)
     def _data_kiosk_get_query(self, query_id: str) -> Dict[str, Any]:
-        return self._data_kiosk_api().get_query(query_id).payload
+        response = self._data_kiosk_api().get_query(query_id)
+        # python-amazon-sp-api separates top-level pagination from payload.
+        payload = dict(response.payload)
+        if getattr(response, "pagination", None):
+            payload["pagination"] = response.pagination
+        return payload
 
     def _data_kiosk_document_text(self, document_id: str) -> str:
         response = self._data_kiosk_api().get_document(document_id, download=True)
         content = (response.payload or {}).get("document") or b""
         if isinstance(content, bytes):
-            return content.decode("utf-8", errors="replace")
-        return str(content)
+            try:
+                content = content.decode("utf-8-sig")
+            except UnicodeDecodeError as exc:
+                raise AmazonAPIError("Invalid Data Kiosk encoding", error_code="DATA_KIOSK_INVALID") from exc
+        if not isinstance(content, str) or not content.strip():
+            raise AmazonAPIError("Missing Data Kiosk document content", error_code="DATA_KIOSK_INVALID")
+        return content
 
     def run_data_kiosk_query(self, query: str) -> List[Dict[str, Any]]:
         """Submit a Data Kiosk GraphQL query, poll until done, return JSONL rows.
@@ -663,7 +702,29 @@ class SPAPIClient:
         Mirrors request_and_download_report: same poll settings, same error
         taxonomy. A DONE query without a data document means an empty result
         set (e.g. no sales in the window) and returns []."""
-        create_payload = self._data_kiosk_create_query(query)
+        rows = []
+        token = None
+        seen = set()
+        while True:
+            page = self._data_kiosk_page(query, token)
+            document_id = page.get("dataDocumentId")
+            if document_id:
+                text = self._data_kiosk_document_text(document_id)
+                for line in text.splitlines():
+                    if line.strip():
+                        try:
+                            row = json.loads(line)
+                        except json.JSONDecodeError as exc:
+                            raise AmazonAPIError("Invalid Data Kiosk JSONL", error_code="DATA_KIOSK_INVALID") from exc
+                        if not isinstance(row, dict):
+                            raise AmazonAPIError("Invalid Data Kiosk row", error_code="DATA_KIOSK_INVALID")
+                        rows.append(row)
+            token = _next_page_token(page, seen)
+            if not token:
+                return rows
+
+    def _data_kiosk_page(self, query: str, token: Optional[str]) -> Dict[str, Any]:
+        create_payload = self._data_kiosk_create_query(query, token)
         query_id = create_payload.get("queryId")
         if not query_id:
             raise AmazonAPIError(
@@ -683,20 +744,9 @@ class SPAPIClient:
             )
 
             if status == "DONE":
-                document_id = status_payload.get("dataDocumentId")
-                if not document_id:
-                    return []
-                text = self._data_kiosk_document_text(document_id)
-                rows: List[Dict[str, Any]] = []
-                for line in text.splitlines():
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        rows.append(json.loads(line))
-                    except json.JSONDecodeError:
-                        logger.warning("Skipping malformed Data Kiosk JSONL line")
-                return rows
+                if status_payload.get("errorDocumentId"):
+                    raise AmazonAPIError("Data Kiosk returned query errors", error_code="DATA_KIOSK_INVALID")
+                return status_payload
 
             if status in ("FATAL", "CANCELLED"):
                 detail = ""
@@ -751,7 +801,15 @@ class SPAPIClient:
         )
         return {"by_date": by_date, "by_asin": by_asin}
 
-    @with_throttle_retry(max_retries=3, base_delay=2.0)
+    @with_throttle_retry(max_retries=1, base_delay=180.0)
+    def _orders_page(self, api, params):
+        # The pinned SDK exposes only v0 helpers. Reuse its authenticated
+        # GET transport, including the configured regional endpoint. Retry
+        # only this page (default searchOrders refill is 0.0056 requests/s).
+        from app.core.amazon.seller_orders import ORDERS_PATH
+
+        return api._request(ORDERS_PATH, params=dict(params), add_marketplace=False)
+
     def fetch_orders(
         self,
         created_after: datetime,
@@ -759,7 +817,9 @@ class SPAPIClient:
         *,
         by_update: bool = False,
     ) -> List[Dict[str, Any]]:
-        """Page by purchase time or, separately, by the time an order changed."""
+        """Read all searchOrders pages by purchase time or last update."""
+        from app.core.amazon.seller_orders import normalize_order
+
         if self.is_vendor:
             raise AmazonAPIError(
                 "Orders API is only available for seller accounts",
@@ -767,65 +827,27 @@ class SPAPIClient:
             )
 
         api = self._orders_api()
-        all_orders: List[Dict[str, Any]] = []
-        next_token = None
-
+        marketplace = self.marketplace.marketplace_id
+        prefix = "lastUpdated" if by_update else "created"
+        params = {
+            prefix + "After": self._format_datetime(created_after),
+            prefix + "Before": self._format_datetime(created_before),
+            "marketplaceIds": marketplace,
+            "includedData": "FULFILLMENT" if by_update else "FULFILLMENT,PROCEEDS",
+        }
+        all_orders = []
+        seen = set()
         while True:
-            if next_token:
-                response = api.get_orders(NextToken=next_token)
-            else:
-                prefix = "LastUpdated" if by_update else "Created"
-                response = api.get_orders(**{
-                    prefix + "After": self._format_datetime(created_after),
-                    prefix + "Before": self._format_datetime(created_before),
-                    "MarketplaceIds": [self.marketplace.marketplace_id],
-                })
-
-            payload = response.payload or {}
-            orders = payload.get("Orders") or payload.get("orders") or []
-            all_orders.extend(orders)
-
-            next_token = payload.get("NextToken") or payload.get("nextToken")
-            if not next_token:
-                break
-
-        logger.info("Orders API returned %s orders", len(all_orders))
-        return all_orders
-
-    @with_throttle_retry(max_retries=3, base_delay=2.0)
-    def fetch_order_items(self, order_id: str) -> List[Dict[str, Any]]:
-        """Fetch seller order items with pagination."""
-        if self.is_vendor:
-            raise AmazonAPIError(
-                "Orders API is only available for seller accounts",
-                error_code="UNSUPPORTED_ACCOUNT_TYPE",
-            )
-
-        api = self._orders_api()
-        all_items: List[Dict[str, Any]] = []
-        next_token = None
-
-        while True:
-            if next_token:
-                response = api.get_order_items(order_id, NextToken=next_token)
-            else:
-                response = api.get_order_items(order_id)
-
-            payload = response.payload or {}
-            items = (
-                payload.get("OrderItems")
-                or payload.get("orderItems")
-                or payload.get("order_items")
-                or []
-            )
-            all_items.extend(items)
-
-            next_token = payload.get("NextToken") or payload.get("nextToken")
-            if not next_token:
-                break
-
-        logger.debug("Orders API returned %s items for %s", len(all_items), order_id)
-        return all_items
+            response = self._orders_page(api, params)
+            orders = (response.payload or {}).get("orders")
+            if not isinstance(orders, list):
+                raise AmazonAPIError("Missing Seller orders collection", error_code="INVALID_ORDER")
+            all_orders.extend(normalize_order(order, marketplace, status_only=by_update) for order in orders)
+            token = _next_page_token(response, seen)
+            if not token:
+                return all_orders
+            # Preserve filters on every page, including the date dimension.
+            params["paginationToken"] = token
 
     def fetch_inventory_report(self) -> List[Dict[str, Any]]:
         """Fetch and parse the FBA inventory report via the Reports API."""
@@ -1114,12 +1136,14 @@ class SPAPIClient:
         api = self._inventories_api()
         all_items = []
         next_token = None
+        seen_tokens = set()
 
         while True:
             kwargs = {
                 "details": True,
                 "granularityType": "Marketplace",
                 "granularityId": self.marketplace.marketplace_id,
+                "marketplaceIds": [self.marketplace.marketplace_id],
             }
             if next_token:
                 kwargs["nextToken"] = next_token
@@ -1130,7 +1154,7 @@ class SPAPIClient:
             items = payload.get("inventorySummaries", [])
             all_items.extend(items)
 
-            next_token = payload.get("nextToken")
+            next_token = _next_page_token(response, seen_tokens)
             if not next_token:
                 break
 
@@ -1688,6 +1712,7 @@ class SPAPIClient:
             results = []
             seen_asins = set()
             page_token = None
+            seen_tokens = set()
             max_pages = max(1, min(6, ((max_results - 1) // 20) + 2))
 
             for _ in range(max_pages):
@@ -1698,16 +1723,13 @@ class SPAPIClient:
                     "pageSize": min(max_results, 20),
                 }
                 if brand_names:
-                    request_kwargs["brandNames"] = brand_names
+                    request_kwargs["brandNames"] = ",".join(brand_names)
                 if page_token:
                     request_kwargs["pageToken"] = page_token
 
                 response = api.search_catalog_items(**request_kwargs)
                 payload = response.payload or {}
                 items = payload.get("items", [])
-                if not items:
-                    break
-
                 for item in items:
                     asin = item.get("asin", "")
                     if not asin or asin in seen_asins:
@@ -1727,12 +1749,7 @@ class SPAPIClient:
                 if len(results) >= max_results:
                     break
 
-                pagination = payload.get("pagination") or {}
-                page_token = (
-                    pagination.get("nextToken")
-                    or payload.get("nextToken")
-                    or payload.get("pageToken")
-                )
+                page_token = _next_page_token(response, seen_tokens)
                 if not page_token:
                     break
 
@@ -1756,53 +1773,78 @@ class SPAPIClient:
     # ---- Vendor-specific methods ----
 
     def resolve_vendor_code(self) -> Optional[str]:
-        """Vendor code from the selling party of a recent purchase order.
-
-        Vendor accounts only. Looks at purchase orders created in the last 90
-        days; returns None for seller accounts or when there are none.
-        """
+        """Look back up to 90 days for an unambiguous recent selling party."""
         if not self.is_vendor:
             return None
-        today = date.today()
-        orders = self.get_vendor_purchase_orders(today - timedelta(days=90), today)
-        for order in orders or []:
-            party_id = ((order.get("orderDetails") or {}).get("sellingParty") or {}).get("partyId")
-            if party_id:
-                return party_id
+        end = datetime.now(timezone.utc).date()
+        earliest = end - timedelta(days=89)
+        while end >= earliest:
+            start = max(earliest, end - timedelta(days=6))
+            orders = self.get_vendor_purchase_orders(start, end)
+            # An unfiltered Vendor Orders request can return several vendor
+            # codes. Never choose an arbitrary code from the latest batch.
+            codes = {self._vendor_party_id(order) for order in orders} - {None}
+            if codes:
+                return codes.pop() if len(codes) == 1 else None
+            end = start - timedelta(days=1)
         return None
 
-    @with_throttle_retry(max_retries=3, base_delay=2.0)
+    @staticmethod
+    def _vendor_party_id(order: dict) -> Optional[str]:
+        return ((order.get("orderDetails") or {}).get("sellingParty") or {}).get("partyId") or None
+
+    @with_throttle_retry(max_retries=1)
+    def _vendor_order_page(self, api, deadline, **params):
+        # A cancelled asyncio.to_thread cannot stop an in-flight SDK call.
+        # Check the shared deadline again before each page and throttle retry.
+        remaining = 12 if deadline is None else deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Vendor purchase order lookup timed out")
+        api.timeout = (min(5, remaining), min(10, remaining))
+        payload = api.get_purchase_orders(**params).payload
+        if not isinstance(payload, dict) or not isinstance(payload.get("orders"), list):
+            raise AmazonAPIError("Invalid Vendor purchase order response", error_code="VENDOR_PO_INVALID")
+        return payload
+
     def get_vendor_purchase_orders(
         self,
         start_date: date,
         end_date: date,
+        *,
+        deadline: float | None = None,
     ) -> List[Dict]:
-        """Get vendor purchase orders for the given date range."""
+        """Read all pages of at most seven UTC days within the six-month PO history."""
+        from dateutil.relativedelta import relativedelta
+
+        now = datetime.now(timezone.utc)
+        if start_date > end_date or start_date > now.date() or start_date < now.date() - relativedelta(months=6):
+            # Do not return a truncated period as if it had complete coverage.
+            raise AmazonAPIError("Vendor purchase order range unavailable", error_code="VENDOR_PO_RANGE")
         api = self._vendor_orders_api()
-        all_orders = []
-        next_token = None
-
-        while True:
-            kwargs = {
-                "createdAfter": datetime.combine(start_date, datetime.min.time()).isoformat(),
-                "createdBefore": datetime.combine(end_date, datetime.max.time()).isoformat(),
+        orders = {}
+        cursor = start_date
+        end_date = min(end_date, now.date())
+        while cursor <= end_date:
+            last = min(cursor + timedelta(days=6), end_date)
+            params = {
+                "createdAfter": datetime.combine(cursor, datetime.min.time(), timezone.utc).isoformat(),
+                "createdBefore": min(now, datetime.combine(last, datetime.max.time(), timezone.utc)).isoformat(),
             }
-            if next_token:
-                kwargs["nextToken"] = next_token
+            tokens = set()
+            while True:
+                payload = self._vendor_order_page(api, deadline, **params)
+                for order in payload["orders"]:
+                    if not isinstance(order, dict) or not order.get("purchaseOrderNumber"):
+                        raise AmazonAPIError("Invalid Vendor purchase order", error_code="VENDOR_PO_INVALID")
+                    orders[(self._vendor_party_id(order), order["purchaseOrderNumber"])] = order
+                token = _next_page_token(payload, tokens)
+                if not token:
+                    break
+                params["nextToken"] = token
+            cursor = last + timedelta(days=1)
 
-            response = api.get_purchase_orders(**kwargs)
-            payload = response.payload or {}
-
-            orders = payload.get("orders", [])
-            all_orders.extend(orders)
-
-            pagination = payload.get("pagination", {})
-            next_token = pagination.get("nextToken")
-            if not next_token:
-                break
-
-        logger.info(f"Vendor purchase orders returned {len(all_orders)} orders")
-        return all_orders
+        logger.info("Vendor purchase orders returned %s orders", len(orders))
+        return list(orders.values())
 
     def request_vendor_sales_report(self, start: date, end: date, view: str) -> str:
         return self._request_vendor_retail_report("GET_VENDOR_SALES_REPORT", "DAY", start, end, view)
@@ -1894,8 +1936,10 @@ class SPAPIClient:
         settles with a few days of lag, so the caller must exclude the most
         recent unsettled days.
 
-        distributorView selects MANUFACTURING (customer orders, the default) or
-        SOURCING (shipped / sell-through, matches Vendor Central "Ricavi spediti")."""
+        MANUFACTURING covers ASINs made by the vendor regardless of supplier
+        and is required for ordered units and revenue. Both views provide
+        shipped metrics. The importer uses SOURCING for shipments to reflect
+        ASINs supplied directly by the vendor group."""
         report_data = self.request_and_download_report(
             report_type="GET_VENDOR_SALES_REPORT",
             start_date=start_date,
@@ -2272,30 +2316,40 @@ class SPAPIClient:
             or payload.get("dataByDepartmentAndSearchTerm")
             or []
         )
-        baskets: List[Dict[str, Any]] = []
+        # Amazon emits one row per ASIN pair and reporting period. Preserve
+        # the period when the same ASIN appears in successive weeks.
+        grouped = {}
         for record in records:
             if not isinstance(record, dict):
                 continue
             asin = cls._normalize_asin(record.get("asin") or record.get("purchasedAsin"))
-            purchased_with: List[Dict[str, Any]] = []
+            if not asin:
+                continue
+            start, end = record.get("startDate"), record.get("endDate")
+            pairs = grouped.setdefault((asin, start, end), {})
+            combo = cls._normalize_asin(record.get("purchasedWithAsin"))
+            rank = cls._parse_int(record.get("purchasedWithRank"))
+            if combo and rank > 0:
+                pairs[(rank, combo)] = cls._coerce_share(record.get("combinationPct"))
+            # Retain support for historical exports with numbered columns.
             for slot in (1, 2, 3):
                 combo = cls._normalize_asin(
                     record.get(f"purchasedWithAsin{slot}") or record.get(f"#{slot}PurchasedWithAsin")
                 )
-                if not combo:
-                    continue
-                purchased_with.append(
-                    {
-                        "rank": slot,
-                        "asin": combo,
-                        "combination_percent": cls._coerce_share(
-                            record.get(f"purchasedWithRate{slot}") or record.get(f"#{slot}PurchasedWithRate")
-                        ),
-                    }
-                )
-            if not asin and not purchased_with:
-                continue
-            baskets.append({"asin": asin, "purchased_with": purchased_with})
+                if combo:
+                    pairs[(slot, combo)] = cls._coerce_share(
+                        record.get(f"purchasedWithRate{slot}", record.get(f"#{slot}PurchasedWithRate"))
+                    )
+
+        baskets = []
+        for (asin, start, end), pairs in grouped.items():
+            basket = {"asin": asin, "purchased_with": [
+                {"rank": rank, "asin": combo, "combination_percent": share}
+                for (rank, combo), share in sorted(pairs.items())
+            ]}
+            if start or end:
+                basket.update(start_date=start, end_date=end)
+            baskets.append(basket)
 
         return {
             "source": "brand_analytics_market_basket",
@@ -2411,12 +2465,8 @@ class SPAPIClient:
     def resolve_seller_id(self) -> Optional[str]:
         """Resolve the concrete merchant (seller) token for a seller account.
 
-        The token (format ``A`` + ~13 uppercase alphanumerics) is required by the
-        Listings Items write API. SP-API does not expose it from a single
-        dedicated endpoint, so we probe the read sources that can carry it:
-
-        1. A column on the merchant listings report (``seller-id`` / ``merchant-id``).
-        2. The ``SellerId`` field on recent orders.
+        OAuth normally supplies this identifier. Some merchant listings
+        exports also include it. Orders v2026-01-01 has no seller ID field.
 
         Returns the token if found, otherwise ``None`` (best-effort)."""
         if self.is_vendor:
@@ -2424,7 +2474,6 @@ class SPAPIClient:
 
         token_pattern = re.compile(r"^A[A-Z0-9]{12,18}$")
 
-        # 1) Merchant listings report — some marketplaces include a seller/merchant id column.
         try:
             for row in self._merchant_listings_rows():
                 candidate = self._pick_report_value(
@@ -2434,19 +2483,6 @@ class SPAPIClient:
                     return str(candidate).strip()
         except Exception as exc:  # best-effort
             logger.info("Seller id resolution via listings report failed: %s", exc)
-
-        # 2) Recent orders — the SellerId travels on the order object in some regions.
-        try:
-            orders = self.fetch_orders(
-                datetime.utcnow() - timedelta(days=30),
-                datetime.utcnow(),
-            )
-            for order in orders:
-                candidate = order.get("SellerId") or order.get("sellerId")
-                if candidate and token_pattern.match(str(candidate).strip()):
-                    return str(candidate).strip()
-        except Exception as exc:  # best-effort
-            logger.info("Seller id resolution via orders failed: %s", exc)
 
         return None
 
@@ -2530,14 +2566,23 @@ class SPAPIClient:
         api = self._listings_api()
         items: List[Dict[str, Any]] = []
         for chunk in self._chunk_values(list(asins), 20):
-            response = api.search_listings_items(
-                sellerId=seller_id,
-                marketplaceIds=[self.marketplace.marketplace_id],
-                identifiers=chunk,
-                identifiersType="ASIN",
-                includedData=["summaries", "issues"],
-            )
-            items.extend((response.payload or {}).get("items") or [])
+            # The pinned SDK serializes includedData, but passes identifiers through.
+            params = {
+                "sellerId": seller_id,
+                "marketplaceIds": [self.marketplace.marketplace_id],
+                "identifiers": ",".join(chunk),
+                "identifiersType": "ASIN",
+                "includedData": ["summaries", "issues"],
+                "pageSize": 20,
+            }
+            seen_tokens = set()
+            while True:
+                response = api.search_listings_items(**params)
+                items.extend((response.payload or {}).get("items") or [])
+                token = _next_page_token(response, seen_tokens)
+                if not token:
+                    break
+                params["pageToken"] = token
         return items
 
     @with_throttle_retry(max_retries=3, base_delay=2.0)

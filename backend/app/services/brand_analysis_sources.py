@@ -631,6 +631,7 @@ class AmazonAccountDataSource:
 
     async def _fetch_catalog_via_market_research(self, asin: str) -> dict:
         """Use Market Research's SP-API client to enrich one ASIN's catalog fields."""
+        from app.services.catalog_service import _CURRENCY_BY_MARKETPLACE
         from app.services.market_research_service import _fetch_product_data
 
         client = await self._build_sp_api_client()
@@ -643,7 +644,11 @@ class AmazonAccountDataSource:
         catalog = _fetch_product_data(client, asin, enrich_third_party=False)
         if catalog.get("price") is not None:
             try:
-                fee = client.estimate_fba_fee_for_asin(asin, float(catalog["price"]))
+                country = getattr(client.marketplace, "name", None) or getattr(client.marketplace, "code", None)
+                currency = _CURRENCY_BY_MARKETPLACE.get(country)
+                if not currency:
+                    raise ValueError("Product Fees estimate unavailable for an unknown marketplace currency.")
+                fee = client.estimate_fba_fee_for_asin(asin, float(catalog["price"]), currency=currency)
                 if fee is not None:
                     catalog["estimated_fba_fees"] = float(fee)
                     catalog["fee_source"] = "product_fees_api"

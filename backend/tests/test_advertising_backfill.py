@@ -78,6 +78,25 @@ def _prepare(service, monkeypatch, client=None):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("payload,expected,replace", [
+    ({"budget": {"budget": 12.5, "effectiveBudget": 25, "budgetType": "DAILY"}}, 12.5, True),
+    ({"budget": 100, "budgetType": "DAILY"}, 100, True),
+    ({"budget": 15, "budgetType": "daily"}, 15, True),
+    ({"budget": {"amount": 8}}, 8, True),
+    ({"budget": 500, "budgetType": "LIFETIME"}, None, True),
+    ({"campaignName": "Partial report"}, None, False),
+])
+async def test_ads_campaign_budget_uses_configured_daily_value_and_clears_lifetime(payload, expected, replace):
+    execute = AsyncMock(return_value=SimpleNamespace(scalar_one=uuid4))
+    service = DataExtractionService(SimpleNamespace(execute=execute))
+    await service._upsert_advertising_campaign(_account(), {"campaignId": "123", **payload})
+    statement = execute.await_args.args[0].compile()
+    assert statement.params["daily_budget"] == expected
+    # Keep an existing budget for partial rows, clear it when explicitly non-daily.
+    assert ("daily_budget = excluded.daily_budget" in str(statement)) is replace
+
+
+@pytest.mark.asyncio
 async def test_backfill_windows_respect_cap_and_lookback(monkeypatch):
     db = FakeDb()
     service = DataExtractionService(db)

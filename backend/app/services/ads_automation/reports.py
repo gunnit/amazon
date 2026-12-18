@@ -3,9 +3,8 @@
 The collector must supply complete current inventory (including all advertised
 ASINs for each selected group), current state/spend and the two completed report
 receipts. Never accept a browser's assertion of ownership or completeness.
-Reference: https://advertising.amazon.com/API/docs/en-us/reporting/v3/metrics
+Reference: https://advertising.amazon.com/API/docs/en-us/guides/reporting/ads-v1/overview
 """
-from copy import deepcopy
 from datetime import UTC, date as Date, datetime, timedelta
 from decimal import Decimal
 from typing import Annotated, Literal
@@ -13,7 +12,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import AwareDatetime, BaseModel, BeforeValidator, ConfigDict, Field, TypeAdapter
 
-from app.core.amazon.advertising_client import DEFAULT_REPORT_CONFIGS, AdvertisingAPIClient
+from app.core.amazon.advertising_client import AdvertisingAPIClient
 
 from .optimizer import HISTORY_DAYS, Amount, Day, Identifier, Money, Snapshot, attribution_days, history_period
 
@@ -26,6 +25,10 @@ def _id(value):
 AdsId = Annotated[str, Field(pattern=r"^[1-9][0-9]{0,49}$"), BeforeValidator(_id)]
 Asin = Annotated[str, Field(pattern=r"^[A-Z0-9]{10}$")]
 Match = Literal["BROAD", "PHRASE", "EXACT"]
+
+# Keep the signed evidence labels stable. Reporting v1 queries use the same
+# per-ad-group keys for live analytics and the read-only collector.
+HISTORY_REPORTS = {"spTargeting": "sp_keyword_targeting", "spAdvertisedProduct": "sp_advertised_product"}
 
 
 class _Record(BaseModel):
@@ -129,18 +132,8 @@ def request_reports(
     """Request daily analytics only. No campaign, keyword or budget mutation."""
     profile = TypeAdapter(AdsId).validate_python(profile_id)
     period = _period(now, timezone, account_type)
-    receipts = {}
-    for key in ("sp_keyword_targeting", "sp_advertised_product"):
-        config = deepcopy(DEFAULT_REPORT_CONFIGS[key])
-        if "adGroupId" not in config.columns:
-            config.columns.append("adGroupId")
-        payload = {
-            "reportTypeId": config.report_type_id, "adProduct": config.ad_product,
-            "groupBy": config.group_by, "columns": config.columns, "filters": config.filters,
-            "timeUnit": config.time_unit, "format": config.format,
-        }
-        receipts[config.report_type_id] = client.request_report(profile, payload, period)
-    return receipts
+    client.configure_reporting(account_type)
+    return {kind: client.request_report(profile, key, period) for kind, key in HISTORY_REPORTS.items()}
 
 
 def snapshots(bundle: Bundle) -> list[Snapshot]:

@@ -112,7 +112,7 @@ async def lifespan(app: FastAPI):
             )
             scheduler.add_job(
                 run_pending_advertising_reports,
-                IntervalTrigger(minutes=15, start_date=started_at + timedelta(minutes=14)),
+                IntervalTrigger(minutes=5, start_date=started_at + timedelta(minutes=4)),
                 id="advertising-report-recovery",
                 executor="report_recovery",
                 max_instances=1,

@@ -2,6 +2,12 @@
 from sqlalchemy import case, func, select
 
 
+def is_sponsored_products(campaign_type: str | None) -> bool:
+    """Only Sponsored Products has explicit 7- and 14-day columns."""
+    key = (campaign_type or "").lower().replace("_", "").replace(" ", "").replace("-", "")
+    return key in {"sp", "sponsoredproducts"}
+
+
 def ad_format(column):
     """Match the same campaign labels as the drill-down (SP or Sponsored Products)."""
     key = func.lower(column)
