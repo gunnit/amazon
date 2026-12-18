@@ -420,6 +420,64 @@ async def test_history_uses_only_its_own_linked_ads_profile(scope, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_verified_inactive_campaign_days_do_not_reopen_legacy_order_gaps(scope):
+    from app.models.advertising import AdvertisingCampaign, AdvertisingMetrics
+
+    db, seller, _ = scope
+    stamp = datetime(2026, 12, 12, tzinfo=timezone.utc)
+    fields = {f"attributed_{name}_{n}d": 0 for n in (1, 7, 14, 30) for name in ("sales", "units_ordered")}
+    campaign = AdvertisingCampaign(account_id=seller.id, campaign_id="123", campaign_type="sponsoredProducts",
+                                   state="paused")
+    db.add(campaign)
+    await db.flush()
+    inactive = AdvertisingMetrics(campaign_id=campaign.id, date=DAY, created_at=stamp,
+                                  impressions=0, clicks=0, cost=0, **fields)
+    receipt = Receipt(account_id=seller.id, profile_id="1234", report_id="legacy", report_type="sp_campaigns",
+                      start_date=DAY, end_date=DAY, status="completed", requested_at=stamp + timedelta(days=1))
+    db.add_all([inactive, receipt])
+
+    async def counts():
+        await db.flush()
+        data = await audit(db, seller, DAY, DAY, TODAY)
+        section = next(s for s in data["sections"] if s["source"] == "sp_campaigns")
+        return section["observed"], section["missing_conversions"]
+
+    assert await counts() == (0, 1)
+    receipt.report_id = "history:sp_campaigns:example"
+    receipt.status = "pending"
+    assert await counts() == (0, 1)
+    receipt.status = "completed"
+    receipt.profile_id = "other"
+    assert await counts() == (0, 1)
+    receipt.profile_id = "1234"
+    receipt.requested_at = stamp - timedelta(hours=1)
+    assert await counts() == (0, 1)
+    receipt.requested_at = stamp + timedelta(hours=1)
+    assert await counts() == (1, 0)
+    assert inactive.attributed_orders is None and inactive.attributed_orders_14d is None
+    for field, value in [("impressions", 1), ("clicks", 1), ("cost", 1), ("attributed_sales_30d", 3),
+                         ("attributed_units_ordered_1d", 2), ("attributed_sales_7d", None),
+                         ("attributed_orders_14d", 1)]:
+        previous = getattr(inactive, field)
+        setattr(inactive, field, value)
+        assert await counts() == (0, 1), field
+        setattr(inactive, field, previous)
+    assert await counts() == (1, 0)
+    child = AdvertisingMetricsByAsin(account_id=seller.id, campaign_id=campaign.id, date=DAY, asin=ASIN, clicks=1)
+    db.add(child)
+    assert await counts() == (0, 1)
+    await db.delete(child)
+    assert await counts() == (1, 0)
+    # A second active campaign with a real gap on the same date must still be flagged.
+    other = AdvertisingCampaign(account_id=seller.id, campaign_id="456", campaign_type="sponsoredProducts",
+                                state="enabled")
+    db.add(other)
+    await db.flush()
+    db.add(AdvertisingMetrics(campaign_id=other.id, date=DAY, created_at=stamp, clicks=1, **fields))
+    assert await counts() == (0, 1)
+
+
+@pytest.mark.asyncio
 async def test_queued_ads_history_reserves_exact_sources_without_hiding_completed_days(scope):
     from app.models.advertising import AdvertisingCampaign, AdvertisingMetrics
     from app.models.ads_history import AdsHistoryBatch
