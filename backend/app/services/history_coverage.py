@@ -3,7 +3,7 @@ from collections import defaultdict
 from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import and_, case, func, null, or_, select
 
 from app.models.advertising import (AdvertisingReportRequest as Receipt, AdvertisingCampaign as Campaign,
                                     AdvertisingMetrics, AdvertisingMetricsByAsin, AdvertisingKeywordMetrics)
@@ -85,6 +85,20 @@ def partition(days, complete, pending, earliest, settled):
                 recent=len({d for d in gaps if d > settled}))
 
 
+def _legacy_inactive_since():
+    """Only the old all-zero campaign shape can be superseded by a verified report."""
+    m = AdvertisingMetrics
+    inactive = and_(
+        m.impressions == 0, m.clicks == 0, m.cost == 0,
+        m.attributed_orders.is_(None), m.attributed_orders_14d.is_(None),
+        *(getattr(m, f"attributed_{field}_{window}d") == 0
+          for field in ("sales", "units_ordered") for window in (1, 7, 14, 30)),
+        *(~select(1).where(child.campaign_id == m.campaign_id, child.date == m.date).exists()
+          for child in (AdvertisingMetricsByAsin, AdvertisingKeywordMetrics)),
+    )
+    return case((inactive, m.created_at))
+
+
 async def audit(db, account, first, last, today=None):
     today = today or date.today()
     vendor = account.account_type == AccountType.VENDOR
@@ -137,6 +151,7 @@ async def audit(db, account, first, last, today=None):
                 latest_error["retail"] = row.last_error_code
     # Only the profile explicitly linked to this account can prove its coverage.
     profile = account.advertising_profile_id or None
+    verified_at = {}
     for row in (await db.scalars(select(Receipt).where(
         Receipt.account_id == account.id, Receipt.profile_id == profile, Receipt.start_date <= last,
         Receipt.end_date >= first, Receipt.report_type.in_(AD_REPORTS)
@@ -146,6 +161,10 @@ async def audit(db, account, first, last, today=None):
         if row.status == "completed":
             valid[src].update(scope)
             pending[src] -= scope
+            if src.endswith("_campaigns"):
+                verified = row.report_id.startswith((f"history:{src}:", f"v1:{src}:"))
+                for day in scope:
+                    verified_at[src, day] = row.requested_at if verified else None
         elif row.status == "pending":
             pending[src].update(scope)
         elif row.last_error_code:
@@ -162,11 +181,17 @@ async def audit(db, account, first, last, today=None):
             missing_14d = or_(model.attributed_orders_14d.is_(None), model.attributed_sales_14d.is_(None),
                               model.attributed_units_ordered_14d.is_(None))
             missing = (sp & missing_14d) | (~sp & missing)
-        query = select(model.date, format_key).join(Campaign, Campaign.id == model.campaign_id).where(
+        legacy = _legacy_inactive_since() if model is AdvertisingMetrics else null()
+        query = select(model.date, format_key, legacy).join(Campaign, Campaign.id == model.campaign_id).where(
             Campaign.account_id == account.id, model.date.between(first, last), missing).distinct()
-        for day, key in await db.execute(query):
+        for day, key, created in await db.execute(query):
             src = f"{formats.get(key, key)}_{suffix}"
             if src in AD_REPORTS:
+                # A complete later v1 file also covers inactive days. Leave
+                # unknown orders untouched and still check every active row.
+                checked = verified_at.get((src, day))
+                if created and checked and checked > created:
+                    continue
                 incomplete[src].add(day)
                 valid[src].discard(day)
     # An older completed receipt may still lack conversions. Keep a queued
