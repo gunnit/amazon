@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { isAxiosError } from 'axios'
 import { ChevronLeft, ChevronRight, Download, Loader2, RefreshCw } from 'lucide-react'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
@@ -31,8 +32,10 @@ type Report = {
   updated_at: string | null
   error: string | null
   rows: ReportRow[]
+  recent?: RecentReport[]
 }
 type Period = { start_date: string; end_date: string }
+type RecentReport = Period & { kind: 'traffic' | 'margin'; status: 'ready' | 'pending' | 'error' }
 const dayMs = 86_400_000
 const pageSize = 15
 
@@ -129,7 +132,42 @@ function Table({ report, market }: { report: Report; market: string }) {
   )
 }
 
-function ReportResults({ account, kind, period }: { account: AmazonAccount; kind: Kind; period?: Period }) {
+function temporaryFailure(error: unknown) {
+  if (!isAxiosError(error)) return false
+  const status = error.response?.status
+  return status == null || status === 408 || status === 429 || status >= 500
+}
+
+function reportError(code: string | null | undefined, it: boolean) {
+  switch (code) {
+    case 'MISSING_CREDENTIALS':
+    case 'AUTH_FAILED':
+      return it ? 'Verifica le autorizzazioni Vendor per questo account.' : 'Check Vendor permissions for this account.'
+    case 'VENDOR_MARKETPLACE_MISMATCH':
+    case 'INVALID_MARKETPLACE':
+      return it ? 'Verifica il collegamento Vendor per questo paese nella pagina Account.' :
+        'Check the Vendor connection for this country on the Accounts page.'
+    case 'REPORT_CANCELLED':
+      return it ? 'Amazon ha annullato il report. Prova un altro periodo.' :
+        'Amazon cancelled the report. Try a different period.'
+    case 'REPORT_FATAL':
+      return it ? 'Amazon non ha generato il report. Prova un periodo meno recente.' :
+        'Amazon could not generate the report. Try an earlier period.'
+    case 'REPORT_SCOPE_MISMATCH':
+    case 'REPORT_DOCUMENT_INVALID':
+      return it ? 'I dati ricevuti da Amazon non hanno superato i controlli. Contatta l’assistenza.' :
+        'The data from Amazon failed validation. Contact support.'
+    default:
+      return it ? 'Report non disponibile. Riprova più tardi.' : 'Report unavailable. Try again later.'
+  }
+}
+
+function ReportResults({ account, kind, period, onOpen }: {
+  account: AmazonAccount
+  kind: Kind
+  period?: Period
+  onOpen: (report: RecentReport) => void
+}) {
   const { t, language } = useTranslation()
   const it = language === 'it'
   const organization = useAuthStore(state => state.organization)
@@ -143,7 +181,14 @@ function ReportResults({ account, kind, period }: { account: AmazonAccount; kind
     mutationFn: async () => (await api.post<Report>(path, null, { params, timeout: 90000 })).data,
     onMutate: () => client.cancelQueries({ queryKey }),
     onSuccess: data => {
-      if (client.getQueryState(queryKey)) client.setQueryData(queryKey, data)
+      if (client.getQueryState(queryKey)) client.setQueryData<Report>(queryKey, previous => ({
+        ...data, recent: data.recent ?? (data.status === 'error' ? [] : previous?.recent),
+      }))
+    },
+    onError: error => {
+      // A timeout can follow an accepted request. Read the receipt when the
+      // query is enabled again, without ever automatically repeating the POST.
+      if (temporaryFailure(error)) return client.invalidateQueries({ queryKey, exact: true, refetchType: 'none' })
     },
     retry: false,
   })
@@ -152,14 +197,31 @@ function ReportResults({ account, kind, period }: { account: AmazonAccount; kind
     queryFn: async ({ signal }) => (await api.get<Report>(path, { params, signal })).data,
     enabled: !request.isPending,
     gcTime: 0,
-    retry: false,
-    refetchOnWindowFocus: false,
-    refetchInterval: query => query.state.data?.status === 'pending' && !query.state.error ? 5000 : false,
+    retry: (failures, error) => failures < 1 && temporaryFailure(error),
+    refetchOnWindowFocus: query => query.state.data?.status === 'pending' ? 'always' : false,
+    refetchInterval: query => {
+      if (query.state.data?.status !== 'pending') return false
+      if (!query.state.error) return 5000
+      return temporaryFailure(query.state.error) ? 15000 : false
+    },
   })
   const data = stored.data
   const busy = stored.isFetching || request.isPending
-  const failed = stored.isError || request.isError || data?.status === 'error' || (data && data.kind !== kind)
   const pending = data?.status === 'pending'
+  const checkingAgain = pending && stored.isError && temporaryFailure(stored.error)
+  const requestFailed = request.isError && (!temporaryFailure(request.error) || data?.status === 'none')
+  const failed = (stored.isError && !checkingAgain) || requestFailed || data?.status === 'error' || (data && data.kind !== kind)
+  const recent = data?.kind === kind && !stored.isError ? data.recent ?? [] : []
+  const statusNames = it
+    ? { ready: 'Disponibile', pending: 'In preparazione', error: 'Errore' }
+    : { ready: 'Ready', pending: 'Preparing', error: 'Error' }
+  const matchesSelection = (item: RecentReport) =>
+    item.kind === kind && item.start_date === period?.start_date && item.end_date === period?.end_date
+  const currentStatus = data?.status === 'none' ? undefined : data?.status
+  const refresh = () => {
+    request.reset()
+    void stored.refetch()
+  }
   const timestamp = data?.updated_at ? new Date(data.updated_at) : null
   const generated = kind === 'forecast' && data?.rows[0]?.generated_on
   const days = period ? 1 + (Date.parse(period.end_date) - Date.parse(period.start_date)) / dayMs : 0
@@ -168,12 +230,31 @@ function ReportResults({ account, kind, period }: { account: AmazonAccount; kind
     : null
   return (
     <div className="space-y-4 border-t pt-4">
+      {recent.length > 0 && <label className="grid max-w-full gap-1 text-xs font-medium sm:w-fit">
+        {it ? 'Report recenti' : 'Recent reports'}
+        <select className="h-10 min-w-0 max-w-full rounded-md border bg-background px-3 text-sm"
+          value="" disabled={request.isPending} onChange={event => {
+            const item = recent[Number(event.target.value)]
+            if (matchesSelection(item)) refresh()
+            else onOpen(item)
+          }}>
+          <option value="" disabled>{it ? 'Apri un report' : 'Open a report'} ({recent.length})</option>
+          {recent.map((item, index) => (
+            <option key={[item.kind, item.start_date, item.end_date].join('/')} value={index}>
+              {item.kind === 'margin' ? 'Net PPM' : it ? 'Traffico' : 'Traffic'} · {item.start_date} – {item.end_date}
+              {' · '}{statusNames[matchesSelection(item) && currentStatus ? currentStatus : item.status]}
+            </option>
+          ))}
+        </select>
+      </label>}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div role="status" className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
           {busy && <Loader2 className="h-4 w-4 animate-spin" aria-hidden />}
           {request.isPending ? (it ? 'Richiesta in corso…' : 'Requesting report…') :
             stored.isLoading ? t('common.loading') :
-              !failed && pending ? (it ? 'Amazon sta preparando il report. Controllo automatico attivo.' : 'Amazon is preparing the report. Checking automatically.') :
+              checkingAgain ? (it ? 'Verifica interrotta. Nuovo tentativo automatico in corso.' : 'Status check interrupted. Retrying automatically.') :
+              !failed && pending ? (it ? 'Amazon sta preparando il report. Controllo automatico attivo. Puoi tornare tra qualche minuto e aprire Report recenti.' :
+                'Amazon is preparing the report. Checking automatically. You can return in a few minutes and open Recent reports.') :
                 !failed && data?.status === 'ready' ? <Badge variant="secondary">{it ? 'Disponibile' : 'Ready'}</Badge> : null}
           {!failed && timestamp && Number.isFinite(timestamp.getTime()) &&
             <span>{it ? 'Aggiornato' : 'Updated'} {timestamp.toLocaleString(it ? 'it-IT' : 'en-GB', { timeZone: 'UTC' })} UTC</span>}
@@ -181,7 +262,7 @@ function ReportResults({ account, kind, period }: { account: AmazonAccount; kind
           {!failed && observed != null && <span>{it ? 'Giorni con totali' : 'Days with totals'} · {observed}/{days}</span>}
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <Button size="sm" variant="outline" disabled={busy} onClick={() => { request.reset(); void stored.refetch() }}>
+          <Button size="sm" variant="outline" disabled={busy} onClick={refresh}>
             <RefreshCw className="mr-2 h-4 w-4" aria-hidden />{it ? 'Ricarica' : 'Refresh'}
           </Button>
           {canRequest && <Button size="sm" disabled={busy} onClick={() => request.mutate()}>
@@ -191,12 +272,18 @@ function ReportResults({ account, kind, period }: { account: AmazonAccount; kind
       </div>
       {failed ? (
         <Alert variant="destructive"><AlertDescription>
-          {it ? 'Report non disponibile. Verifica le autorizzazioni Vendor e riprova.' : 'Report unavailable. Check your Vendor permissions and retry.'}
+          {stored.isError || requestFailed
+            ? it ? 'Impossibile verificare lo stato. Usa Ricarica prima di inviare una nuova richiesta.' :
+              'Could not confirm the report status. Use Refresh before making a new request.'
+            : reportError(data?.error, it)}
         </AlertDescription></Alert>
       ) : !request.isPending && data?.status === 'none' ? (
         <p className="text-sm text-muted-foreground">
-          {it ? 'Nessun report salvato per questa selezione.' : 'No stored report for this selection.'}
-          {!canRequest && (it ? ' Chiedi a un membro o amministratore di richiederlo.' : ' Ask a member or admin to request one.')}
+          <span>{it ? 'Nessun report salvato per questa selezione.' : 'No stored report for this selection.'}</span>
+          {canRequest
+            ? it ? ' Usa “Richiedi ad Amazon” per questo periodo. “Ricarica” controlla solo le richieste già inviate.' :
+              ' Choose “Request from Amazon” for this period. “Refresh” only checks existing requests.'
+            : it ? ' Chiedi a un membro o amministratore di richiederlo.' : ' Ask a member or admin to request one.'}
         </p>
       ) : data?.status === 'ready' && (
         data.rows.length ? <Table report={data} market={account.marketplace_country} /> :
@@ -227,8 +314,8 @@ export function VendorReportPanel({ accounts, selectedIds }: { accounts: AmazonA
   }
   const notes: Record<Kind, string> = {
     traffic: it
-      ? 'La conversione Vendor divide le unità ordinate per le Glance Views. Senza dati comparabili il valore resta vuoto. Le sessioni Seller sono escluse.'
-      : 'Vendor conversion divides ordered units by Glance Views. Missing or unmatched data shows a dash. Seller sessions are excluded.',
+      ? 'Conversione = unità ordinate ÷ Glance Views. Il trattino indica che mancano ordini confrontabili per lo stesso giorno e ASIN o che le visualizzazioni sono zero.'
+      : 'Conversion = ordered units ÷ Glance Views. A dash means no matching order data for that day and ASIN or zero views.',
     margin: it ? 'Margine netto percentuale del prodotto dichiarato da Amazon.' : 'Net pure product margin reported by Amazon.',
     forecast: it
       ? 'Ultima previsione di domanda Amazon in unità. P70, P80 e P90 indicano i percentili della domanda prevista.'
@@ -260,7 +347,9 @@ export function VendorReportPanel({ accounts, selectedIds }: { accounts: AmazonA
                   variant={kind === item ? 'default' : 'ghost'} onClick={() => setKind(item)}>{names[item]}</Button>)}
             </div>
           </div>
-          <p className="text-sm text-muted-foreground">{notes[kind]}</p>
+          <p className="text-sm text-muted-foreground">{account ? notes[kind] :
+            it ? 'Seleziona un account Vendor per vedere i report recenti e i dati del periodo scelto.' :
+              'Choose a Vendor account to see recent reports and results for the selected dates.'}</p>
           {!forecast && <div className="flex flex-wrap items-end gap-3">
             <label className="grid gap-1 text-xs font-medium">{it ? 'Dal (PST)' : 'From (PST)'}
               <Input type="date" min={earliest} max={latest} value={start} onChange={event => setStart(event.target.value)} />
@@ -274,7 +363,11 @@ export function VendorReportPanel({ accounts, selectedIds }: { accounts: AmazonA
             ? 'Seleziona da 1 a 15 giorni consecutivi tra il ' + earliest + ' e il ' + latest + ' (PST).'
             : 'Select 1–15 consecutive days from ' + earliest + ' to ' + latest + ' (PST).'}</p>}
           {account && valid && <ReportResults key={JSON.stringify([account.id, kind, period])}
-            account={account} kind={kind} period={period} />}
+            account={account} kind={kind} period={period} onOpen={report => {
+              setKind(report.kind)
+              setStart(report.start_date)
+              setEnd(report.end_date)
+            }} />}
         </>}
       </CardContent>
     </Card>

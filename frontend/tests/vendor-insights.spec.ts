@@ -162,3 +162,75 @@ test('viewers can refresh a saved report but never request it, even with a Selle
   await expect.poll(() => calls.length).toBe(2)
   expect(calls.every(call => call.id === second && call.method === 'GET')).toBe(true)
 })
+
+test('a different period can reopen a recent report without another submission', async ({ page }) => {
+  const recent = [
+    { kind: 'margin', start_date: '2026-12-01', end_date: '2026-12-07', status: 'ready' },
+    { kind: 'traffic', start_date: '2026-11-01', end_date: '2026-11-14', status: 'pending' },
+  ]
+  const calls = await setup(page, 'member', ({ id, params }) => {
+    if (id !== vendor) return {}
+    if (params.kind === 'margin' && params.start_date === '2026-12-01' && params.end_date === '2026-12-07') {
+      return { status: 'ready', rows: [{ ...day, asin: 'B000MARGIN', net_ppm: 12.75 }], recent }
+    }
+    return { recent }
+  })
+  await page.goto(url + '&account_id=' + vendor)
+  await expect(page.getByText(/Nessun report salvato/)).toBeVisible()
+  const history = page.getByRole('combobox', { name: 'Report recenti' })
+  await expect(history.locator('option')).toHaveCount(3)
+  await expect(history).toContainText('In preparazione')
+  await history.selectOption({ index: 1 })
+  await expect(page.getByLabel('Dal (PST)', { exact: true })).toHaveValue('2026-12-01')
+  await expect(page.getByLabel('Al (PST)', { exact: true })).toHaveValue('2026-12-07')
+  await expect(page.getByText('12,75%')).toBeVisible()
+  const before = calls.length
+  await history.selectOption({ index: 1 })
+  await expect.poll(() => calls.length).toBe(before + 1)
+  await page.getByRole('combobox', { name: 'Account Vendor' }).selectOption(second)
+  await expect(page.getByText(/Nessun report salvato/)).toBeVisible()
+  await expect(history).toHaveCount(0)
+  await expect(page.getByText('B000MARGIN')).toHaveCount(0)
+  expect(calls.every(call => call.method === 'GET')).toBe(true)
+})
+
+test('a lost POST response recovers the saved report via GET without a second submission', async ({ page }) => {
+  let submitted = 0
+  await setup(page, 'member', () => submitted ? { status: 'ready', rows: [aggregate] } : {})
+  await page.route('**/reports/vendor-insights/**', async route => {
+    if (route.request().method() !== 'POST') return route.fallback()
+    submitted++
+    await route.fulfill({ status: 504 })
+  })
+  await page.goto(url + '&account_id=' + vendor)
+  await page.getByRole('button', { name: 'Richiedi ad Amazon' }).click()
+  await expect(page.getByRole('row', { name: /Totale Amazon/ })).toContainText('10%')
+  await expect(page.getByText(/autorizzazioni Vendor/)).toHaveCount(0)
+  expect(submitted).toBe(1)
+})
+
+test('a transient status failure does not stop checking a pending report', async ({ page }) => {
+  let reads = 0
+  await setup(page, 'viewer', () => reads >= 3 ? { status: 'ready', rows: [aggregate] } : { status: 'pending' })
+  await page.route('**/reports/vendor-insights/**', async route => {
+    if (++reads === 2) return route.fulfill({ status: 503 })
+    await route.fallback()
+  })
+  await page.goto(url + '&account_id=' + vendor)
+  await expect(page.getByText(/Controllo automatico attivo/)).toBeVisible()
+  await expect(page.getByRole('row', { name: /Totale Amazon/ })).toBeVisible({ timeout: 14000 })
+})
+
+test('a cancelled report is not presented as an authorization failure', async ({ page }) => {
+  await setup(page, 'member', () => ({ status: 'error', error: 'REPORT_CANCELLED' }), 'en')
+  await page.goto(url + '&account_id=' + vendor)
+  await expect(page.getByRole('alert').filter({ hasText: /cancelled/i })).toBeVisible()
+  await expect(page.getByText(/Vendor permissions/)).toHaveCount(0)
+})
+
+test('opening Vendor Analytics without a selected account explains how to find reports', async ({ page }) => {
+  const calls = await setup(page, 'viewer', () => ({}), 'en')
+  await page.goto(url)
+  await expect(page.getByText(/Choose a Vendor account to see recent reports/)).toBeVisible()
+  expect(calls).toHaveLength(0)
+})
