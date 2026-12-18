@@ -43,6 +43,8 @@ If it happens: sign out of Amazon (or open a private browsing window), sign back
 
 Advertising data comes through a **separate** connection from the sales data one. They are two different authorisations, done one at a time.
 
+For a new Ads link, select the destination account and choose the advertiser by **profile ID**. Several advertisers can share the same country. Check the name, marketplace and Seller or Vendor type before saving. When you reconnect, Inthezon can keep the saved profile if it still matches. If you change credentials after a lookup, load the profiles again.
+
 While only one of the two is active, the account shows as **partially connected**. That is normal and not an error: it simply means the other connection is still missing. To get both sales and campaigns, complete both.
 
 ## The old manual method

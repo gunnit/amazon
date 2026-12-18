@@ -4,6 +4,7 @@ from datetime import date
 from pathlib import Path
 import sys
 from types import SimpleNamespace
+from unittest.mock import Mock
 from uuid import uuid4
 
 import pandas as pd
@@ -617,13 +618,20 @@ class _FakeResult:
     def scalar_one(self):
         return self._scalar
 
+    def scalar_one_or_none(self):
+        return self._scalar
+
     def first(self):
         return self._row
 
 
 class _FakeDb:
+    catalog_capability = None
+
     async def execute(self, statement):
         statement_text = str(statement)
+        if "FROM catalog_api_capabilities" in statement_text:
+            return _FakeResult(scalar=self.catalog_capability)
         if "FROM products" in statement_text:
             return _FakeResult(row=SimpleNamespace(asin="B001", sku="SKU1", current_price=10.0))
         return _FakeResult(scalar=1)
@@ -728,6 +736,80 @@ def test_capability_detection_all_permissions_available():
     assert result.capabilities["product_fees_available"] is True
     assert result.capabilities["aplus_available"] is True
     assert result.missing_roles == []
+
+
+def test_seller_capability_probes_use_current_settlement_report_and_marketplace_currency():
+    account = _fake_account()
+    account.marketplace_country = "UK"
+    account.marketplace_id = "A1F83G8C2ARO7P"
+    client = _FakeCapabilityClient()
+    client.marketplace = SimpleNamespace(marketplace_id=account.marketplace_id)
+    reports = Mock(wraps=client._reports_api())
+    fees = Mock(wraps=client._product_fees_api())
+    aplus = Mock(wraps=client._aplus_content_api())
+    client._reports_api = lambda: reports
+    client._product_fees_api = lambda: fees
+    client._aplus_content_api = lambda: aplus
+
+    result = _run(detect_brand_analysis_capabilities(
+        _FakeDb(), account, client_factory=lambda *_: client, force_refresh=True, persist=False,
+    ))
+
+    assert {name for call in reports.get_reports.call_args_list for name in call.kwargs["reportTypes"]} == {
+        "GET_SALES_AND_TRAFFIC_REPORT",
+        "GET_BRAND_ANALYTICS_SEARCH_TERMS_REPORT",
+        "GET_V2_SETTLEMENT_REPORT_DATA_FLAT_FILE_V2",
+    }
+    assert result.capabilities["settlement_reports_available"]
+    assert result.capabilities["finance_reports_available"]
+    assert fees.get_product_fees_estimate_for_asin.call_args.kwargs["currency"] == "GBP"
+    aplus.search_content_documents.assert_called_once_with(marketplaceId=account.marketplace_id)
+
+
+def test_vendor_capability_probes_use_retail_analytics_and_skip_seller_only_endpoints():
+    account = _fake_account()
+    account.account_type = SimpleNamespace(value="vendor")
+    client = _FakeCapabilityClient()
+    client.is_vendor = True
+    reports = Mock(wraps=client._reports_api())
+    client._reports_api = lambda: reports
+    client._finances_api = Mock()
+    client._product_fees_api = Mock()
+    client._products_api = Mock()
+    client._listings_api = Mock()
+
+    result = _run(detect_brand_analysis_capabilities(
+        _FakeDb(), account, client_factory=lambda *_: client, force_refresh=True, persist=False,
+    ))
+
+    assert {name for call in reports.get_reports.call_args_list for name in call.kwargs["reportTypes"]} == {
+        "GET_VENDOR_SALES_REPORT", "GET_VENDOR_TRAFFIC_REPORT", "GET_BRAND_ANALYTICS_SEARCH_TERMS_REPORT",
+    }
+    client._finances_api.assert_not_called()
+    client._products_api.assert_not_called()
+    client._product_fees_api.assert_not_called()
+    assert not result.capabilities["settlement_reports_available"]
+    assert not result.capabilities["finance_reports_available"]
+    assert result.capabilities["sales_and_traffic_available"]
+    client._listings_api.assert_not_called()
+    assert not result.capabilities["listings_available"]
+    assert result.missing_roles == []
+
+
+def test_vendor_listing_probe_uses_account_specific_vendor_code():
+    account = _fake_account()
+    account.account_type = SimpleNamespace(value="vendor")
+    client = _FakeCapabilityClient()
+    client.is_vendor = True
+    listings = Mock(wraps=client._listings_api())
+    client._listings_api = lambda: listings
+    db = _FakeDb()
+    db.catalog_capability = SimpleNamespace(vendor_code="V1234")
+    result = _run(detect_brand_analysis_capabilities(
+        db, account, client_factory=lambda *_: client, force_refresh=True, persist=False,
+    ))
+    assert result.capabilities["listings_available"]
+    assert listings.get_listings_item.call_args.kwargs["sellerId"] == "V1234"
 
 
 def test_capability_detection_stores_exact_missing_role_reason():

@@ -94,6 +94,21 @@ const marketplaces = [
   { id: 'A1RKKUPIHCS9HS', country: 'ES', nameKey: 'marketplace.ES' },
 ]
 
+const adsCountry = (code: string) => code.toUpperCase() === 'GB' ? 'UK' : code.toUpperCase()
+
+function matchesAdsProfile(profile: AdvertisingProfile, account: AmazonAccount | undefined, marketplaceId: string) {
+  const market = marketplaces.find((item) => item.id === marketplaceId)
+  if (marketplaceId && profile.marketplace_id && profile.marketplace_id !== marketplaceId) return false
+  if (market && profile.country_code && adsCountry(profile.country_code) !== market.country) return false
+  if (!account) {
+    return !!profile.marketplace_id && !!profile.country_code &&
+      (profile.account_type === 'seller' || profile.account_type === 'vendor')
+  }
+  return (!profile.marketplace_id || profile.marketplace_id === account.marketplace_id) &&
+    (!profile.country_code || adsCountry(profile.country_code) === adsCountry(account.marketplace_country)) &&
+    (!profile.account_type || profile.account_type === account.account_type)
+}
+
 /** Prefer the structured code over Amazon's raw text; fall back to a generic line. */
 function translateCode(
   t: (key: string) => string,
@@ -276,10 +291,10 @@ function AccountDialog({
   const [adsClientSecret, setAdsClientSecret] = useState('')
   const [selectedAccountId, setSelectedAccountId] = useState(account?.id || 'new')
   const [selectedProfileId, setSelectedProfileId] = useState('')
-  const [profiles, setProfiles] = useState<AdvertisingProfile[]>([])
+  const [lookupStarted, setLookupStarted] = useState(false)
 
   const selectedMarketplace = marketplaces.find((item) => item.id === marketplace)
-  const targetAccount = accounts.find((item) => item.id === selectedAccountId) || account
+  const targetAccount = accounts.find((item) => item.id === selectedAccountId)
 
   const { data: savedApiKeys } = useQuery<ApiKeysResponse>({
     queryKey: ['api-keys'],
@@ -321,15 +336,7 @@ function AccountDialog({
       client_id: adsClientId || undefined,
       client_secret: adsClientSecret || undefined,
     }),
-    onSuccess: (items) => {
-      setProfiles(items)
-      const firstMatch = items.find((profile) =>
-        profile.country_code && targetAccount?.marketplace_country &&
-        profile.country_code.toUpperCase() === targetAccount.marketplace_country.toUpperCase()
-      ) || items[0]
-      setSelectedProfileId(firstMatch?.profile_id || '')
-      toast({ title: t('accounts.adsProfilesLoaded') })
-    },
+    onSuccess: () => toast({ title: t('accounts.adsProfilesLoaded') }),
     onError: (error: unknown) => {
       toast({
         variant: 'destructive',
@@ -339,16 +346,32 @@ function AccountDialog({
     },
   })
 
+  const profiles = profilesMutation.data ?? []
+  const canLink = (profile: AdvertisingProfile) =>
+    (selectedAccountId === 'new' || !!targetAccount) && matchesAdsProfile(profile, targetAccount, marketplace)
+  const profile = profiles.find((item) =>
+    item.profile_id === (selectedProfileId || targetAccount?.advertising_profile_id) && canLink(item)
+  )
+  // An existing token belongs to the original account. Never transfer a listing
+  // obtained with that token to another account or a new Ads-only account.
+  const hasToken = !!adsToken || (!!account?.has_advertising_refresh_token && targetAccount?.id === account.id)
+  const tokenOnly = !!adsToken && !lookupStarted && !!account?.advertising_profile_id &&
+    targetAccount?.id === account.id && marketplace === account.marketplace_id
+  const canSaveAds = tokenOnly || (hasToken && !!profile)
+  const resetProfiles = () => {
+    profilesMutation.reset()
+    setSelectedProfileId('')
+  }
+
   const save = () => {
     if (mode === 'ads') {
-      const profile = profiles.find((item) => item.profile_id === selectedProfileId)
-      const targetId = selectedAccountId !== 'new' ? selectedAccountId : undefined
-      if (targetId) {
+      if (!canSaveAds) return
+      if (targetAccount) {
         updateMutation.mutate({
-          id: targetId,
+          id: targetAccount.id,
           data: {
             advertising_refresh_token: adsToken || undefined,
-            advertising_profile_id: selectedProfileId || undefined,
+            advertising_profile_id: profile?.profile_id,
           },
         })
         return
@@ -466,13 +489,13 @@ function AccountDialog({
                 <Input
                   type="password"
                   value={adsToken}
-                  onChange={(e) => setAdsToken(e.target.value)}
+                  onChange={(e) => { resetProfiles(); setSelectedAccountId(account?.id || 'new'); setAdsToken(e.target.value) }}
                   placeholder={account?.has_advertising_refresh_token ? t('accounts.keepExistingToken') : 'Atzr|...'}
                 />
               </div>
               <div className="space-y-2">
                 <Label>{t('accounts.dialog.marketplace')}</Label>
-                <Select value={marketplace} onValueChange={setMarketplace}>
+                <Select value={marketplace} onValueChange={(id) => { resetProfiles(); setMarketplace(id) }}>
                   <SelectTrigger><SelectValue placeholder={t('accounts.scanAllRegions')} /></SelectTrigger>
                   <SelectContent>
                     {marketplaces.map((item) => (
@@ -487,18 +510,18 @@ function AccountDialog({
             <div className="grid gap-4 md:grid-cols-2">
               <div className="space-y-2">
                 <Label>{t('accounts.adsClientId')}</Label>
-                <Input value={adsClientId} onChange={(e) => setAdsClientId(e.target.value)} placeholder={t('accounts.optionalIfConfigured')} />
+                <Input value={adsClientId} onChange={(e) => { resetProfiles(); setAdsClientId(e.target.value) }} placeholder={t('accounts.optionalIfConfigured')} />
               </div>
               <div className="space-y-2">
                 <Label>{t('accounts.adsClientSecret')}</Label>
-                <Input type="password" value={adsClientSecret} onChange={(e) => setAdsClientSecret(e.target.value)} placeholder={t('accounts.optionalIfConfigured')} />
+                <Input type="password" value={adsClientSecret} onChange={(e) => { resetProfiles(); setAdsClientSecret(e.target.value) }} placeholder={t('accounts.optionalIfConfigured')} />
               </div>
             </div>
             <Button
               type="button"
               variant="outline"
-              onClick={() => profilesMutation.mutate()}
-              disabled={profilesMutation.isPending || (!adsToken && !account?.has_advertising_refresh_token)}
+              onClick={() => { setLookupStarted(true); setSelectedProfileId(''); profilesMutation.mutate() }}
+              disabled={profilesMutation.isPending || !hasToken}
             >
               {profilesMutation.isPending ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Search className="mr-2 h-4 w-4" />}
               {t('accounts.listAdsProfiles')}
@@ -508,21 +531,27 @@ function AccountDialog({
               <div className="space-y-3">
                 <div className="space-y-2">
                   <Label>{t('accounts.advertisingProfile')}</Label>
-                  <Select value={selectedProfileId} onValueChange={setSelectedProfileId}>
-                    <SelectTrigger><SelectValue /></SelectTrigger>
+                  <Select value={profile?.profile_id ?? ''} onValueChange={setSelectedProfileId}>
+                    <SelectTrigger aria-label={t('accounts.advertisingProfile')}>
+                      <SelectValue placeholder={t('accounts.chooseAdsProfile')} />
+                    </SelectTrigger>
                     <SelectContent>
-                      {profiles.map((profile) => (
-                        <SelectItem key={profile.profile_id} value={profile.profile_id}>
-                          {profile.account_name || profile.profile_id} - {profile.country_code || t('accounts.unknownMarketplace')}
+                      {profiles.map((item) => (
+                        <SelectItem key={item.profile_id} value={item.profile_id} disabled={!canLink(item)}>
+                          {[item.account_name, item.profile_id, item.country_code || t('accounts.unknownMarketplace'), item.account_type].filter(Boolean).join(' · ')}
                         </SelectItem>
                       ))}
                     </SelectContent>
                   </Select>
+                  {profiles.some((item) => !canLink(item)) && (
+                    <p className="text-xs text-muted-foreground">{t('accounts.incompatibleAdsProfile')}</p>
+                  )}
                 </div>
                 <div className="space-y-2">
                   <Label>{t('accounts.linkToAccount')}</Label>
-                  <Select value={selectedAccountId} onValueChange={setSelectedAccountId}>
-                    <SelectTrigger><SelectValue /></SelectTrigger>
+                  <Select value={selectedAccountId} disabled={!adsToken}
+                    onValueChange={(id) => { setSelectedProfileId(''); setSelectedAccountId(id) }}>
+                    <SelectTrigger aria-label={t('accounts.linkToAccount')}><SelectValue /></SelectTrigger>
                     <SelectContent>
                       <SelectItem value="new">{t('accounts.createAdsOnlyAccount')}</SelectItem>
                       {accounts.map((item) => (
@@ -542,7 +571,7 @@ function AccountDialog({
           <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
             {t('common.cancel')}
           </Button>
-          <Button type="button" onClick={save} disabled={isSaving}>
+          <Button type="button" onClick={save} disabled={isSaving || (mode === 'ads' && !canSaveAds)}>
             {isSaving && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
             {t('common.save')}
           </Button>

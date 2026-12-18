@@ -427,8 +427,12 @@ class DataExtractionService:
         stmt = pg_insert(Order).values(**values)
         stmt = stmt.on_conflict_do_update(
             index_elements=["amazon_order_id"],
+            # The unique index is global. An overlapping authorization must
+            # never move an existing order and its items to another account.
+            where=(Order.account_id == stmt.excluded.account_id) & (
+                Order.marketplace_id.is_(None) | (Order.marketplace_id == stmt.excluded.marketplace_id)
+            ),
             set_={
-                "account_id": stmt.excluded.account_id,
                 "purchase_date": stmt.excluded.purchase_date,
                 "order_status": stmt.excluded.order_status,
                 "fulfillment_channel": stmt.excluded.fulfillment_channel,
@@ -439,7 +443,10 @@ class DataExtractionService:
             },
         ).returning(Order.id)
         result = await self.db.execute(stmt)
-        return result.scalar_one()
+        order_id = result.scalar_one_or_none()
+        if order_id is None:
+            raise AmazonAPIError("Seller order identity conflict", error_code="ORDER_SCOPE_MISMATCH")
+        return order_id
 
     async def _replace_order_items(self, order_id: int, item_values: List[dict]) -> None:
         """Replace stored order items with the latest payload."""
@@ -478,13 +485,20 @@ class DataExtractionService:
         if not campaign_id:
             return None
 
-        budget = (
-            payload.get("dailyBudget")
-            or payload.get("budget")
-            or payload.get("budgetAmount")
-        )
+        # SP v3 nests the configured amount and period. SB v4 and SD put
+        # them at the top level. Rule-adjusted effectiveBudget is separate.
+        budget_type = payload.get("budgetType")
+        budget = payload.get("dailyBudget")
+        if budget in (None, ""):
+            budget = payload.get("budget")
+        if budget in (None, ""):
+            budget = payload.get("budgetAmount")
         if isinstance(budget, dict):
-            budget = budget.get("amount")
+            budget_type = budget.get("budgetType", budget_type)
+            budget = budget.get("budget", budget.get("amount"))
+        non_daily = str(budget_type or "").upper() not in ("", "DAILY")
+        if non_daily:
+            budget = None
 
         values = {
             "account_id": account.id,
@@ -499,6 +513,9 @@ class DataExtractionService:
         # Breakdown reports can mention a campaign missing from the list feed
         # and omit its name/status. Preserve any metadata already on its row.
         supplied = {key for key, value in values.items() if value is not None}
+        if non_daily:
+            # Clear a previously imported lifetime amount on the next campaign sync.
+            supplied.add("daily_budget")
         values["campaign_name"] = values["campaign_name"] or campaign_id
         values["campaign_type"] = values["campaign_type"] or "unknown"
         values["state"] = values["state"] or "unknown"
@@ -1448,21 +1465,23 @@ class DataExtractionService:
         client = self._create_sp_api_client(account, organization)
         raw_orders = await asyncio.to_thread(client.fetch_orders, created_after, created_before)
 
-        await self._touch_sync(account)
-        synced_orders, synced_items = await self._persist_orders(account, client, raw_orders)
-        if synced_orders == len(raw_orders):
-            from app.services.history_evidence import record_interval
-            await record_interval(self.db, account.id, "orders", created_after, created_before)
         # A purchase can be cancelled days after its creation window closed.
-        # A separate change feed keeps the hourly counts current without
-        # requesting all line items again or extending purchase-time evidence.
+        # Finish both reads before this sync takes row locks. The change
+        # feed can be throttled and does not prove purchase-time coverage.
         try:
             updates = await asyncio.to_thread(
                 client.fetch_orders, created_before - timedelta(days=7), created_before, by_update=True,
             )
         except Exception as exc:
             logger.warning("Order status refresh unavailable for %s (%s)", account.id, type(exc).__name__)
-        else:
+            updates = []
+
+        await self._touch_sync(account)
+        synced_orders, synced_items = await self._persist_orders(account, raw_orders)
+        if synced_orders == len(raw_orders):
+            from app.services.history_evidence import record_interval
+            await record_interval(self.db, account.id, "orders", created_after, created_before)
+        if updates:
             await self._refresh_order_statuses(account, updates)
         await self.rebuild_asin_sales_from_orders(
             account, created_after.date(), created_before.date()
@@ -1502,15 +1521,11 @@ class DataExtractionService:
                 ).values(order_status=state))
 
     async def _persist_orders(
-        self, account: AmazonAccount, client, raw_orders: List[Dict[str, Any]]
+        self, account: AmazonAccount, raw_orders: List[Dict[str, Any]]
     ) -> tuple[int, int]:
-        """Upsert raw orders and their items; returns (orders, items) written.
-
-        Fetches items per order with 1 req/s pacing to stay inside the Orders
-        API getOrderItems rate limit."""
+        """Upsert headers and inline items from searchOrders together."""
         synced_orders = 0
         synced_items = 0
-        last_orders_request_at = time.monotonic() - 1.0
 
         for index, raw_order in enumerate(raw_orders, start=1):
             amazon_order_id = raw_order.get("AmazonOrderId") or raw_order.get("amazonOrderId")
@@ -1522,19 +1537,12 @@ class DataExtractionService:
                 logger.debug("Skipping order without required identifiers: %s", raw_order)
                 continue
 
-            elapsed = time.monotonic() - last_orders_request_at
-            if elapsed < 1.0:
-                time.sleep(1.0 - elapsed)
-
-            raw_items = client.fetch_order_items(amazon_order_id)
-            last_orders_request_at = time.monotonic()
+            if raw_order.get("MarketplaceId") != account.marketplace_id:
+                raise AmazonAPIError("Seller order does not belong to this marketplace", error_code="ORDER_SCOPE_MISMATCH")
+            raw_items = raw_order["OrderItems"]
 
             order_total, currency = self._extract_money(
                 raw_order.get("OrderTotal") or raw_order.get("orderTotal")
-            )
-            number_of_items = (
-                self._parse_int(raw_order.get("NumberOfItemsShipped"))
-                + self._parse_int(raw_order.get("NumberOfItemsUnshipped"))
             )
 
             item_values = []
@@ -1562,8 +1570,7 @@ class DataExtractionService:
                     "item_tax": item_tax,
                 })
 
-            if number_of_items == 0 and item_values:
-                number_of_items = sum(item["quantity"] for item in item_values)
+            number_of_items = sum(item["quantity"] for item in item_values)
 
             order_id = await self._upsert_order_record({
                 "account_id": account.id,
@@ -1718,10 +1725,8 @@ class DataExtractionService:
             )
             if window_start_dt >= window_end_dt:
                 continue
-            raw_orders = client.fetch_orders(window_start_dt, window_end_dt)
-            synced_orders, synced_items = await self._persist_orders(
-                account, client, raw_orders
-            )
+            raw_orders = await asyncio.to_thread(client.fetch_orders, window_start_dt, window_end_dt)
+            synced_orders, synced_items = await self._persist_orders(account, raw_orders)
             if synced_orders == len(raw_orders):
                 from app.services.history_evidence import record_interval
                 await record_interval(self.db, account.id, "orders", window_start_dt, window_end_dt)

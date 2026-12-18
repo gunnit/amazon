@@ -197,6 +197,18 @@ def _make_account(account_id, *, name: str, **overrides):
     return SimpleNamespace(**base)
 
 
+@pytest.mark.parametrize("profile,expected", [
+    ({"countryCode": "ZZ", "accountInfo": {"marketplaceStringId": "UNMAPPED"}}, "UNMAPPED"),
+    ({"accountInfo": {"marketplaceStringId": "APJ6JRA9NG5V4"}, "marketplaceId": "legacy"}, "APJ6JRA9NG5V4"),
+    ({"marketplace_id": "legacy"}, "legacy"),
+    ({"countryCode": "IT"}, "APJ6JRA9NG5V4"),
+])
+def test_ads_profile_uses_amazon_marketplace_before_legacy_or_country_fallback(profile, expected):
+    normalized = accounts._normalize_ads_profile({"profileId": 123, **profile})
+    assert normalized.marketplace_id == expected
+    assert normalized.profile_id == "123"
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("sales,units", [(1234.56, 78), (0.0, 0), (None, None)])
 async def test_get_accounts_summary_includes_account_metrics(monkeypatch, sales, units):

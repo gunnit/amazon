@@ -3,7 +3,6 @@ fallback in data_extraction."""
 from datetime import date, datetime, timedelta
 from types import SimpleNamespace
 from uuid import uuid4
-import itertools
 
 import pytest
 
@@ -34,20 +33,21 @@ def test_seller_status_pages_use_update_time_without_creation_filters():
     from app.core.amazon.sp_api_client import SPAPIClient
 
     requests = []
-    def fetch(**params):
+    def fetch(path, *, params, add_marketplace):
+        assert path == "/orders/2026-01-01/orders"
+        assert not add_marketplace
         requests.append(params)
-        if len(requests) == 1:
-            return SimpleNamespace(payload={"Orders": [{"OrderStatus": "Shipped"}], "NextToken": "next"})
-        return SimpleNamespace(payload={"Orders": [{"OrderStatus": "Canceled"}]})
+        first = len(requests) == 1
+        order = {"orderId": str(len(requests)), "salesChannel": {"marketplaceId": "test"},
+                 "fulfillment": {"fulfillmentStatus": "SHIPPED" if first else "CANCELLED"}}
+        return SimpleNamespace(payload={"orders": [order]}, pagination={"nextToken": "next"} if first else None)
     client = SPAPIClient({"refresh_token": "fixture"}, SimpleNamespace(marketplace_id="test"))
-    client._orders_api = lambda: SimpleNamespace(get_orders=fetch)
+    client._orders_api = lambda: SimpleNamespace(_request=fetch)
     changes = client.fetch_orders(datetime(2026, 11, 1), datetime(2026, 11, 2), by_update=True)
     assert [row["OrderStatus"] for row in changes] == ["Shipped", "Canceled"]
-    assert requests == [
-        {"MarketplaceIds": ["test"], "LastUpdatedAfter": "2026-11-01T00:00:00Z",
-         "LastUpdatedBefore": "2026-11-02T00:00:00Z"},
-        {"NextToken": "next"},
-    ]
+    filters = {"marketplaceIds": "test", "lastUpdatedAfter": "2026-11-01T00:00:00Z",
+               "lastUpdatedBefore": "2026-11-02T00:00:00Z", "includedData": "FULFILLMENT"}
+    assert requests == [filters, {**filters, "paginationToken": "next"}]
 
 
 def _seller(**overrides):
@@ -78,7 +78,7 @@ async def test_backfill_orders_history_walks_month_windows(monkeypatch):
         fetched_windows.append((created_after, created_before))
         return [{"AmazonOrderId": f"order-{len(fetched_windows)}"}]
 
-    async def fake_persist(_account, _client, raw_orders):
+    async def fake_persist(_account, raw_orders):
         persisted.append(raw_orders)
         return len(raw_orders), 0
 
@@ -123,15 +123,22 @@ async def test_sync_orders_persists_through_shared_helper(monkeypatch):
     service = DataExtractionService(db)
     captured = {}
 
-    fake_client = SimpleNamespace(
-        fetch_orders=lambda _after, _before, by_update=False: [] if by_update else [{"AmazonOrderId": "171-1"}]
-    )
+    calls = []
+
+    def fetch_orders(_after, _before, by_update=False):
+        calls.append("changes" if by_update else "orders")
+        if by_update:
+            raise AmazonAPIError("Deferred", error_code="THROTTLED")
+        return [{"AmazonOrderId": "171-1"}]
+
+    fake_client = SimpleNamespace(fetch_orders=fetch_orders)
     monkeypatch.setattr(service, "_create_sp_api_client", lambda *_a, **_k: fake_client)
 
     async def fake_touch(_account):
+        calls.append("touch")
         return None
 
-    async def fake_persist(_account, _client, raw_orders):
+    async def fake_persist(_account, raw_orders):
         captured["raw_orders"] = raw_orders
         return len(raw_orders), 2
 
@@ -141,6 +148,7 @@ async def test_sync_orders_persists_through_shared_helper(monkeypatch):
     count = await service.sync_orders(_seller())
 
     assert count == 1
+    assert calls == ["orders", "changes", "touch"]
     assert captured["raw_orders"] == [{"AmazonOrderId": "171-1"}]
     # Orders sync also rebuilds the per-ASIN daily rows for the synced window.
     assert any("INSERT INTO sales_data" in stmt for stmt in db.statements)
@@ -167,12 +175,6 @@ async def test_persist_orders_maps_orders_and_items(monkeypatch):
     monkeypatch.setattr(service, "_upsert_order_record", fake_upsert)
     monkeypatch.setattr(service, "_replace_order_items", fake_replace)
     monkeypatch.setattr(service, "_touch_sync", fake_touch)
-    # Neutralize the 1 req/s items pacing.
-    monkeypatch.setattr(
-        data_extraction,
-        "time",
-        SimpleNamespace(monotonic=lambda c=itertools.count(0, 10): float(next(c)), sleep=lambda _s: None),
-    )
 
     account = _seller()
     raw_orders = [
@@ -183,24 +185,17 @@ async def test_persist_orders_maps_orders_and_items(monkeypatch):
             "FulfillmentChannel": "MFN",
             "OrderTotal": {"Amount": "59.90", "CurrencyCode": "EUR"},
             "MarketplaceId": "APJ6JRA9NG5V4",
-            "NumberOfItemsShipped": 1,
-            "NumberOfItemsUnshipped": 0,
-        },
-        {"AmazonOrderId": "171-2"},  # no purchase date -> skipped
-    ]
-    fake_client = SimpleNamespace(
-        fetch_order_items=lambda _order_id: [
-            {
+            "OrderItems": [{
                 "ASIN": "B0TEST",
                 "SellerSKU": "SKU-1",
                 "Title": "Widget",
                 "QuantityOrdered": 1,
                 "ItemPrice": {"Amount": "59.90", "CurrencyCode": "EUR"},
-            }
-        ]
-    )
-
-    synced_orders, synced_items = await service._persist_orders(account, fake_client, raw_orders)
+            }],
+        },
+        {"AmazonOrderId": "171-2"},  # no purchase date -> skipped
+    ]
+    synced_orders, synced_items = await service._persist_orders(account, raw_orders)
 
     assert (synced_orders, synced_items) == (1, 1)
     assert len(upserted_orders) == 1

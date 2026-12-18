@@ -2,6 +2,7 @@
 import asyncio
 import logging
 from datetime import datetime, time, timedelta, timezone
+from time import monotonic
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import func, select
@@ -16,20 +17,22 @@ _ZONES = {"IT": "Europe/Rome", "ES": "Europe/Madrid", "FR": "Europe/Paris", "DE"
           "US": "America/Los_Angeles", "PL": "Europe/Warsaw", "SE": "Europe/Stockholm", "JP": "Asia/Tokyo"}
 
 
-def vendor_hour_counts(orders, tz, start, end):
+def vendor_hour_counts(orders, tz, start, end, *, seen=None):
     counts = [0] * 24
-    seen = set()
+    if seen is None:
+        seen = set()
     for order in orders:
-        number = order["purchaseOrderNumber"]
-        if number in seen:
+        details = order.get("orderDetails") or {}
+        key = ((details.get("sellingParty") or {}).get("partyId"), order["purchaseOrderNumber"])
+        if key in seen:
             continue
-        seen.add(number)
-        stamp = (order.get("orderDetails") or {}).get("purchaseOrderDate") or order.get("purchaseOrderDate")
+        stamp = details.get("purchaseOrderDate") or order.get("purchaseOrderDate")
         value = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
         if value.tzinfo is None:
             value = value.replace(tzinfo=timezone.utc)
         local = value.astimezone(tz)
         if start <= local.date() <= end:
+            seen.add(key)
             counts[local.hour] += 1
     return counts
 
@@ -41,6 +44,10 @@ async def vendor_hours(accounts, organization, start, end):
     if not accounts or settings.DEV_FIXTURE_AMAZON_DIR or not organization:
         return None
     counts = [0] * 24
+    deadline = monotonic() + 12
+    # Vendor Orders is scoped to the grant's vendor group. Separate account
+    # connections can expose the same PO, including across marketplaces.
+    seen = set()
     # Never substitute POs for sell-through or an inaccessible marketplace for a zero.
     for a in accounts:
         if not a.sp_api_refresh_token_encrypted:
@@ -53,8 +60,11 @@ async def vendor_hours(accounts, organization, start, end):
             tz = ZoneInfo(_ZONES.get(a.marketplace_country.upper(), "UTC"))
             lower = utc(datetime.combine(start, time.min, tz)).date()
             upper = utc(datetime.combine(end, time.max, tz)).date()
-            orders = await asyncio.wait_for(asyncio.to_thread(client.get_vendor_purchase_orders, lower, upper), 12)
-            series = vendor_hour_counts(orders, tz, start, end)
+            orders = await asyncio.wait_for(
+                asyncio.to_thread(client.get_vendor_purchase_orders, lower, upper, deadline=deadline),
+                deadline - monotonic(),
+            )
+            series = vendor_hour_counts(orders, tz, start, end, seen=seen)
             counts = [x + y for x, y in zip(counts, series)]
         except Exception as exc:
             logging.getLogger(__name__).warning("Vendor PO hours unavailable for %s (%s)", a.id, type(exc).__name__)

@@ -156,6 +156,89 @@ def _mock_client(handler) -> AdvertisingAPIClient:
     return client
 
 
+def test_list_campaigns_paginates_products_and_brands_by_token_and_display_by_offset():
+    pages = {
+        "/sp/campaigns/list": ("application/vnd.spCampaign.v3+json", "sp"),
+        "/sb/v4/campaigns/list": ("application/vnd.sbcampaignresource.v4+json", "sb"),
+    }
+    offsets = []
+
+    def handler(request):
+        if request.url.path.endswith("/auth/o2/token"):
+            return httpx.Response(200, json={"access_token": "test"})
+        assert request.headers["Amazon-Advertising-API-Scope"] == "123"
+        if request.url.path in pages:
+            media, key = pages[request.url.path]
+            assert request.method == "POST"
+            assert request.headers["Content-Type"] == request.headers["Accept"] == media
+            body = json.loads(request.content)
+            assert body["maxResults"] == 100
+            if "nextToken" not in body:
+                return httpx.Response(200, json={"campaigns": [{"campaignId": key + "1"}], "nextToken": key})
+            assert body["nextToken"] == key
+            return httpx.Response(200, json={"campaigns": [{"campaignId": key + "2"}]})
+        assert request.method == "GET" and request.url.path == "/sd/campaigns"
+        assert request.url.params["count"] == "100"
+        offset = int(request.url.params["startIndex"])
+        offsets.append(offset)
+        assert offset in (0, 100)
+        return httpx.Response(200, json=[{"campaignId": n} for n in range(offset, min(offset + 100, 101))])
+
+    client = _mock_client(handler)
+    try:
+        rows = client.list_campaigns("123")
+    finally:
+        client.close()
+    assert offsets == [0, 100]
+    assert [row["campaignId"] for row in rows] == ["sp1", "sp2", "sb1", "sb2", *range(101)]
+    assert [row["campaignType"] for row in rows] == (
+        ["sponsoredProducts"] * 2 + ["sponsoredBrands"] * 2 + ["sponsoredDisplay"] * 101
+    )
+
+
+@pytest.mark.parametrize("failed_path", ["/sp/campaigns/list", "/sb/v4/campaigns/list"])
+def test_failed_campaign_request_preserves_original_error_without_a_legacy_retry(failed_path):
+    def handler(request):
+        if request.url.path.endswith("/auth/o2/token"):
+            return httpx.Response(200, json={"access_token": "test"})
+        assert request.method == "POST"
+        if request.url.path == failed_path:
+            return httpx.Response(400, json={"message": "invalid filter"})
+        return httpx.Response(200, json={"campaigns": []})
+
+    client = _mock_client(handler)
+    try:
+        with pytest.raises(AmazonAPIError, match="invalid filter"):
+            client.list_campaigns("123")
+    finally:
+        client.close()
+
+
+@pytest.mark.parametrize("stalled_path", ["/sp/campaigns/list", "/sd/campaigns"])
+def test_campaign_pagination_stops_if_amazon_repeats_a_page(stalled_path):
+    attempts = 0
+
+    def handler(request):
+        nonlocal attempts
+        if request.url.path.endswith("/auth/o2/token"):
+            return httpx.Response(200, json={"access_token": "test"})
+        if request.url.path != stalled_path:
+            return httpx.Response(200, json={"campaigns": []})
+        attempts += 1
+        assert attempts <= 2
+        if request.method == "GET":
+            return httpx.Response(200, json=[{"campaignId": n} for n in range(100)])
+        return httpx.Response(200, json={"campaigns": [{"campaignId": "123"}], "nextToken": "same"})
+
+    client = _mock_client(handler)
+    try:
+        with pytest.raises(AmazonAPIError) as error:
+            client.list_campaigns("123")
+        assert error.value.error_code == "ADS_PAGINATION"
+    finally:
+        client.close()
+
+
 @pytest.mark.parametrize("report, report_id, group, product", [
     ("sp_campaigns", "spCampaigns", "campaign", "SPONSORED_PRODUCTS"),
     ("sp_keyword_targeting", "spTargeting", "targeting", "SPONSORED_PRODUCTS"),

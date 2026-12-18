@@ -250,10 +250,81 @@ def test_search_listings_by_asins_chunks_by_20(monkeypatch):
     items = client.search_listings_by_asins("SELLER1", asins)
 
     assert len(fake.calls) == 3
-    assert [len(c[2]["identifiers"]) for c in fake.calls] == [20, 20, 5]
+    assert [c[2]["identifiers"] for c in fake.calls] == [
+        ",".join(asins[i:i+20]) for i in range(0, 45, 20)
+    ]
+    assert all(c[2]["pageSize"] == 20 for c in fake.calls)
     assert all(c[2]["identifiersType"] == "ASIN" for c in fake.calls)
     assert all(c[2]["includedData"] == ["summaries", "issues"] for c in fake.calls)
     assert len(items) == 3
+
+
+def test_catalog_search_uses_sdk_pagination_and_comma_separated_brands(monkeypatch):
+    client = _make_client()
+    pages = iter([
+        SimpleNamespace(payload={"items": [{"asin": "B0TEST0001"}]}, pagination={"nextToken": "p2"}),
+        SimpleNamespace(payload={"items": [{"asin": "B0TEST0002"}]}, pagination=None),
+    ])
+    fake = _install(
+        client, "_catalog_api", _Recorder({"search_catalog_items": lambda **kw: next(pages)}), monkeypatch,
+    )
+    rows = client.search_catalog_by_keyword("socks", max_results=40, brand_names=["Acme", "Example"])
+    assert [item["asin"] for item in rows] == ["B0TEST0001", "B0TEST0002"]
+    first, second = [call[2] for call in fake.calls]
+    assert first["brandNames"] == "Acme,Example"
+    assert second == {**first, "pageToken": "p2"}
+
+
+def test_search_listings_follows_page_token_within_each_asin_chunk(monkeypatch):
+    client = _make_client()
+    pages = iter([
+        SimpleNamespace(payload={"items": [{"sku": "FIRST"}]}, pagination={"nextToken": "p2"}),
+        SimpleNamespace(payload={"items": [{"sku": "SECOND"}]}, pagination={"previousToken": "p1"}),
+        SimpleNamespace(payload={"items": [{"sku": "THIRD"}]}, pagination=None),
+    ])
+    fake = _install(
+        client, "_listings_api", _Recorder({"search_listings_items": lambda **kw: next(pages)}), monkeypatch,
+    )
+    asins = [f"B0TEST{i:04d}" for i in range(21)]
+    items = client.search_listings_by_asins("SELLER1", asins)
+    assert [item["sku"] for item in items] == ["FIRST", "SECOND", "THIRD"]
+    first, second, third = [call[2] for call in fake.calls]
+    assert "pageToken" not in first and "pageToken" not in third
+    assert second == {**first, "pageToken": "p2"}
+    assert third["identifiers"] == asins[-1]
+
+
+def test_inventory_summaries_read_sibling_pagination_and_preserve_marketplace(monkeypatch):
+    client = _make_client()
+    pages = iter([
+        SimpleNamespace(payload={"inventorySummaries": [{"asin": "B0TEST0001"}]}, pagination={"nextToken": "p2"}),
+        SimpleNamespace(payload={"inventorySummaries": [{"asin": "B0TEST0002"}]}, pagination=None),
+    ])
+    fake = _install(
+        client, "_inventories_api",
+        _Recorder({"get_inventory_summary_marketplace": lambda **kw: next(pages)}), monkeypatch,
+    )
+    assert client.get_inventory_summaries() == [{"asin": "B0TEST0001"}, {"asin": "B0TEST0002"}]
+    first, second = [call[2] for call in fake.calls]
+    assert first == {
+        "granularityType": "Marketplace", "granularityId": "MP-IT", "marketplaceIds": ["MP-IT"], "details": True,
+    }
+    assert second == {**first, "nextToken": "p2"}
+
+
+@pytest.mark.parametrize("inventory", [True, False])
+def test_repeated_token_does_not_return_partial_inventory_or_listings(monkeypatch, inventory):
+    client = _make_client()
+    page = SimpleNamespace(payload={"inventorySummaries": [], "items": []}, pagination={"nextToken": "again"})
+    pages = iter([page, page])
+    if inventory:
+        _install(client, "_inventories_api", _Recorder({"get_inventory_summary_marketplace": lambda **kw: next(pages)}), monkeypatch)
+        read = client.get_inventory_summaries
+    else:
+        _install(client, "_listings_api", _Recorder({"search_listings_items": lambda **kw: next(pages)}), monkeypatch)
+        read = lambda: client.search_listings_by_asins("SELLER1", ["B0TEST0001"])
+    with pytest.raises(AmazonAPIError, match="pagination"):
+        read()
 
 
 def test_resolve_vendor_code_reads_selling_party(monkeypatch):

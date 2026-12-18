@@ -472,53 +472,22 @@ class AdvertisingAPIClient:
     @with_throttle_retry(max_retries=3, base_delay=2.0)
     def list_campaigns(self, profile_id: str) -> list[dict[str, Any]]:
         """Return campaigns across SP, SB, and SD for a profile."""
-        # Paths and media types verified live 2026-07-31: SP/SB list endpoints
-        # return 415 without their versioned Content-Type; SD only has the GET.
-        campaign_types = {
-            "sponsoredProducts": {
-                "primary_path": "/sp/campaigns/list",
-                "media_type": "application/vnd.spCampaign.v3+json",
-                "legacy_path": "/v2/sp/campaigns",
-            },
-            "sponsoredBrands": {
-                "primary_path": "/sb/v4/campaigns/list",
-                "media_type": "application/vnd.sbcampaignresource.v4+json",
-                "legacy_path": "/v2/hsa/campaigns",
-            },
-            "sponsoredDisplay": {
-                "primary_path": None,
-                "legacy_path": "/sd/campaigns",
-            },
-        }
         campaigns: list[dict[str, Any]] = []
 
-        for campaign_type, config in campaign_types.items():
+        # SP and SB use versioned POST endpoints. Preserve failures from these
+        # calls instead of masking them with requests to legacy v2 routes.
+        for campaign_type, path, media_type in (
+            ("sponsoredProducts", "/sp/campaigns/list", "application/vnd.spCampaign.v3+json"),
+            ("sponsoredBrands", "/sb/v4/campaigns/list", "application/vnd.sbcampaignresource.v4+json"),
+        ):
             next_token: str | None = None
+            seen_tokens = set()
             while True:
-                if config["primary_path"]:
-                    media_type = config["media_type"]
-                    try:
-                        response = self._request(
-                            "POST",
-                            config["primary_path"],
-                            profile_id=profile_id,
-                            json_body=self._campaign_list_payload(next_token),
-                            headers={"Content-Type": media_type, "Accept": media_type},
-                        )
-                    except AmazonAPIError as exc:
-                        if exc.error_code != "ADVERTISING_REQUEST_FAILED":
-                            raise
-                        response = self._request(
-                            "GET",
-                            config["legacy_path"],
-                            profile_id=profile_id,
-                        )
-                else:
-                    response = self._request(
-                        "GET",
-                        config["legacy_path"],
-                        profile_id=profile_id,
-                    )
+                response = self._request(
+                    "POST", path, profile_id=profile_id,
+                    json_body=self._campaign_list_payload(next_token),
+                    headers={"Content-Type": media_type, "Accept": media_type},
+                )
                 payload = response.json()
                 items = payload if isinstance(payload, list) else (
                     payload.get("campaigns")
@@ -542,6 +511,28 @@ class AdvertisingAPIClient:
                 )
                 if not next_token:
                     break
+                if next_token in seen_tokens:
+                    raise AmazonAPIError(f"Repeated campaign page token on {path}", error_code="ADS_PAGINATION")
+                seen_tokens.add(next_token)
+
+        # SD returns an array, using a zero-based offset rather than a token.
+        offset, count = 0, 100
+        seen_pages = set()
+        while True:
+            page = self._request(
+                "GET", "/sd/campaigns", profile_id=profile_id,
+                params={"startIndex": offset, "count": count},
+            ).json()
+            if not isinstance(page, list):
+                raise AmazonAPIError("Expected a campaign array on /sd/campaigns", error_code="ADS_PAGINATION")
+            page_ids = tuple(item.get("campaignId") for item in page)
+            if page_ids in seen_pages:
+                raise AmazonAPIError("Repeated campaign page on /sd/campaigns", error_code="ADS_PAGINATION")
+            seen_pages.add(page_ids)
+            campaigns.extend({**item, "campaignType": "sponsoredDisplay"} for item in page)
+            if len(page) < count:
+                break
+            offset += len(page)
 
         return campaigns
 
