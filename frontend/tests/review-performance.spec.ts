@@ -11,17 +11,17 @@ const common = {
   ad_share_pct: metric(25), organic_share_pct: metric(75), tacos: metric(6.25), acos: metric(25), roas: metric(4),
 }
 
-async function setup(page: Page, vendor = false, overrides: Record<string, unknown> = {}) {
+async function setup(page: Page, vendor = false, overrides: Record<string, unknown> = {}, masked = false) {
   const errors: string[] = []
   page.on('pageerror', error => errors.push(error.message))
   page.on('console', item => { if (item.type() === 'error') errors.push(item.text()) })
-  await page.addInitScript(({ start, end, id }) => {
+  await page.addInitScript(({ start, end, id, masked }) => {
     localStorage.setItem('access_token', 'fixture-token')
     sessionStorage.setItem('inthezon-filters', JSON.stringify({
-      state: { accountIds: [id], datePreset: 'custom', customStartDate: start, customEndDate: end },
+      state: { accountIds: [id], campaignPrivacy: masked, datePreset: 'custom', customStartDate: start, customEndDate: end },
       version: 0,
     }))
-  }, { start, end, id })
+  }, { start, end, id, masked })
   await page.route('https://fonts.googleapis.com/**', route => route.fulfill({ contentType: 'text/css', body: '' }))
   const reason = vendor ? 'Sconosciuto' : 'DAMAGED'
   const missing = metric(null)
@@ -218,8 +218,8 @@ const source = 'sp_campaigns'
 const windowStart = '2026-12-03'
 const windowEnd = '2026-12-05'
 
-async function openHistory(page: Page, role: 'admin' | 'member' = 'admin') {
-  const errors = await setup(page)
+async function openHistory(page: Page, role: 'admin' | 'member' = 'admin', masked = false) {
+  const errors = await setup(page, false, {}, masked)
   const queries: Record<string, string>[] = []
   const actions: string[] = []
   await page.route('**/api/v1/auth/organization', route => route.fulfill({
@@ -242,6 +242,15 @@ async function openHistory(page: Page, role: 'admin' | 'member' = 'admin') {
     return route.fulfill({ json: [{
       account_id: id, name: 'Test Italia', market: 'IT', kind: 'seller', can_import: true,
       ads_connected: true, missing_sku: 0, spend: 125, spend_days: 10, expected, currency: 'EUR',
+      campaign_periods: searchParams.has('start') ? [] : [
+        { start: '2024-02-01', end: '2024-02-29', spend: 10.25, currency: 'EUR', in_range: true,
+          daily_overlap: false, campaigns: [{ campaign_id: '111', kind: 'sp', start: '2024-02-03', end: '2024-02-29',
+            spend: '10.25', clicks: 3, impressions: 8, sales: '20.00', purchases: 2 }] },
+        { start: '2024-03-01', end: '2024-03-31', spend: 17, currency: 'EUR', in_range: true,
+          daily_overlap: true, campaigns: [] },
+        { start: '2023-12-12', end: '2024-01-15', spend: 42, currency: 'EUR', in_range: false,
+          daily_overlap: false, campaigns: [] },
+      ],
       sections: [{
         source, expected, observed: expected - 5, pending: pending ? 3 : 0, recent: 0,
         missing_conversions: 2, next_window: pending ? null : [windowStart, windowEnd],
@@ -367,4 +376,47 @@ test('members can recheck history but cannot request recovery or access CSV impo
   await expect.poll(() => queries.length).toBe(2)
   expect(actions).toEqual([])
   expect(errors).toEqual([])
+})
+
+test('period export preview, confirmation, separation and benchmark reconciliation', async ({ page }) => {
+  const { errors, account } = await openHistory(page)
+  const uploads: string[] = []
+  await page.route('**/api/v1/history/' + id + '/archive*', async route => {
+    const req = route.request()
+    if (req.method() === 'GET') return route.fulfill({ json: { seller: [], campaign_period: [] } })
+    const params = new URL(req.url()).searchParams
+    expect(params.get('source')).toBe('campaign_period')
+    uploads.push(params.get('confirm') ?? '')
+    return route.fulfill({ json: { sha256: 'verified', rows: 1, days: 0, empty_days: 0, currency: 'EUR',
+      start: '2024-05-01', end: '2024-05-31', spend: '23.80', applied: params.has('confirm'), duplicate: false } })
+  })
+  await account.click()
+  await expect(page.getByText(/Somma provvisoria con i dati giornalieri.*135,25/)).toBeVisible()
+  await expect(page.getByText(/Escluso per sovrapposizione/)).toBeVisible()
+  await expect(page.getByText(/Escluso perché il periodo è parziale/)).toBeVisible()
+  await page.getByLabel(/Spesa Amazon per le stesse date/).fill('134,10')
+  await expect(page.getByText(/Scostamento rispetto ad Amazon.*1,15/)).toBeVisible()
+  await page.locator('summary').filter({ hasText: /10,25/ }).click()
+  await expect(page.getByRole('rowheader', { name: 'SP · 111' })).toBeVisible()
+  await page.getByText('Recupera dati da export Amazon').click()
+  await page.getByRole('combobox', { name: 'Fonte' }).selectOption('campaign_period')
+  await expect(page.getByText(/CSV Campagne originale/)).toBeVisible()
+  await page.locator('input[type=file][accept=".csv"]').setInputFiles({
+    name: 'period.csv', mimeType: 'text/csv', buffer: Buffer.from('fixture'),
+  })
+  await page.getByRole('button', { name: 'Verifica file' }).click()
+  await expect(page.getByText(/Spesa del periodo.*23,80/)).toBeVisible()
+  expect(uploads).toEqual([''])
+  await page.getByRole('button', { name: 'Confermo e importo il periodo' }).click()
+  await expect(page.getByText('File già acquisito')).toBeVisible()
+  expect(uploads).toEqual(['', 'verified'])
+  expect(errors).toEqual([])
+})
+
+test('period exports respect campaign privacy', async ({ page }) => {
+  const { account } = await openHistory(page, 'member', true)
+  await account.click()
+  await page.locator('summary').filter({ hasText: /10,25/ }).click()
+  await expect(page.getByRole('rowheader', { name: /SP · Campagna [A-Z0-9]+/ })).toBeVisible()
+  await expect(page.getByText('SP · 111')).toHaveCount(0)
 })

@@ -499,6 +499,7 @@ export const reportsApi = {
 
   generateQuarterlyReport: async (data: {
     account_ids: string[]
+    report_mode?: 'standard' | 'monthly' | 'strategy'
     start_date?: string
     end_date?: string
     competitor_asins?: string[]
@@ -515,14 +516,15 @@ export const reportsApi = {
       api.post('/reports/quarterly', data, { responseType: 'blob', timeout: LONG_TIMEOUT_MS })
     )
     const suffix = data.presentation_mode ? '-presentation' : ''
+    const mode = data.report_mode && data.report_mode !== 'standard' ? `-${data.report_mode}` : ''
     const filename = data.start_date && data.end_date
-      ? `report-${data.start_date}-${data.end_date}${suffix}.pptx`
+      ? `report${mode}-${data.start_date}-${data.end_date}${suffix}.pptx`
       : `report-trimestrale-${data.year}-Q${data.quarter}${suffix}.pptx`
-    if (data.presentation_mode || data.start_date) {
+    if (data.presentation_mode || data.start_date || mode) {
       // An older API can ignore the new flag and return the full identified report.
       const disposition = String(response.headers['content-disposition'] ?? '')
       const serverFilename = disposition.match(/(?:^|;)\s*filename="([^"]+)"/i)?.[1]
-      if (serverFilename !== filename) throw new Error('Quarterly presentation export unconfirmed')
+      if (serverFilename !== filename) throw new Error('PowerPoint export unconfirmed')
     }
     return { blob: response.data, filename }
   },

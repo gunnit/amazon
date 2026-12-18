@@ -14,6 +14,7 @@ from app.services.history_repair import plan
 from app.config import settings
 from app.core.exceptions import AmazonAPIError
 from app.services.history_import import import_archive, columns
+from app.services.campaign_period import HEADERS, SOURCE, import_period, list_periods
 
 router = APIRouter()
 
@@ -41,6 +42,7 @@ async def coverage(organization: CurrentOrganization, db: DbSession, account_ids
             if connected and src not in SELLER_REPORTS and not settings.DEV_FIXTURE_AMAZON_DIR:
                 section["next_window"] = next(iter(plan(report, src, 1)), None)
         report["can_import"] = not settings.DEV_FIXTURE_AMAZON_DIR
+        report["campaign_periods"] = await list_periods(db, account, start, end)
         result.append(report)
     return result
 
@@ -56,7 +58,10 @@ async def archive_format(account_id: UUID, organization: AdminOrganization, db: 
     kinds = ["vendor_sourcing", "vendor_sku"] if vendor else ["seller"]
     if account.advertising_profile_id:
         kinds += AD_REPORTS
-    return {kind: columns(kind, vendor) for kind in kinds}
+    formats = {kind: columns(kind, vendor) for kind in kinds}
+    if account.advertising_profile_id:
+        formats[SOURCE] = HEADERS
+    return formats
 
 
 @router.post("/{account_id}/archive")
@@ -71,6 +76,8 @@ async def import_history(account_id: UUID, source: str, file: UploadFile,
     if not account:
         raise HTTPException(404, "Account unavailable")
     try:
+        if source == SOURCE:
+            return await import_period(db, account, raw, confirm=confirm)
         return await import_archive(db, account, source, raw, confirm=confirm)
     except (ValueError, csv.Error) as exc:
         raise HTTPException(422, str(exc)) from exc

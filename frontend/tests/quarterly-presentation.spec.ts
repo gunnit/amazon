@@ -1,10 +1,26 @@
-import { expect, test } from '@playwright/test'
+import { expect, test, type Page } from '@playwright/test'
 
 const accountId = '10000000-0000-4000-8000-000000000001'
 const ordinaryName = 'report-trimestrale-2026-Q3.pptx'
 const presentationName = 'report-trimestrale-2026-Q3-presentation.pptx'
 const endpoint = '**/api/v1/reports/quarterly'
 const pptx = 'application/vnd.openxmlformats-officedocument.presentationml.presentation'
+
+async function captureDeck(page: Page, filename: string) {
+  const requests: unknown[] = []
+  await page.route(endpoint, route => {
+    requests.push(route.request().postDataJSON())
+    return route.fulfill({
+      contentType: pptx,
+      headers: {
+        'Access-Control-Expose-Headers': 'Content-Disposition',
+        'Content-Disposition': `attachment; filename="${filename}"`,
+      },
+      body: 'fixture report',
+    })
+  })
+  return requests
+}
 
 test.beforeEach(async ({ page }) => {
   await page.clock.setFixedTime(new Date('2026-11-28T12:00:00Z'))
@@ -65,6 +81,102 @@ test('campaign presentation mode carries over when opening quarterly export', as
   })
   await page.goto('/performance?tab=export')
   await expect(page.getByRole('switch', { name: 'Modalità presentazione' })).toBeChecked()
+})
+
+test('monthly report sends one closed month and excludes hidden product filters', async ({ page }) => {
+  const filename = 'report-monthly-2024-02-01-2024-02-29-presentation.pptx'
+  const requests = await captureDeck(page, filename)
+  await page.goto('/performance?tab=export')
+  await page.getByRole('checkbox', { name: 'Vendor QA (IT)' }).check()
+  await page.locator('#quarterly-report-category').fill('Category QA')
+  await page.locator('#quarterly-report-asins').fill('B0TEST0001')
+  await page.getByLabel(/ASIN concorrenti monitorati/).fill('B0TEST0002')
+  await page.getByRole('radio', { name: 'Report mensile' }).check()
+  await expect(page.getByRole('radio', { name: 'Report mensile' })).toBeChecked()
+  await expect(page.locator('#quarterly-report-asins')).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'Programma questo PowerPoint' })).toHaveCount(0)
+  const month = page.getByLabel('Mese di riferimento')
+  await expect(month).toHaveValue('2026-10')
+  const generate = page.getByRole('button', { name: 'Scarica PowerPoint' })
+  await month.fill('2026-11')
+  await expect(generate).toBeDisabled()
+  await month.fill('2024-02')
+  await page.getByRole('switch', { name: 'Modalità presentazione' }).check()
+  const download = page.waitForEvent('download')
+  await generate.click()
+  expect((await download).suggestedFilename()).toBe(filename)
+  expect(requests).toEqual([{
+    account_ids: [accountId], year: 2024, quarter: 1, language: 'it', presentation_mode: true,
+    report_mode: 'monthly', start_date: '2024-02-01', end_date: '2024-02-29',
+  }])
+})
+
+test('strategy reports use one account and at most 20 full months with selected ASINs', async ({ page }) => {
+  const otherId = '10000000-0000-4000-8000-000000000002'
+  await page.route('**/api/v1/accounts', route => route.fulfill({ json:
+    [accountId, otherId].map((id, i) => ({
+      id, account_name: `Account QA ${i}`, marketplace_country: 'IT', account_type: 'vendor', is_active: true,
+    })),
+  }))
+  const filename = 'report-strategy-2025-03-01-2026-10-31.pptx'
+  const requests = await captureDeck(page, filename)
+  await page.goto('/performance?tab=export')
+  await page.getByRole('checkbox', { name: 'Account QA 0 (IT)' }).check()
+  await page.getByRole('checkbox', { name: 'Account QA 1 (IT)' }).check()
+  await page.getByRole('radio', { name: 'Analisi competitiva' }).check()
+  const generate = page.getByRole('button', { name: 'Scarica PowerPoint' })
+  await expect(generate).toBeDisabled()
+  await page.getByRole('combobox', { name: 'Account e paese' }).click()
+  await page.getByRole('option', { name: 'Account QA 1 (IT)' }).click()
+  const start = page.getByLabel('Mese iniziale')
+  await expect(start).toHaveValue('2025-03')
+  await expect(page.getByLabel('Mese finale')).toHaveValue('2026-10')
+  await start.fill('2025-02')
+  await expect(generate).toBeDisabled()
+  await start.fill('2025-03')
+  await page.locator('#report-language').click()
+  await page.getByRole('option', { name: 'English' }).click()
+  await page.locator('#quarterly-report-asins').fill('B0TEST0001, b0test0001')
+  await page.getByLabel(/ASIN concorrenti monitorati/).fill('invalid')
+  await expect(generate).toBeDisabled()
+  await page.getByLabel(/ASIN concorrenti monitorati/).fill('B0TEST0002')
+  const download = page.waitForEvent('download')
+  await generate.click()
+  expect((await download).suggestedFilename()).toBe(filename)
+  expect(requests).toEqual([{
+    account_ids: [otherId], year: 2026, quarter: 4, language: 'en', presentation_mode: false,
+    report_mode: 'strategy', start_date: '2025-03-01', end_date: '2026-10-31',
+    asins: ['B0TEST0001'], competitor_asins: ['B0TEST0002'],
+  }])
+  await page.getByRole('radio', { name: 'Personalizzato' }).check()
+  await expect(page.getByRole('checkbox', { name: 'Account QA 0 (IT)' })).toBeChecked()
+  await expect(page.getByRole('checkbox', { name: 'Account QA 1 (IT)' })).toBeChecked()
+  await expect(page.locator('#quarterly-report-asins')).toHaveValue('')
+})
+
+test('mobile monthly export blocks a legacy response even with matching dates', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.addInitScript(() => localStorage.setItem('language-storage', JSON.stringify({ state: { language: 'en' }, version: 0 })))
+  const requests = await captureDeck(page, 'report-2026-10-01-2026-10-31.pptx')
+  let downloads = 0
+  page.on('download', () => { downloads++ })
+  await page.goto('/performance?tab=export')
+  await page.getByRole('radio', { name: 'Monthly report' }).check()
+  await page.getByRole('button', { name: 'Download PowerPoint' }).click()
+  await expect(page.getByText('PowerPoint export failed', { exact: true }).first()).toBeVisible()
+  expect(requests).toHaveLength(1)
+  expect(downloads).toBe(0)
+})
+
+test('strategy export explains how to fix an out-of-scope competitor selection', async ({ page }) => {
+  await page.route(endpoint, route => route.fulfill({
+    status: 422, json: { detail: 'Competitor ASINs cannot include own products' },
+  }))
+  await page.goto('/performance?tab=export')
+  await page.getByRole('radio', { name: 'Analisi competitiva' }).check()
+  await page.getByLabel(/ASIN concorrenti monitorati/).fill('B0TEST0002')
+  await page.getByRole('button', { name: 'Scarica PowerPoint' }).click()
+  await expect(page.getByText('Rimuovi i tuoi prodotti dagli ASIN concorrenti.', { exact: true }).first()).toBeVisible()
 })
 
 test('quarterly schedules default to a downloadable per-account deck without email', async ({ page }) => {

@@ -1,5 +1,6 @@
 """Report and data schemas."""
-from datetime import datetime, date
+from datetime import datetime, date, timezone
+from calendar import monthrange
 from typing import Literal, Optional, List
 from uuid import UUID
 from decimal import Decimal
@@ -344,7 +345,9 @@ class ScheduledReportListResponse(BaseModel):
 
 
 class QuarterlyReportRequest(BaseModel):
-    """Request for the quarterly business review deck."""
+    """Request for an account-scoped PowerPoint review."""
+
+    report_mode: Literal["standard", "monthly", "strategy"] = "standard"
 
     account_ids: List[UUID] = Field(..., min_length=1)
     year: int = Field(..., ge=2020, le=2100)
@@ -364,4 +367,17 @@ class QuarterlyReportRequest(BaseModel):
             raise ValueError("Both dates are required")
         if self.start_date and not date(2020, 1, 1) <= self.start_date <= self.end_date <= date(2100, 12, 31):
             raise ValueError("Invalid report period")
+        if self.report_mode != "standard":
+            start, end = self.start_date, self.end_date
+            if len(self.account_ids) != 1:
+                raise ValueError("Choose a single account")
+            if (not start or not end or start.day != 1 or end.day != monthrange(end.year, end.month)[1]
+                    or end >= datetime.now(timezone.utc).date()):
+                raise ValueError("Choose complete, closed calendar months")
+            months = (end.year - start.year) * 12 + end.month - start.month + 1
+            if months > 20 or (self.report_mode == "monthly" and months != 1):
+                raise ValueError("Choose one month for activity or up to 20 months for strategy")
+            if self.report_mode == "monthly" and (self.asins or self.brand or self.category or self.competitor_asins):
+                raise ValueError("The monthly account review cannot be filtered by products")
+            self.year, self.quarter = end.year, (end.month - 1) // 3 + 1
         return self

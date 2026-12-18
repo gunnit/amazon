@@ -874,7 +874,9 @@ async def _guard_history_scope(db: DbSession, account: AmazonAccount, changes: A
     first_profile = not market_changed and bool(profile) and not account.advertising_profile_id
     if first_profile:
         receipts = receipts.where(AdvertisingReportRequest.profile_id != profile)
-    checks = [receipts.exists()]
+    from app.models.campaign_period import CampaignPeriod
+    checks = [receipts.exists(), select(CampaignPeriod.account_id).where(
+        CampaignPeriod.account_id == account.id).exists()]
     # Legacy accounts may already use their deployment's default profile.
     if not first_profile or profile != settings.AMAZON_ADS_PROFILE_ID:
         checks.append(select(AdvertisingCampaign.id).where(AdvertisingCampaign.account_id == account.id).exists())

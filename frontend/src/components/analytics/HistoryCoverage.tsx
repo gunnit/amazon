@@ -7,6 +7,8 @@ import { useAuthStore } from '@/store/authStore'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
 
+import { CampaignPeriods, type CampaignBatch } from './CampaignPeriods'
+
 interface Report {
   source: string
   earliest: string
@@ -29,6 +31,7 @@ interface Account {
   kind: string
   missing_sku: number
   spend: number | null
+  campaign_periods?: CampaignBatch[]
   spend_days: number
   expected: number
   currency: string
@@ -115,6 +118,9 @@ export function HistoryCoverage({ accountIds, dateRange }: { accountIds: string[
           {a.spend != null && a.currency && <p className="font-medium">
             {it ? 'Spesa Ads osservata' : 'Observed ad spend'} · {new Intl.NumberFormat(language, {style: 'currency', currency: a.currency}).format(Number(a.spend))} · {a.spend_days}/{a.expected} {it ? 'giorni con righe di campagna' : 'days with campaign rows'}
           </p>}
+          {!!a.campaign_periods?.length && a.currency && <CampaignPeriods
+            key={a.account_id + (period?.start ?? '') + (period?.end ?? '')}
+            accountId={a.account_id} periods={a.campaign_periods} spend={a.spend} currency={a.currency} />}
           {!a.ads_connected && <p>{it ? 'Verifica il collegamento al profilo Ads.' : 'Check the Ads profile connection.'}</p>}
           {a.sync_error && <p>{it ? 'Ultimo problema di sincronizzazione' : 'Last sync issue'} · {a.sync_error}</p>}
           {!!a.missing_sku && <p>{a.missing_sku} {it ? 'prodotti senza SKU. Verifica la corrispondenza ASIN e SKU del catalogo.' : 'products missing SKU. Verify catalogue ASIN and SKU mappings.'}</p>}
