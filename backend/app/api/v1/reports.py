@@ -444,7 +444,7 @@ async def generate_quarterly_report(
     organization: CurrentOrganization,
     db: DbSession,
 ):
-    """Generate the quarterly business review deck (PPTX) for the selected scope."""
+    """Generate an editable business review for the selected account scope."""
     account_ids = list(dict.fromkeys(payload.account_ids))
     found = (
         await db.execute(
@@ -471,11 +471,20 @@ async def generate_quarterly_report(
         competitor_asins=payload.competitor_asins,
     )
     try:
-        deck = await generate_quarterly_deck(db, scope)
+        if payload.report_mode == "monthly":
+            from app.services.quarterly_report.monthly import generate_monthly_deck
+            deck = await generate_monthly_deck(db, scope)
+        elif payload.report_mode == "strategy":
+            from app.services.quarterly_report.strategy import generate_strategy_deck
+            deck = await generate_strategy_deck(db, scope)
+        else:
+            deck = await generate_quarterly_deck(db, scope)
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc))
     filename = quarterly_filename(payload.year, payload.quarter, presentation_mode=payload.presentation_mode,
                                   start=scope.start_date, end=scope.end_date)
+    if payload.report_mode != "standard":
+        filename = filename.replace("report-", f"report-{payload.report_mode}-", 1)
     return Response(
         content=deck,
         media_type=PPTX_CONTENT_TYPE,
