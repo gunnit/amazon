@@ -41,6 +41,6 @@ The insights are written by artificial intelligence when the service is availabl
 - **Vendor** accounts have no Brand Analytics search terms.
 - Ad spend cannot be computed with a brand or category filter.
 - Amounts from countries with different currencies are summed without conversion to euro.
-- Advertising data starts on 28/04/2026 (see Known limits).
+- Check Ads coverage for each quarter and ad format before interpreting changes in spend or sales (see Known limits).
 
 Every gap is listed in the **Data notes**.

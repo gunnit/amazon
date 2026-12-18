@@ -45,6 +45,8 @@ Advertising data comes through a **separate** connection from the sales data one
 
 For a new Ads link, select the destination account and choose the advertiser by **profile ID**. Several advertisers can share the same country. Check the name, marketplace and Seller or Vendor type before saving. When you reconnect, Inthezon can keep the saved profile if it still matches. If you change credentials after a lookup, load the profiles again.
 
+To download reports, Inthezon must match that profile to exactly one approved advertiser in the selected country. If the match fails, check the profile ID, country and account type before reconnecting.
+
 While only one of the two is active, the account shows as **partially connected**. That is normal and not an error: it simply means the other connection is still missing. To get both sales and campaigns, complete both.
 
 ## The old manual method

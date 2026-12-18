@@ -82,6 +82,39 @@ def test_search_orders_gets_inline_proceeds_retries_only_current_page(client, mo
     assert item["ItemPrice"]["amount"] == "22.00" and item["ItemTax"]["amount"] == "4.00"
 
 
+@pytest.mark.parametrize("has_zero_tax", [False, True])
+def test_orders_keep_subsecond_precision_and_distinguish_omitted_tax_from_zero(has_zero_tax):
+    from app.core.amazon.seller_orders import normalize_order
+
+    order = _order()
+    order["createdTime"] = "2026-12-08T23:59:59.978Z"
+    parts = order["orderItems"][0]["proceeds"]["breakdowns"]
+    if has_zero_tax:
+        parts[-1]["detailedBreakdowns"][-1]["value"]["amount"] = "0.00"
+    else:
+        parts.pop()
+    result = normalize_order(order, "IT-ID", status_only=False)
+    assert result["PurchaseDate"] == order["createdTime"]
+    assert result["OrderItems"][0]["ItemTax"] == (
+        {"amount": "0.00", "currencyCode": "EUR"} if has_zero_tax else None
+    )
+
+
+def test_canceled_order_accepts_zero_quantity_and_no_proceeds():
+    from app.core.amazon.seller_orders import normalize_order
+
+    order = _order()
+    order["fulfillment"]["fulfillmentStatus"] = "CANCELLED"
+    order.pop("proceeds")
+    item, = order["orderItems"]
+    item["quantityOrdered"] = 0
+    item.pop("proceeds")
+    result = normalize_order(order, "IT-ID", status_only=False)
+    assert result["OrderStatus"] == "Canceled" and result["OrderTotal"] is None
+    line, = result["OrderItems"]
+    assert line["QuantityOrdered"] == 0 and line["ItemPrice"] is line["ItemTax"] is None
+
+
 @pytest.mark.parametrize("bad_page", [
     {}, {"orders": [dict(_order(), orderItems=None)]},
     {"orders": [dict(_order(), salesChannel={"marketplaceId": "OTHER"})]},

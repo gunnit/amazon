@@ -2,15 +2,13 @@
 
 Alcune cose non ci sono, o ci sono solo in parte. Non sono guasti: sono limiti di Amazon o scelte di perimetro. Leggere questa pagina prima di aprire una segnalazione ti risparmia tempo, e ti dà la risposta pronta quando è il cliente a chiedere.
 
-## I dati pubblicitari partono dal 28/04/2026
+## Verifica la copertura dei dati Ads prima di confrontare due periodi
 
-Prima di quella data i dati delle campagne **non esistono** nella piattaforma, e non è recuperabile.
+La prima data disponibile dipende dal profilo Ads collegato, dal formato pubblicitario e dal report. Controlla che entrambi i periodi coprano lo stesso marketplace e gli stessi formati. Per alcuni giorni potresti avere i totali della campagna senza il dettaglio per parola chiave o prodotto pubblicizzato. **Se manca una riga, non puoi concludere che la spesa o le vendite siano pari a zero.**
 
-Il motivo è un limite di Amazon: mette a disposizione solo gli ultimi ~95 giorni di **Sponsored Products**. Quando è stato fatto il caricamento storico, indietro si arrivava fino al 28/04/2026 — e quel confine non si sposta più.
+Per **Sponsored Products**, Amazon attribuisce le vendite su una finestra di 7 giorni per i Seller e di 14 giorni per i Vendor. I dati più recenti possono cambiare con l’arrivo di nuovi acquisti. Per **Sponsored Brands** e **Sponsored Display**, Inthezon usa i valori di attribuzione che Amazon fornisce per ciascun formato.
 
-C'è un dettaglio che genera parecchi allarmi inutili: le altre due tipologie hanno finestre ancora più corte. **Sponsored Brands** conserva circa 60 giorni e **Sponsored Display** circa 65. Quindi questi due iniziano **più tardi** del 28/04.
-
-Conseguenza pratica: qualsiasi "crollo" della spesa o delle vendite pubblicitarie che vedi **prima di giugno** è quasi sempre **dato assente**, non performance peggiore. Prima di scriverlo in un report, controlla che il periodo sia coperto.
+Per confrontare ROAS e ACoS, usa le vendite attribuite. Una campagna Vendor, per esempio, può avere vendite attribuite anche se la colonna a 7 giorni è vuota. Confronta periodi con la stessa finestra di attribuzione.
 
 ## Recensioni e valutazioni dei concorrenti
 

@@ -367,6 +367,64 @@ async def test_pending_report_cannot_certify_format_coverage_from_another_campai
 
 
 @pytest.mark.asyncio
+async def test_v1_campaign_reports_and_sheets_keep_native_windows_and_unavailable_values():
+    from app.api.v1.reports import get_advertising_data
+    from app.services.google_sheets_service import GoogleSheetsService
+    from app.services.export_service import ExportService
+    from app.services.analytics_service import AnalyticsService
+    from sqlalchemy import select
+
+    day, org = date(2026, 11, 1), uuid4()
+    with Session(campaign_engine()) as session:
+        db = SimpleNamespace(execute=AsyncMock(side_effect=session.execute))
+        accounts = []
+        for index, (kind, label, stored_7d, stored_14d) in enumerate([
+            (AccountType.SELLER, "Sponsored Products", 0, None),
+            (AccountType.VENDOR, "SPONSORED_PRODUCTS", None, 18),
+            (AccountType.VENDOR, "SB", 9, None),
+            (AccountType.SELLER, "Sponsored Display", 8, None),
+            (AccountType.VENDOR, "SP", None, None),
+        ], 1):
+            account = AmazonAccount(organization_id=org, account_name=f"Account {index}", account_type=kind,
+                                    marketplace_id=str(index), marketplace_country="IT")
+            session.add(account)
+            session.flush()
+            accounts.append(account.id)
+            campaign = AdvertisingCampaign(account_id=account.id, campaign_id=str(index), campaign_type=label,
+                                           campaign_name=f"Campaign {index}", state="enabled")
+            session.add(campaign)
+            session.flush()
+            session.add(AdvertisingMetrics(id=index, campaign_id=campaign.id, date=day, clicks=1, cost=2,
+                                           attributed_sales_7d=stored_7d, attributed_sales_14d=stored_14d,
+                                           attributed_units_ordered_7d=stored_7d, attributed_units_ordered_14d=stored_14d,
+                                           attributed_orders=stored_7d, attributed_orders_14d=stored_14d))
+        session.flush()
+        rows = await get_advertising_data(None, SimpleNamespace(id=org), db, day, day, None, None, 100, 0)
+        native = {"1": 0, "2": 18, "3": 9, "4": 8, "5": None}
+        assert {r.campaign_id: r.attributed_sales for r in rows} == native
+        assert {r.campaign_id: r.attributed_orders for r in rows} == native
+        assert {r.campaign_id: r.attributed_units for r in rows} == native
+        seven_days = {"1": 0, "2": None, "3": None, "4": None, "5": None}
+        assert {r.campaign_id: r.attributed_sales_7d for r in rows} == seven_days
+        assert {r.campaign_id: r.attributed_units_ordered_7d for r in rows} == seven_days
+        sheet = await GoogleSheetsService(db)._collect_advertising_sheet(select(AmazonAccount.id), day, day)
+        assert {r["Campaign ID"]: r["Sales 7d"] for r in sheet["rows"]} == seven_days
+        assert {r["Campaign ID"]: r["Attributed Sales"] for r in sheet["rows"]} == native
+        assert {r["Campaign ID"]: r["ROAS"] for r in sheet["rows"]} == {
+            "1": 0, "2": 9, "3": 4.5, "4": 4, "5": None,
+        }
+        export = ExportService(db)
+        for read in (export._advertising_daily_rows, export._advertising_rollup_rows):
+            output = await read(accounts, day, day)
+            assert {r["campaign_id"]: r["attributed_sales"] for r in output} == native
+            assert {r["campaign_id"]: r["attributed_units"] for r in output} == native
+        summary = await export._advertising_summary(accounts, day, day)
+        assert summary["attributed_sales"] is summary["attributed_units"] is summary["roas"] is None
+        totals = await AnalyticsService(db).compute_advertising_metrics(accounts, day, day)
+        assert totals["sales"] is totals["roas"] is totals["acos"] is None
+
+
+@pytest.mark.asyncio
 async def test_campaign_list_uses_each_advertisers_console_window_for_period_totals():
     from app.api.v1.analytics import get_advertising_insights
 

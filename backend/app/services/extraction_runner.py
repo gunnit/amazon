@@ -1314,7 +1314,9 @@ async def list_pending_advertising_account_ids(db: AsyncSession) -> List[UUID]:
         AmazonAccount.is_active.is_(True),
         AmazonAccount.advertising_refresh_token_encrypted != "",
         or_(pending, due),
-    )))
+    ).order_by(select(func.min(Retry.retry_at)).where(
+        Retry.account_id == AmazonAccount.id, Retry.profile_id == profile,
+    ).correlate(AmazonAccount).scalar_subquery().asc().nulls_last(), AmazonAccount.id)))
 
 
 def run_pending_advertising_reports() -> dict:

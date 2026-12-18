@@ -26,7 +26,7 @@ from app.models.product import Product
 from app.models.sales_data import SalesData
 from app.models.strategic_recommendation import StrategicRecommendation
 from app.services.ai_analysis_service import build_lang_instruction
-from app.services.ads_attribution import console_sales
+from app.services.ads_attribution import complete_sum, console_sales
 from app.services.data_extraction import DAILY_TOTAL_ASIN, vendor_inventory_week
 from app.services.inventory_metrics import available_inventory_expr, latest_inventory_dates
 from app.services.sales_metrics import display_revenue_expr, display_units_expr, has_display_sale
@@ -731,7 +731,7 @@ class StrategicRecommendationsService:
             select(
                 AdvertisingCampaign.account_id,
                 func.sum(AdvertisingMetrics.cost).label("spend"),
-                func.sum(console_sales(AdvertisingMetrics)).label("ad_sales"),
+                complete_sum(console_sales(AdvertisingMetrics)).label("ad_sales"),
                 func.sum(AdvertisingMetrics.clicks).label("clicks"),
                 func.sum(AdvertisingMetrics.impressions).label("impressions"),
             )
@@ -746,17 +746,17 @@ class StrategicRecommendationsService:
             )
             .group_by(AdvertisingCampaign.account_id)
         )
-        ads_by_account: Dict[Any, Dict[str, float]] = {}
+        ads_by_account: Dict[Any, Dict[str, Optional[float]]] = {}
         for row in ads_rows:
             spend = float(row.spend or 0)
-            ad_sales = float(row.ad_sales or 0)
+            ad_sales = float(row.ad_sales) if row.ad_sales is not None else None
             ads_by_account[row.account_id] = {
                 "spend": spend,
                 "ad_sales": ad_sales,
                 "clicks": int(row.clicks or 0),
                 "impressions": int(row.impressions or 0),
-                "acos": round((spend / ad_sales * 100), 2) if ad_sales > 0 else None,
-                "roas": round((ad_sales / spend), 2) if spend > 0 else None,
+                "acos": round((spend / ad_sales * 100), 2) if ad_sales else None,
+                "roas": round((ad_sales / spend), 2) if spend > 0 and ad_sales is not None else None,
             }
 
         # --- inventory low-stock signal (latest snapshot per account)

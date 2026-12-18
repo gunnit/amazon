@@ -6,7 +6,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from app.core.amazon.advertising_client import DEFAULT_REPORT_CONFIGS, AdvertisingAPIClient
+from app.core.amazon.advertising_client import AdvertisingAPIClient
 from app.services.ads_automation.optimizer import Policy, optimize
 from app.services.ads_automation.reports import Bundle, request_reports, snapshots
 
@@ -190,31 +190,18 @@ def test_invalid_scope_never_requests_a_report(change):
 
 
 @pytest.mark.parametrize("account_type,end_date", [("seller", "2026-12-08"), ("vendor", "2026-12-01")])
-def test_read_only_request_configs_and_mature_local_calendar(monkeypatch, account_type, end_date):
-    original = deepcopy(DEFAULT_REPORT_CONFIGS)
-    client = AdvertisingAPIClient.__new__(AdvertisingAPIClient)
-    mock = Mock(side_effect=[
-        Mock(status_code=200, json=lambda: {"reportId": "t"}),
-        Mock(status_code=200, json=lambda: {"reportId": "p"}),
-    ])
-    monkeypatch.setattr(client, "_request", mock)
+def test_read_only_request_configs_and_mature_local_calendar(account_type, end_date):
+    client = Mock(spec=AdvertisingAPIClient)
+    client.request_report.side_effect = ["targeting", "product"]
     request_time = datetime(2026, 12, 15, 23, 1, tzinfo=timezone.utc)
     receipts = request_reports(client, profile_id="111", account_type=account_type,
                                timezone="Europe/Rome", now=request_time)
-    assert receipts == {"spTargeting": "t", "spAdvertisedProduct": "p"}
-    assert DEFAULT_REPORT_CONFIGS == original
-    assert mock.call_count == 2
-    for call in mock.call_args_list:
-        assert call.args == ("POST", "/reporting/reports")
-        assert call.kwargs["profile_id"] == "111"
-        body = call.kwargs["json_body"]
-        assert body["endDate"] == end_date
-        config = body["configuration"]
-        assert config["timeUnit"] == "DAILY"
-        assert config["adProduct"] == "SPONSORED_PRODUCTS"
-        assert {"date", "campaignId", "adGroupId", "cost", "clicks", "sales7d", "sales14d"} <= set(config["columns"])
-        if config["reportTypeId"] == "spTargeting":
-            assert {"keywordId", "keyword", "matchType"} <= set(config["columns"])
-            assert config["filters"] == [{"field": "keywordType", "values": ["BROAD", "PHRASE", "EXACT"]}]
-        else:
-            assert "advertisedAsin" in config["columns"]
+    assert receipts == {"spTargeting": "targeting", "spAdvertisedProduct": "product"}
+    client.configure_reporting.assert_called_once_with(account_type)
+    assert [call.args[1] for call in client.request_report.call_args_list] == [
+        "sp_keyword_targeting", "sp_advertised_product",
+    ]
+    for call in client.request_report.call_args_list:
+        profile, _, (start, end) = call.args
+        assert profile == "111" and end.isoformat() == end_date
+        assert (end - start).days == 13

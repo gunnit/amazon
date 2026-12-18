@@ -342,7 +342,7 @@ class AnalyticsService:
                 func.sum(AdvertisingMetrics.impressions).label("impressions"),
                 func.sum(AdvertisingMetrics.clicks).label("clicks"),
                 func.sum(AdvertisingMetrics.cost).label("cost"),
-                func.sum(console_sales(AdvertisingMetrics)).label("sales"),
+                complete_sum(console_sales(AdvertisingMetrics)).label("sales"),
             )
             .where(
                 AdvertisingMetrics.campaign_id.in_(campaigns_query),
@@ -357,7 +357,7 @@ class AnalyticsService:
         impressions = int(row.impressions or 0)
         clicks = int(row.clicks or 0)
         cost = float(row.cost or 0)
-        sales = float(row.sales or 0)
+        sales = float(row.sales) if row.sales is not None else None
 
         return {
             "impressions": impressions,
@@ -366,8 +366,8 @@ class AnalyticsService:
             "sales": sales,
             "ctr": (clicks / impressions * 100) if impressions > 0 else 0,
             "cpc": cost / clicks if clicks > 0 else 0,
-            "acos": (cost / sales * 100) if sales > 0 else 0,
-            "roas": sales / cost if cost > 0 else 0,
+            "acos": (cost / sales * 100) if sales else None,
+            "roas": sales / cost if cost > 0 and sales is not None else None,
         }
 
     async def _ads_coverage(self, account_ids: List[UUID]) -> tuple[Optional[date], Optional[date]]:

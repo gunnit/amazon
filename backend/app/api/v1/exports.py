@@ -703,7 +703,7 @@ async def export_to_excel(
                 "impressions": metric.impressions,
                 "clicks": metric.clicks,
                 "cost": float(metric.cost),
-                "sales": float(native_sales or 0),
+                "sales": float(native_sales) if native_sales is not None else None,
                 "roas": float(native_sales / metric.cost) if metric.cost and native_sales is not None else None,
                 "acos": float(metric.cost * 100 / native_sales) if native_sales else None,
             })
@@ -729,8 +729,9 @@ async def export_to_excel(
         for ad_currency in sorted({r["currency"] for r in ads_rows}):
             currency_rows = [r for r in ads_rows if r["currency"] == ad_currency]
             for label, key in [("Ad Spend", "cost"), ("Ad Sales", "sales")]:
+                values = [r[key] for r in currency_rows]
                 summary_rows.append({"metric": f"{label} ({ad_currency})",
-                                     "current_value": round(sum(r[key] for r in currency_rows), 2)})
+                                     "current_value": round(sum(values), 2) if None not in values else None})
 
     ws_summary = wb.create_sheet(title="Summary")
     next_row = renderer.write_title_banner(
@@ -1041,7 +1042,7 @@ async def export_to_powerpoint(
                 (
                     (r["campaign_name"] or r["campaign_id"])[:40],
                     format_money_eu(r["spend"], r["currency"]),
-                    format_money_eu(r["attributed_sales"], r["currency"]),
+                    format_money_eu(r["attributed_sales"], r["currency"]) if r["attributed_sales"] is not None else "—",
                     format_ratio_eu(r["acos"], 1) + "%" if r["acos"] is not None else "—",
                     format_ratio_eu(r["roas"], 2) if r["roas"] is not None else "—",
                 )

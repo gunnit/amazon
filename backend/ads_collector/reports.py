@@ -1,6 +1,6 @@
 """Poll scoped Sponsored Products receipts. Cache IDs only, never signed URLs.
 
-https://d1y2lf8k3vrkfu.cloudfront.net/openapi/en-us/dest/OfflineReport_prod_3p.json
+https://d1y2lf8k3vrkfu.cloudfront.net/openapi/en-us/dest/AmazonAdsAPIALLReportsContract_prod_3p.json
 """
 import gzip
 import hashlib
@@ -19,20 +19,17 @@ from zoneinfo import ZoneInfo
 
 from pydantic import TypeAdapter
 
-from app.core.amazon.advertising_client import ADS_API_ENDPOINTS, DEFAULT_REPORT_CONFIGS, AdvertisingAPIClient
+from app.core.amazon.advertising_client import ADS_API_ENDPOINTS, AdvertisingAPIClient
 from app.core.exceptions import AmazonAPIError
 from app.services.ads_automation.optimizer import Amount, Identifier, history_period
-from app.services.ads_automation.reports import AdsId, Products, Targeting, request_reports
+from app.services.ads_automation.reports import HISTORY_REPORTS, AdsId, Products, Targeting, request_reports
 
 # No wildcard S3 hosts. Other delivery locations require independent verification.
-DOWNLOAD_HOST = "offline-report-storage-eu-west-1-prod.s3.eu-west-1.amazonaws.com"
+DOWNLOAD_HOST = "flexible-api-storage-eu-west-1-prod.s3.eu-west-1.amazonaws.com"
 MAX_COMPRESSED = 32 * 1024 * 1024
 MAX_JSON = 64 * 1024 * 1024
-CONFIGS = {
-    "spTargeting": DEFAULT_REPORT_CONFIGS["sp_keyword_targeting"],
-    "spAdvertisedProduct": DEFAULT_REPORT_CONFIGS["sp_advertised_product"],
-}
 SPEND = "spCampaigns"
+REPORT_KEYS = {**HISTORY_REPORTS, SPEND: "sp_campaigns"}
 ADS_ID = TypeAdapter(AdsId)
 AMOUNT = TypeAdapter(Amount)
 
@@ -104,56 +101,61 @@ def _download(location, now, file_size):
 
 def _validate(ids, names):
     _check(isinstance(ids, dict) and ids.keys() == names)
-    _check(all(isinstance(v, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,100}", v) for v in ids.values()))
-    _check(len(set(ids.values())) == len(names))
+    for kind, receipt in ids.items():
+        _check(isinstance(receipt, str) and len(receipt) <= 128 and re.fullmatch(
+            rf"v1:{REPORT_KEYS[kind]}:[0-9a-f]{{16}}:[a-zA-Z0-9_.-]+", receipt,
+        ))
+        _check(not receipt.split(":")[-1].startswith("example-"))
+    _check(len({receipt.split(":")[-1] for receipt in ids.values()}) == len(names))
 
 
-def _check_config(config, report_type):
-    expected = DEFAULT_REPORT_CONFIGS["sp_campaigns"] if report_type == SPEND else CONFIGS[report_type]
-    _check(config["reportTypeId"] == report_type and config["adProduct"] == "SPONSORED_PRODUCTS"
-           and config["timeUnit"] == "DAILY" and config["format"] == "GZIP_JSON"
-           and config["groupBy"] == expected.group_by)
-    _check(set(config) <= {"adProduct", "columns", "filters", "format", "groupBy", "reportTypeId", "timeUnit"})
-    columns = config["columns"]
-    required = set(expected.columns)
+def _check_config(reporter, report_type, report, period):
+    _check(report["format"] == "GZIP_JSON" and report["periods"] == [
+        {"datePeriod": {"startDate": period[0].isoformat(), "endDate": period[1].isoformat()}}
+    ])
+    expected = reporter.query(REPORT_KEYS[report_type])
+    query = report["query"]
+    fields = query["fields"]
+    _check(isinstance(fields, list) and len(fields) == len(set(fields))
+           and set(fields) == set(expected["fields"]) and {**query, "fields": expected["fields"]} == expected)
+    # A campaign-level total cannot establish the ad-group, keyword or product.
     if report_type != SPEND:
-        required.add("adGroupId")
-    _check(isinstance(columns, list) and len(columns) == len(set(columns)) and set(columns) == required)
-    filters = config.get("filters")
-    if expected.filters:
-        _check(isinstance(filters, list) and len(filters) == 1 and filters[0]["field"] == "keywordType"
-               and sorted(filters[0]["values"]) == sorted(expected.filters[0]["values"]))
-    else:
-        _check(filters is None or filters == [])
+        _check("adGroup.id" in fields)
+    if report_type == "spTargeting":
+        _check({"adGroupTarget.id", "targeting.value", "targetingMatchType.value"} <= set(fields))
+    elif report_type == "spAdvertisedProduct":
+        _check({"advertisedProduct.id", "advertisedProductMarketplace.value"} <= set(fields))
+    for warning in report.get("warnings") or []:
+        _check(not {"NO_PERMISSION", "DATE_LIMITED"}.intersection(warning["warningCodes"]))
 
 
 def _poll(client, profile_id, report_type, receipt, now, zone, period, cache, clock):
     try:
-        response = client._request(
-            "GET", f"/reporting/reports/{receipt}", profile_id=profile_id,
-            headers={"Accept": "application/vnd.getasyncreportresponse.v3+json"},
-        )
+        payload = client.reporting_v1.retrieve(profile_id, receipt)
     except AmazonAPIError as exc:
         if exc.error_code == "REPORT_EXPIRED":
             cache.unlink(missing_ok=True)
         raise
-    _check(response.status_code == 200)
-    payload = json.loads(response.content, object_pairs_hook=_unique)
-    _check(payload["reportId"] == receipt and payload["startDate"] == period[0].isoformat()
-           and payload["endDate"] == period[1].isoformat())
-    _check_config(payload["configuration"], report_type)
-    created = _date(payload["createdAt"])
+    _check(payload["reportId"] == receipt.split(":")[-1])
+    _check_config(client.reporting_v1, report_type, payload, period)
+    created = _date(payload["creationDateTime"])
     _check(created.astimezone(zone).date() == now.astimezone(zone).date()
            and timedelta(0) <= now - created <= timedelta(hours=24))
-    _check(created <= _date(payload["updatedAt"]) <= clock())
+    _check(created <= _date(payload["lastUpdatedDateTime"]) <= clock())
     if payload["status"] in ("PENDING", "PROCESSING"):
         return None
     if payload["status"] == "FAILED":
         cache.unlink(missing_ok=True)
-    _check(payload["status"] == "COMPLETED" and not payload.get("failureReason"))
-    if payload.get("generatedAt"):
-        _check(created <= _date(payload["generatedAt"]) <= clock())
-    return created, payload["url"], payload.get("fileSize"), _date(payload["urlExpiresAt"])
+    _check(payload["status"] == "COMPLETED" and not payload.get("failureReason") and not payload.get("failureCode"))
+    if payload.get("completedDateTime"):
+        _check(created <= _date(payload["completedDateTime"]) <= clock())
+    # The collector requests non-partitioned GZIP_JSON. Never sign a partial report.
+    parts = payload["completedReportParts"]
+    _check(isinstance(parts, list) and len(parts) == 1)
+    part = parts[0]
+    size = part["sizeInBytes"]
+    _check(type(size) is int and 0 < size <= MAX_COMPRESSED)
+    return created, part["url"], size, _date(part["urlExpirationDateTime"])
 
 
 def _fetch(client, profile_id, account_id, account_type, timezone, now, cache_dir, campaign_id=None):
@@ -170,7 +172,7 @@ def _fetch(client, profile_id, account_id, account_type, timezone, now, cache_di
         if spend:
             campaign_id = ADS_ID.validate_python(campaign_id)
         period = (today, today) if spend else history_period(today, account_type)
-        names = {SPEND} if spend else CONFIGS.keys()
+        names = {SPEND} if spend else HISTORY_REPORTS.keys()
         hour = now.astimezone(zone).replace(minute=0, second=0, microsecond=0).astimezone(UTC)
 
         def clock():
@@ -179,7 +181,8 @@ def _fetch(client, profile_id, account_id, account_type, timezone, now, cache_di
             _check(point.astimezone(zone).date() == today and (not spend or point < hour + timedelta(hours=1)))
             return point
 
-        scope = [client.base_url, client.client_id, client.refresh_token, account_id, profile_id,
+        scope = ["reporting-v1", client.base_url, client.marketplace_country, client.client_id,
+                 client.refresh_token, account_id, profile_id,
                  account_type, timezone, *map(str, period), hour.isoformat() if spend else None]
         key = hashlib.sha256(json.dumps(scope).encode()).hexdigest()
         cache_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -189,6 +192,7 @@ def _fetch(client, profile_id, account_id, account_type, timezone, now, cache_di
             if spend:
                 # The campaign report is profile-wide. Reuse its ID across
                 # campaigns in this profile, then select exactly one row.
+                client.configure_reporting(account_type)
                 ids = {SPEND: client.request_report(profile_id, "sp_campaigns", period)}
             else:
                 ids = request_reports(client, profile_id=profile_id, account_type=account_type,
@@ -201,6 +205,7 @@ def _fetch(client, profile_id, account_id, account_type, timezone, now, cache_di
         _check(cache.stat().st_size <= 1024)
         ids = json.loads(cache.read_bytes(), object_pairs_hook=_unique)
         _validate(ids, names)
+        client.configure_reporting(account_type)
         statuses = {
             kind: _poll(client, profile_id, kind, ids[kind], now, zone, period, cache, clock)
             for kind in names
@@ -212,7 +217,13 @@ def _fetch(client, profile_id, account_id, account_type, timezone, now, cache_di
             _, url, size, expiry = statuses[kind]
             instant = clock()
             _check(instant < expiry)
-            result = _download(url, instant, size)
+            result = []
+            for row in _download(url, instant, size):
+                _check(row["budgetCurrency.value"] == "EUR")
+                normalized = client.reporting_v1.normalize(profile_id, REPORT_KEYS[kind], row)
+                if normalized is not None:
+                    normalized.pop("_reporting_v1", None)  # Scheduler metadata is not signed evidence.
+                    result.append(normalized)
             clock()  # No handover across a reporting boundary.
             return result
 
@@ -231,8 +242,10 @@ def _fetch(client, profile_id, account_id, account_type, timezone, now, cache_di
             return amounts[0], created
 
         def loaded(kind, model):
+            # The digest binds the private cache. Signed evidence carries Amazon's
+            # verified original report ID so it can be reconciled with the provider.
             receipt = model(
-                account_id=account_id, profile_id=profile_id, report_type=kind, report_id=ids[kind],
+                account_id=account_id, profile_id=profile_id, report_type=kind, report_id=ids[kind].split(":")[-1],
                 start_date=period[0], end_date=period[1], created_at=statuses[kind][0], rows=rows(kind),
             )
             _check(all(period[0] <= row.date <= period[1] for row in receipt.rows))
@@ -257,8 +270,8 @@ def fetch_reports(
 
 def fetch_spend(
     client: AdvertisingAPIClient, profile_id: str, account_id: str, campaign_id: str,
-    timezone: str, now: datetime, cache_dir: Path,
+    timezone: str, now: datetime, cache_dir: Path, *, account_type: str,
 ) -> tuple[Decimal, datetime]:
     """Return one explicit local-day campaign cost and its provider creation time."""
     _check(campaign_id is not None)
-    return _fetch(client, profile_id, account_id, None, timezone, now, cache_dir, campaign_id)
+    return _fetch(client, profile_id, account_id, account_type, timezone, now, cache_dir, campaign_id)

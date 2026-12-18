@@ -45,6 +45,8 @@ I dati pubblicitari passano da un collegamento **separato** rispetto a quello de
 
 Per un nuovo collegamento Ads, seleziona l’account di destinazione e scegli l’inserzionista tramite l’**ID profilo**. Più inserzionisti possono operare nello stesso Paese. Prima di salvare, controlla il nome, il marketplace e il tipo di account Seller o Vendor. Quando ricolleghi l’account, Inthezon può mantenere il profilo salvato se è ancora compatibile. Se cambi le credenziali dopo una ricerca, ricarica l’elenco dei profili.
 
+Per scaricare i report, Inthezon deve associare il profilo a un solo inserzionista approvato nel Paese selezionato. Se l’associazione non riesce, verifica l’ID profilo, il Paese e il tipo di account prima di ripetere il collegamento.
+
 Finché solo uno dei due è attivo, l'account risulta **collegato parzialmente**. È normale e non è un errore: significa solo che manca ancora l'altro collegamento. Per avere sia le vendite sia le campagne, completa entrambi.
 
 ## Il vecchio metodo manuale

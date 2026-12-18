@@ -12,15 +12,22 @@ The optional helper below **requests real analytics reports** when invoked with 
 from datetime import datetime, timezone
 from app.services.ads_automation.reports import request_reports
 
-ids = request_reports(
+receipts = request_reports(
     client, profile_id=profile_id, account_type="seller",
     timezone="Europe/Rome", now=datetime.now(timezone.utc),
 )
 ```
 
-Keep both IDs scoped to the requesting account and profile. Poll each via `client.download_report_if_ready(profile_id, report_id)` until it returns rows. Preserve the actual provider creation time from `client.report_creation_times[report_id]`. Reject missing or unreliable timestamps, incomplete downloads and unresolved duplicate receipts. Never refresh a timestamp on import.
+The helper uses [Amazon Ads Reporting v1](https://advertising.amazon.com/API/docs/en-us/guides/reporting/ads-v1/overview). It resolves one approved advertiser for the saved profile and country. The keys in `receipts` are also the `report_type` labels used in the export.
 
-The helper requests daily [Amazon Ads Reporting v3 metrics](https://advertising.amazon.com/API/docs/en-us/reporting/v3/metrics) from `spTargeting` with keyword IDs and `spAdvertisedProduct` with ad group IDs. Supply the entire requested period, including both endpoints. For local date D, sellers use D−21 through D−8 with `sales7d`, vendors D−28 through D−15 with `sales14d`. Both reports must have been created today within the last 24 hours.
+| Export label | Client query key | Daily evidence by ad group |
+| --- | --- | --- |
+| `spTargeting` | `sp_keyword_targeting` | Keyword ID, text and match type |
+| `spAdvertisedProduct` | `sp_advertised_product` | Advertised ASIN and marketplace |
+
+Keep each `v1:<kind>:<digest>:<reportId>` receipt private and scoped to this client and profile. If you reopen the client, call `client.configure_reporting(account_type)` with the original account type. Poll with `client.download_report_if_ready(profile_id, receipt)`. A result of `None` means the report is pending. Once the download succeeds, use `client.report_creation_times[receipt]` for `created_at` and Amazon’s original `reportId` for `report_id`. Omit the receipt prefix and the internal `_reporting_v1` field from the export. Reject missing timestamps, incomplete downloads and duplicate report IDs. Use the [standalone collector](ads-collector.md) for signed submissions.
+
+Supply all 14 fully attributed local dates, including both endpoints. For local date D, use D−21 through D−8 for Sellers (T+7) and D−28 through D−15 for Vendors (T+14). The client maps `metric.sales` to `sales7d` for Sellers and `sales14d` for Vendors. Leave the other window absent. Both reports must have been created today within the past 24 hours.
 
 Separately read the current campaign state, local day's cumulative campaign spend, group inventory, enabled keywords and actual bids from authoritative sources. Use the oldest observation time as `state_at`. It must follow or equal both report creation times, fall on today's local date and be at most 15 minutes old. Only EUR campaigns in `ENABLED` or `PAUSED` state qualify.
 
@@ -74,7 +81,7 @@ Use positive decimal strings for Ads IDs to preserve precision. Each enabled gro
 
 ## Optional hourly data
 
-For dayparting, add a top-level `stream` object with `source` set to `amazon-marketing-stream` and the same `account_id`, `profile_id`, `marketplace_id`, `campaign_id`, `currency` and `timezone` as `bundle`. Deduplicate and aggregate Ads events upstream into `rows` of 168 consecutive closed UTC hours. The last hour must end no more than two hours before the current UTC hour. Mark completeness only after confirming coverage. A single normalized row looks like this.
+Amazon Marketing Stream supplies hourly data independently of the daily reports. For dayparting, add a top-level `stream` object with `source` set to `amazon-marketing-stream` and the same `account_id`, `profile_id`, `marketplace_id`, `campaign_id`, `currency` and `timezone` as `bundle`. Deduplicate and aggregate Ads events upstream into `rows` of 168 consecutive closed UTC hours. The last hour must end no more than two hours before the current UTC hour. Mark completeness only after confirming coverage. A single normalized row looks like this.
 
 ```json
 {"start":"2026-12-16T10:00:00Z","source":"ads","complete":true,"clicks":5,"spend":"1.00","sales":"6.00"}

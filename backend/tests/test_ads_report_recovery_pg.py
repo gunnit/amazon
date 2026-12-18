@@ -479,3 +479,28 @@ async def test_manual_single_report_failure_does_not_leave_phantom_pending_reque
         from app.models.advertising import AdvertisingReportRequest
         receipt = await db.scalar(select(AdvertisingReportRequest).where(AdvertisingReportRequest.account_id == ids[0]))
         assert receipt.status == "failed" and receipt.last_error_code == "REPORT_CANCELLED"
+
+
+async def test_unified_quota_keeps_historical_submission_until_accepted(accounts):
+    """A slow application-wide quota must not silently lose later profiles."""
+    from app.models.advertising import AdvertisingReportRetry as Retry
+
+    sessions, (first, _) = accounts
+    client = ThrottledReports(5)
+    client.reporting_v1 = object()
+    end = date.today() - timedelta(days=15)
+    start = end - timedelta(days=4)
+    await submit(sessions, first, client, start, end)
+    for attempt in range(1, 6):
+        async with sessions() as db:
+            retry = await db.scalar(select(Retry).where(Retry.account_id == first))
+            assert retry.attempts == attempt
+            assert retry.retry_at > datetime.now(timezone.utc) + timedelta(minutes=38)
+            retry.retry_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+            await db.commit()
+        await resume(sessions, first, client)
+    assert len(client.requests) == 1
+    async with sessions() as db:
+        assert not await db.scalar(select(Retry).where(Retry.account_id == first))
+        receipt = await db.scalar(select(AdvertisingReportRequest).where(AdvertisingReportRequest.account_id == first))
+        assert receipt.start_date == start and receipt.end_date == end
