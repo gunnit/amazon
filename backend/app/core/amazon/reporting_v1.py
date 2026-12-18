@@ -216,7 +216,11 @@ class ReportingV1:
                and row.get("campaign.country") == self.country
                and str(row.get("adProduct.value")).upper().replace(" ", "_") == PRODUCTS[product]
                and row.get("budgetCurrency.value") == self.currency)
-        _check(row.get("campaign.id") and row.get("date.value"))
+        _check(row.get("campaign.id") and isinstance(row.get("date.value"), str))
+        try:
+            _check(date.fromisoformat(row["date.value"]).isoformat() == row["date.value"])
+        except ValueError as exc:
+            raise AmazonAPIError("Invalid Ads report date", error_code="INCOMPLETE_ADS_REPORT") from exc
         result = {"_reporting_v1": True, "date": row["date.value"], "campaignId": str(row["campaign.id"])}
         if grain == "campaigns":
             result.update(campaignName=row.get("campaign.name"), campaignStatus=row.get("campaign.deliveryStatus"))
@@ -225,7 +229,11 @@ class ReportingV1:
             result["adGroupId"] = str(row["adGroup.id"])
             if grain == "advertised_product":
                 marketplace = row.get("advertisedProductMarketplace.value")
-                _check(row.get("advertisedProduct.id") and marketplace in {self.country, "AMAZON_" + self.country})
+                markets = {self.country, "AMAZON_" + self.country}
+                # Observed on Amazon's EU endpoint for French advertised ASINs.
+                if self.country == "FR":
+                    markets.add("UAMAZON_FR")
+                _check(row.get("advertisedProduct.id") and marketplace in markets)
                 result["promotedAsin" if product == "sd" else "advertisedAsin"] = row["advertisedProduct.id"]
             else:
                 match = row.get("targetingMatchType.value")
@@ -267,9 +275,13 @@ class ReportingV1:
         for part in parts:
             _check(isinstance(part, dict) and isinstance(part.get("url"), str))
             location = part["url"]
-            url = urlsplit(location)
-            _check(url.scheme == "https" and url.hostname and url.hostname.endswith(".amazonaws.com")
-                   and not url.username and not url.password and url.port in (None, 443)
+            try:
+                url = urlsplit(location)
+                valid_host = (url.scheme == "https" and url.hostname and url.hostname.endswith(".amazonaws.com")
+                              and not url.username and not url.password and url.port in (None, 443))
+            except ValueError as exc:
+                raise AmazonAPIError("Invalid report URL", error_code="INCOMPLETE_ADS_REPORT") from exc
+            _check(valid_host
                    and (url.hostname, url.path) not in seen)
             seen.add((url.hostname, url.path))
             payload = self.client._download_report_location(location)

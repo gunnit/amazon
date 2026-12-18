@@ -434,9 +434,15 @@ class AdvertisingAPIClient:
             )
             raise AmazonAPIError(f"Reporting v1 returned HTTP {response.status_code} on {path}", error_code=code)
 
+        # Signed report locations must never be included in journal errors.
+        if not authenticated and not response.is_success and response.status_code != 429:
+            raise AmazonAPIError(f"Report download returned HTTP {response.status_code}",
+                                 error_code="REPORT_DOWNLOAD_FAILED")
+
         if response.status_code == 429:
+            target = path if authenticated else "report download"
             exc = AmazonAPIError(
-                f"Advertising API throttled on {method} {url}",
+                f"Advertising API throttled on {method} {target}",
                 error_code="THROTTLED",
             )
             setattr(exc, "retry_after", self._extract_retry_after(response))

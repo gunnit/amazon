@@ -146,7 +146,7 @@ def test_submit_resume_seven_grains(kind, account_type):
 @pytest.mark.parametrize("bad", [
     {"campaign.country": "DE"}, {"advertiserAccount.id": "other"}, {"budgetCurrency.value": "USD"},
     {"adProduct.value": "Sponsored Brands"}, {"metric.purchases": None}, {"metric.sales": "NaN"},
-    {"metric.impressions": 1.5}, {"date.value": "2026-12-01"},
+    {"metric.impressions": 1.5}, {"date.value": "2026-12-01"}, {"date.value": "2026-11-05junk"},
 ])
 def test_never_import_mis_scoped_or_incomplete_rows(bad):
     s = Source()
@@ -211,3 +211,34 @@ def test_provider_errors_are_not_empty_success(monkeypatch):
         other.request_report_once(PROFILE, "sd_campaigns", PERIOD)
     assert blocked.value.error_code == "THROTTLED" and len(s.wire) == 1
     other.close()
+
+
+def test_french_marketplace_alias_is_country_bound():
+    s = Source()
+    s.kind = "sp_advertised_product"
+    client = s.client()
+    reporter = client.reporting_v1
+    reporter.resolve(PROFILE)
+    row = s.row("2026-11-16")
+    row["advertisedProductMarketplace.value"] = "UAMAZON_FR"
+    with pytest.raises(AmazonAPIError):
+        reporter.normalize(PROFILE, s.kind, row)
+    reporter.country = row["campaign.country"] = "FR"
+    assert reporter.normalize(PROFILE, s.kind, row)["advertisedAsin"] == "B000000001"
+    row["advertisedProductMarketplace.value"] = "AMAZON_DE"
+    with pytest.raises(AmazonAPIError):
+        reporter.normalize(PROFILE, s.kind, row)
+    client.close()
+
+
+@pytest.mark.parametrize("status", [403, 429, 503])
+def test_download_error_does_not_leak_signed_url(status):
+    client = Source().client()
+    client._client.close()
+    client._client = httpx.Client(transport=httpx.MockTransport(
+        lambda req: httpx.Response(status, text=str(req.url))
+    ))
+    with pytest.raises(AmazonAPIError) as exc:
+        client._download_report_location(URL + "1?X-Amz-Signature=private")
+    assert "private" not in str(exc.value)
+    client.close()
