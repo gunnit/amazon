@@ -108,10 +108,11 @@ SELLER_BACKFILL_WINDOW_PAUSE_SECONDS = 2.0
 SELLER_BACKFILL_THROTTLE_COOLDOWN_SECONDS = 65.0
 SELLER_BACKFILL_MAX_WINDOW_ATTEMPTS = 3
 
-# Keep the existing journal boundaries, routine refresh and backfill horizons
-# during the v1 transition. These are application choices, not v1 API limits.
+# Keep the rolling refresh for late conversions independent of history windows.
 ADS_REPORT_MAX_WINDOW_DAYS = 31
-ADS_LOOKBACK_DAYS = {"sp": 95, "sb": 60, "sd": 65}
+# History validates campaign/day uniqueness before writing. Keep multi-row
+# statements bounded well below asyncpg's parameter limit.
+ADS_HISTORY_WRITE_ROWS = 250
 ADS_REPORTS_BY_PRODUCT = {
     "sp": ["sp_campaigns", "sp_advertised_product", "sp_keyword_targeting"],
     "sb": ["sb_campaigns", "sb_keyword_targeting"],
@@ -483,11 +484,15 @@ class DataExtractionService:
             return default
         return int(self._decimal(value))
 
-    def _metric_ratio(self, numerator: Decimal, denominator: Decimal) -> Decimal:
-        """Return a 4-decimal ratio with zero protection."""
+    def _metric_ratio(self, numerator: Decimal, denominator: Decimal) -> Decimal | None:
+        """Keep the underlying measurements if a derived NUMERIC(8,4) does not fit."""
         if not denominator:
             return Decimal("0")
-        return (numerator / denominator).quantize(Decimal("0.0001"))
+        try:
+            ratio = (numerator / denominator).quantize(Decimal("0.0001"))
+        except InvalidOperation:
+            return None
+        return ratio if ratio.is_finite() and abs(ratio) < 10000 else None
 
     def _normalize_campaign_id(self, payload: dict[str, Any]) -> str | None:
         """Extract the external campaign id from varying Ads API payloads."""
@@ -546,12 +551,13 @@ class DataExtractionService:
         result = await self.db.execute(stmt)
         return result.scalar_one()
 
-    async def _upsert_advertising_metrics(self, values: dict[str, Any]) -> None:
+    async def _upsert_advertising_metrics(self, values: dict[str, Any] | list[dict[str, Any]]) -> None:
         """Insert or update campaign/day metrics."""
-        stmt = pg_insert(AdvertisingMetrics).values(**values)
+        stmt = pg_insert(AdvertisingMetrics).values(values)
+        fields = values[0] if isinstance(values, list) else values
         stmt = stmt.on_conflict_do_update(
             index_elements=["campaign_id", "date"],
-            set_=_ads_metric_updates(stmt, AdvertisingMetrics, values),
+            set_=_ads_metric_updates(stmt, AdvertisingMetrics, fields),
         )
         await self.db.execute(stmt)
 
@@ -2512,12 +2518,13 @@ class DataExtractionService:
                 return self._decimal(value)
         return None
 
-    async def _upsert_advertising_asin_metrics(self, values: dict[str, Any]) -> None:
+    async def _upsert_advertising_asin_metrics(self, values: dict[str, Any] | list[dict[str, Any]]) -> None:
         """Insert or update ASIN-level advertising metrics."""
-        stmt = pg_insert(AdvertisingMetricsByAsin).values(**values)
+        stmt = pg_insert(AdvertisingMetricsByAsin).values(values)
+        fields = values[0] if isinstance(values, list) else values
         stmt = stmt.on_conflict_do_update(
             index_elements=["campaign_id", "asin", "date"],
-            set_=_ads_metric_updates(stmt, AdvertisingMetricsByAsin, values),
+            set_=_ads_metric_updates(stmt, AdvertisingMetricsByAsin, fields),
         )
         await self.db.execute(stmt)
 
@@ -2566,8 +2573,9 @@ class DataExtractionService:
                     func.coalesce(func.nullif(AmazonAccount.advertising_profile_id, ""),
                                   settings.AMAZON_ADS_PROFILE_ID) == profile_id,
                 ).with_for_update(read=True))
-                retention = ADS_LOOKBACK_DAYS[report_type[:2]] - 1 if unified else 1
-                if not active or end_date < now.date() - timedelta(days=retention):
+                from app.services.ads_history_plan import earliest
+                cutoff = earliest(now.date()) if unified else now.date() - timedelta(days=1)
+                if not active or (start_date if unified else end_date) < cutoff:
                     return None
             requested_at = datetime.now(timezone.utc)
             daily = (end_date == now.date() and (end_date - start_date).days == ADS_REPORT_MAX_WINDOW_DAYS - 1)
@@ -2823,12 +2831,13 @@ class DataExtractionService:
         report_payload: Any,
         account: AmazonAccount,
         campaign_id_map: dict[str, UUID],
-        *, protected_days=frozenset(),
+        *, protected_days=frozenset(), bulk=False,
     ) -> int:
         """Download and process a campaign-level report. Returns count of metric rows."""
         campaign_type = ADS_CAMPAIGN_TYPES[report_type.split("_", 1)[0]]
 
         metric_count = 0
+        pending = []
         for row in self._advertising_rows(report_type, report_payload, account):
             metric_date = self._extract_report_date(row)
             if not metric_date or metric_date in protected_days:
@@ -2871,7 +2880,7 @@ class DataExtractionService:
             acos = self._metric_ratio(cost * Decimal("100"), native_sales) if native_sales > 0 else Decimal("0")
             roas = self._metric_ratio(native_sales, cost) if cost > 0 else Decimal("0")
 
-            await self._upsert_advertising_metrics(
+            pending.append(
                 {
                     "campaign_id": internal_campaign_id,
                     "date": metric_date,
@@ -2895,7 +2904,12 @@ class DataExtractionService:
                 }
             )
             metric_count += 1
+            if not bulk or len(pending) == ADS_HISTORY_WRITE_ROWS:
+                await self._upsert_advertising_metrics(pending if bulk else pending[0])
+                pending = []
 
+        if pending:
+            await self._upsert_advertising_metrics(pending)
         return metric_count
 
     async def _process_breakdown_report(
@@ -2906,7 +2920,7 @@ class DataExtractionService:
         campaign_id_map: dict[str, UUID],
         start_date: date,
         end_date: date,
-        *, protected_days=frozenset(),
+        *, protected_days=frozenset(), preserve_unmatched=False, bulk=False,
     ) -> int:
         """Combine advertised products or targeted keywords across a campaign's ad groups."""
         from app.models.advertising import AdvertisingKeywordMetrics
@@ -3007,7 +3021,7 @@ class DataExtractionService:
             metrics["clicks"] += self._int_value(row.get("clicks"))
             metrics["cost"] += self._decimal(row.get("cost"))
 
-        if has_reportable_rows and product != "sp":
+        if has_reportable_rows and product != "sp" and not preserve_unmatched:
             # A complete populated report replaces the entire account/format/date
             # snapshot, including grains withdrawn by Amazon after reattribution.
             # An empty report provides no affirmative evidence to clear old rows.
@@ -3038,16 +3052,22 @@ class DataExtractionService:
                 ))
         else:
             sales_key = "attributed_sales_14d" if _vendor_sp(report_type, account) else "attributed_sales_7d"
+            pending = []
             for metrics in grouped.values():
                 cost, sales = metrics["cost"], metrics[sales_key] or Decimal(0)
                 clicks, impressions = metrics["clicks"], metrics["impressions"]
-                await self._upsert_advertising_asin_metrics({
+                pending.append({
                     **metrics, "account_id": account.id,
                     "ctr": self._metric_ratio(Decimal(clicks) * 100, Decimal(impressions)),
                     "cpc": self._metric_ratio(cost, Decimal(clicks)),
                     "acos": self._metric_ratio(cost * 100, sales),
                     "roas": self._metric_ratio(sales, cost),
                 })
+                if not bulk or len(pending) == ADS_HISTORY_WRITE_ROWS:
+                    await self._upsert_advertising_asin_metrics(pending if bulk else pending[0])
+                    pending = []
+            if pending:
+                await self._upsert_advertising_asin_metrics(pending)
         return len(grouped)
 
     async def sync_advertising(
@@ -3121,66 +3141,11 @@ class DataExtractionService:
         return metric_count
 
     async def backfill_advertising_history(self, account: AmazonAccount, organization=None) -> int:
-        """Backfill advertising metrics to each ad product's lookback limit.
-
-        Ads Reporting v3 serves ~95 days of Sponsored Products, ~60 of Brands
-        and ~65 of Display, max 31 days per request, so each product is walked
-        in 31-day windows backward from yesterday to its lookback bound.
-        Best-effort per window: failures are logged and skipped (upserts are
-        idempotent and the daily sync re-covers recent windows). Campaigns are
-        synced once up front, not per window."""
-        if not account.advertising_refresh_token_encrypted:
-            logger.info(
-                "Skipping advertising backfill for %s: missing refresh token",
-                account.account_name,
-            )
+        """Queue missing daily reporting windows without tying up the initial sync."""
+        if not account.advertising_refresh_token_encrypted or not account.advertising_profile_id or not account.is_active:
             return 0
-
-        try:
-            client, profile_id = self._create_advertising_api_client(account, organization)
-        except AmazonAPIError as exc:
-            if exc.error_code in {
-                "MISSING_ADVERTISING_CLIENT_CREDENTIALS",
-                "MISSING_ADVERTISING_REFRESH_TOKEN",
-                "MISSING_ADVERTISING_PROFILE",
-            }:
-                logger.info("Skipping advertising backfill for %s: %s", account.account_name, exc)
-                return 0
-            raise
-
-        total = 0
-        windows_failed = 0
-        try:
-            campaigns = client.list_campaigns(profile_id)
-            if campaigns:
-                await self._lock_advertising_import(account, profile_id)
-            await self._sync_advertising_campaigns(account, campaigns)
-            await self.db.flush()
-            campaign_id_map = await self._campaign_ids_by_external_id(account)
-
-            end_date = date.today() - timedelta(days=1)
-            for product, report_types in ADS_REPORTS_BY_PRODUCT.items():
-                # ponytail: -1 keeps the oldest window inside the retention limit
-                # even if Amazon counts it exclusive of today
-                start_date = date.today() - timedelta(days=ADS_LOOKBACK_DAYS[product] - 1)
-                windows = _day_windows(start_date, end_date, max_days=ADS_REPORT_MAX_WINDOW_DAYS)
-                for window_start, window_end in reversed(windows):
-                    count, failed = await self._run_advertising_reports(
-                        client, profile_id, account, campaign_id_map,
-                        window_start, window_end, report_types,
-                    )
-                    total += count
-                    if failed:
-                        windows_failed += 1
-                    await self.db.commit()
-        finally:
-            client.close()
-
-        logger.info(
-            "Advertising history backfill for %s: %d rows, %d window(s) with failures",
-            account.account_name, total, windows_failed,
-        )
-        return total
+        from app.services.ads_history import enqueue_accounts
+        return await enqueue_accounts(self.db, [account])
 
     async def sync_advertising_data(self, account: AmazonAccount, organization=None) -> int:
         """Backward-compatible alias for advertising sync."""

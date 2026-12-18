@@ -100,7 +100,9 @@ async def test_native_zeros_replace_observations_and_missing_windows_survive(sto
             await service._process_campaign_report(report, [row], *scope)
         else:
             await service._process_breakdown_report(report, [row, row.copy()], *scope, DAY, DAY)
-        return (await db.execute(select(model.__table__))).mappings().one()
+        return (await db.execute(select(model.__table__).where(
+            model.campaign_id == campaign, model.date == DAY,
+        ))).mappings().one()
 
     first = await ingest()
     factor = 1 if suffix == "campaigns" else 2

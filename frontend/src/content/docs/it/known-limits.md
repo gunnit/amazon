@@ -6,6 +6,8 @@ Alcune cose non ci sono, o ci sono solo in parte. Non sono guasti: sono limiti d
 
 La prima data disponibile dipende dal profilo Ads collegato, dal formato pubblicitario e dal report. Controlla che entrambi i periodi coprano lo stesso marketplace e gli stessi formati. Per alcuni giorni potresti avere i totali della campagna senza il dettaglio per parola chiave o prodotto pubblicizzato. **Se manca una riga, non puoi concludere che la spesa o le vendite siano pari a zero.**
 
+Amazon Ads consente di recuperare fino a 24 mesi di dati giornalieri, in intervalli di massimo 120 giorni. Il recupero parte dai giorni più vecchi. I limiti condivisi tra gli account possono allungare i tempi di attesa. Puoi seguire ogni report in **Copertura dello storico**.
+
 Per **Sponsored Products**, Amazon attribuisce le vendite su una finestra di 7 giorni per i Seller e di 14 giorni per i Vendor. I dati più recenti possono cambiare con l’arrivo di nuovi acquisti. Per **Sponsored Brands** e **Sponsored Display**, Inthezon usa i valori di attribuzione che Amazon fornisce per ciascun formato.
 
 Per confrontare ROAS e ACoS, usa le vendite attribuite. Una campagna Vendor, per esempio, può avere vendite attribuite anche se la colonna a 7 giorni è vuota. Confronta periodi con la stessa finestra di attribuzione.

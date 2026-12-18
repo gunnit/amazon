@@ -10,7 +10,7 @@ from sqlalchemy import select
 from app.api.deps import AdminOrganization, CurrentOrganization, DbSession
 from app.models.amazon_account import AmazonAccount
 from app.services.history_coverage import audit, AD_REPORTS, SELLER_REPORTS
-from app.services.history_repair import plan
+from app.services.history_repair import manual_window_days, plan
 from app.config import settings
 from app.core.exceptions import AmazonAPIError
 from app.services.history_import import import_archive, columns
@@ -37,8 +37,7 @@ async def coverage(organization: CurrentOrganization, db: DbSession, account_ids
         report = await audit(db, account, start, end)
         for section in report["sections"]:
             src = section["source"]
-            connected = (account.advertising_refresh_token_encrypted and account.advertising_profile_id
-                         if src in AD_REPORTS else account.sp_api_refresh_token_encrypted)
+            connected = report["ads_connected"] if src in AD_REPORTS else account.sp_api_refresh_token_encrypted
             if connected and src not in SELLER_REPORTS and not settings.DEV_FIXTURE_AMAZON_DIR:
                 section["next_window"] = next(iter(plan(report, src, 1)), None)
         report["can_import"] = not settings.DEV_FIXTURE_AMAZON_DIR
@@ -91,7 +90,8 @@ async def recover_gap(account_id: UUID, source: str, start: date, end: date,
     """The client must confirm an exact proposed window. Never silently switch to another one."""
     if settings.DEV_FIXTURE_AMAZON_DIR:
         raise HTTPException(403, "Recovery is disabled for simulated data")
-    if source not in ("retail", "asin", *AD_REPORTS) or not start <= end < date.today() or (end - start).days > 30:
+    if (source not in ("retail", "asin", *AD_REPORTS) or not start <= end < date.today()
+            or (end - start).days >= manual_window_days(source)):
         raise HTTPException(422, "Invalid source or period")
     account = await db.scalar(select(AmazonAccount).where(
         AmazonAccount.id == account_id, AmazonAccount.organization_id == organization.id,

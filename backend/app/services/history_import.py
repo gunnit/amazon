@@ -16,7 +16,7 @@ from app.models.product import Product
 from app.models.sales_data import SalesData
 from app.services.catalog_service import _CURRENCY_BY_MARKETPLACE
 from app.services.data_extraction import ADS_CAMPAIGN_TYPES, DAILY_TOTAL_ASIN
-from app.services.history_coverage import AD_REPORTS
+from app.services.history_coverage import AD_REPORTS, pending_ads_days
 from app.services.history_evidence import record_interval
 
 SOURCES = ["seller", "vendor_sourcing", "vendor_sku", *AD_REPORTS]
@@ -159,6 +159,9 @@ async def _retail(db, account, day, batch):
 
 
 async def _ads(db, account, source, rows, digest):
+    reserved = await pending_ads_days(db, account, min(rows), max(rows))
+    if not reserved[source].isdisjoint(rows):
+        raise ValueError("A matching Amazon report is pending. Recheck after it finishes.")
     profile = account.advertising_profile_id
     vendor_sp = source.startswith("sp_") and account.account_type == AccountType.VENDOR
     kind = ADS_CAMPAIGN_TYPES[source[:2]]

@@ -321,6 +321,18 @@ async def list_accounts(
     return [_account_to_response(a, organization) for a in result.scalars().all()]
 
 
+async def _queue_ads_history(db: DbSession, account: AmazonAccount) -> None:
+    """Persist the plan in the connection transaction, even if the initial sync later fails."""
+    from app.config import settings
+    from app.services.history_coverage import has_ads_grant
+
+    if settings.DEV_FIXTURE_AMAZON_DIR or not account.is_active or not has_ads_grant(account):
+        return
+    from app.services.ads_history import enqueue_accounts
+
+    await enqueue_accounts(db, [account])
+
+
 @router.post("", response_model=AmazonAccountResponse, status_code=status.HTTP_201_CREATED)
 async def create_account(
     account_in: AmazonAccountCreate,
@@ -352,6 +364,7 @@ async def create_account(
     db.add(account)
     await db.flush()
     await db.refresh(account)
+    await _queue_ads_history(db, account)
 
     # A freshly connected account has no data yet. Kick off an initial sync plus
     # a historical sales backfill in the background so dashboards and forecasts
@@ -954,6 +967,13 @@ async def update_account(
 
     await _guard_history_scope(db, account, account_in)
 
+    # Linking Ads can happen long after the retail backfill has finished.
+    # A form may also resubmit the existing profile on a simple rename.
+    ads_connection_changed = account_in.advertising_refresh_token is not None or any(
+        getattr(account_in, field) is not None and getattr(account_in, field) != getattr(account, field)
+        for field in ("advertising_profile_id", "is_active", "marketplace_id", "marketplace_country", "account_type")
+    )
+
     # Update fields
     if account_in.account_name is not None:
         account.account_name = account_in.account_name
@@ -980,6 +1000,8 @@ async def update_account(
 
     await db.flush()
     await db.refresh(account)
+    if ads_connection_changed:
+        await _queue_ads_history(db, account)
 
     # An account created without SP-API credentials skips the initial
     # sync/backfill at creation time. When the refresh token is connected later

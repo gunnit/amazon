@@ -1,6 +1,7 @@
-"""Backfill honesty: ads gap detection, reclaimable failures, PARTIAL status."""
-from datetime import date, timedelta
+"""Backfill honesty: Ads queueing, reclaimable failures, PARTIAL status."""
+from datetime import date
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
@@ -8,17 +9,12 @@ import pytest
 from app.core.exceptions import AmazonAPIError
 from app.models.amazon_account import AccountType, BackfillStatus
 from app.services import economics_service, extraction_runner
-from app.services.data_extraction import ADS_LOOKBACK_DAYS
 from app.services.extraction_runner import (
-    ADS_SYNC_WINDOW_DAYS,
-    _ads_backfill_needed,
     _backfill_ads_history,
     _initial_sync_one,
     _persist_sync_failure_state,
     _run_sales_backfill,
 )
-
-ADS_RETENTION_DAYS = max(ADS_LOOKBACK_DAYS.values()) - 7
 
 
 class FakeResult:
@@ -28,30 +24,21 @@ class FakeResult:
     def scalar_one_or_none(self):
         return self._value
 
-    def one(self):
-        return self._value
-
 
 class FakeDb:
-    """Serves the account for every account lookup and `aggregates` for the
-    ads coverage min/max query."""
-
-    def __init__(self, account, aggregates=(None, None)):
+    def __init__(self, account):
         self.account = account
-        self.aggregates = aggregates
         self.commits = 0
+        self.rollbacks = 0
 
     async def execute(self, stmt):
-        text = str(stmt)
-        if "min(" in text and "max(" in text:
-            return FakeResult(self.aggregates)
         return FakeResult(self.account)
 
     async def commit(self):
         self.commits += 1
 
     async def rollback(self):
-        pass
+        self.rollbacks += 1
 
 
 def _session_factory(db):
@@ -70,6 +57,8 @@ def _account(**overrides):
         id=uuid4(),
         account_name="Test",
         account_type=AccountType.SELLER,
+        is_active=True,
+        advertising_profile_id=None,
         advertising_refresh_token_encrypted=None,
         sync_status=None,
         sync_error_message=None,
@@ -91,64 +80,55 @@ def _account(**overrides):
     return account
 
 
-# --- 1. ads guard looks at both ends of the coverage -------------------------
-
-
-def test_ads_backfill_runs_when_a_recent_hole_is_out_of_the_daily_window():
-    today = date(2026, 8, 27)
-    # Prod shape: coverage starts at the retention bound but stops 7+ days ago
-    # after an auth outage, so the daily sync's rolling window cannot reach it.
-    assert _ads_backfill_needed(
-        today - timedelta(days=ADS_RETENTION_DAYS),
-        today - timedelta(days=ADS_SYNC_WINDOW_DAYS + 1),
-        today=today,
-    )
-
-
-def test_ads_backfill_skipped_when_coverage_is_intact():
-    today = date(2026, 8, 27)
-    assert not _ads_backfill_needed(
-        today - timedelta(days=ADS_RETENTION_DAYS),
-        today - timedelta(days=1),
-        today=today,
-    )
-
-
-def test_ads_backfill_still_runs_when_history_is_too_shallow():
-    today = date(2026, 8, 27)
-    assert _ads_backfill_needed(today - timedelta(days=10), today - timedelta(days=1), today=today)
-    assert _ads_backfill_needed(None, None, today=today)
+# --- 1. the queue handles gaps on every eligible recovery sweep -------------
 
 
 @pytest.mark.asyncio
-async def test_ads_history_backfill_uses_the_newest_row_not_just_the_oldest(monkeypatch):
-    calls = []
+@pytest.mark.parametrize("account_type", [AccountType.SELLER, AccountType.VENDOR])
+async def test_ads_history_sweep_enqueues_without_requiring_sp_api(monkeypatch, account_type):
+    account = _account(account_type=account_type, advertising_profile_id="123",
+                       advertising_refresh_token_encrypted="test", sp_api_refresh_token_encrypted=None)
+    db = FakeDb(account)
+    organization = SimpleNamespace(id=uuid4())
+    service = extraction_runner.DataExtractionService
+    monkeypatch.setattr(service, "_load_organization", AsyncMock(return_value=organization))
+    enqueue = AsyncMock(side_effect=[5, 0])
+    monkeypatch.setattr(service, "backfill_advertising_history", enqueue)
 
-    class FakeService:
-        def __init__(self, _db):
-            pass
+    for _ in range(2):
+        assert await _backfill_ads_history(account.id, _session_factory(db)) == []
+    assert enqueue.await_count == 2
+    enqueue.assert_awaited_with(account, organization)
+    assert db.commits == 2
+    assert db.rollbacks == 0
 
-        async def _load_organization(self, _account):
-            return SimpleNamespace(id=uuid4())
 
-        async def backfill_advertising_history(self, _account, _organization):
-            calls.append("ads")
-            return 42
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("active", "profile", "token"), [
+    (False, "123", "test"), (True, None, "test"), (True, "123", None),
+    (True, "", "test"), (True, "123", ""),
+])
+async def test_ads_history_skips_inactive_and_disconnected_profiles(monkeypatch, active, profile, token):
+    account = _account(is_active=active, advertising_profile_id=profile, advertising_refresh_token_encrypted=token)
+    db = FakeDb(account)
+    load = AsyncMock()
+    monkeypatch.setattr(extraction_runner.DataExtractionService, "_load_organization", load)
+    assert await _backfill_ads_history(account.id, _session_factory(db)) == []
+    load.assert_not_awaited()
+    assert db.commits == db.rollbacks == 0
 
-    monkeypatch.setattr(extraction_runner, "DataExtractionService", FakeService)
-    today = date.today()
-    db = FakeDb(
-        _account(advertising_refresh_token_encrypted="token"),
-        aggregates=(
-            today - timedelta(days=ADS_RETENTION_DAYS),
-            today - timedelta(days=ADS_SYNC_WINDOW_DAYS + 7),
-        ),
-    )
 
-    failed = await _backfill_ads_history(uuid4(), _session_factory(db))
+@pytest.mark.asyncio
+async def test_ads_queue_failure_rolls_back_and_marks_extra_failed(monkeypatch):
+    account = _account(advertising_profile_id="123", advertising_refresh_token_encrypted="test")
+    db = FakeDb(account)
+    service = extraction_runner.DataExtractionService
+    monkeypatch.setattr(service, "_load_organization", AsyncMock(return_value=None))
+    monkeypatch.setattr(service, "backfill_advertising_history", AsyncMock(side_effect=RuntimeError("queue failed")))
 
-    assert calls == ["ads"]
-    assert failed == []
+    assert await _backfill_ads_history(account.id, _session_factory(db)) == ["advertising"]
+    assert db.commits == 0
+    assert db.rollbacks == 1
 
 
 # --- 2. a phase-1 failure must leave a state the sweep can claim -------------

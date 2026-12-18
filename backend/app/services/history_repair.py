@@ -2,17 +2,28 @@
 import asyncio
 
 from app.models.amazon_account import AccountType
+from app.services.ads_history_plan import MAX_WINDOW_DAYS
 from app.services.data_extraction import DataExtractionService
-from app.services.history_coverage import AD_REPORTS, SELLER_REPORTS, runs, span
+from app.services.history_coverage import AD_REPORTS, SELLER_REPORTS, has_ads_grant, runs, span
+
+
+def manual_window_days(source):
+    """Keep the more detailed product and keyword files small enough for the API worker."""
+    return MAX_WINDOW_DAYS if source in AD_REPORTS and source.endswith("_campaigns") else 31
 
 
 def plan(report, source, limit):
     section = next((row for row in report["sections"] if row["source"] == source), None)
     if not section:
         raise ValueError("Source unavailable for this account")
-    size = 31 if source in AD_REPORTS else 15 if report["kind"] == "vendor" else 1 if source == "asin" else 30
-    if source == "orders":
+    if source in AD_REPORTS:
+        size = manual_window_days(source)
+    elif source == "orders":
         size = 1
+    elif report["kind"] == "vendor":
+        size = 15
+    else:
+        size = 1 if source == "asin" else 30
     gaps = {day for start, end in section["recoverable"] for day in span(start, end)}
     # Oldest recoverable days expire first. Never span a completed or pending day.
     return runs(gaps, size)[:limit]
@@ -23,11 +34,9 @@ async def recover(db, account, source, windows):
     from app.config import settings
     if settings.DEV_FIXTURE_AMAZON_DIR:
         raise ValueError("External reports disabled in fixture environment")
-    service = DataExtractionService(db)
-    org = await service._load_organization(account)
     ads = source in AD_REPORTS
     vendor = account.account_type == AccountType.VENDOR
-    if ads and (not account.advertising_refresh_token_encrypted or not account.advertising_profile_id):
+    if ads and not has_ads_grant(account):
         raise ValueError("Connect this account's Ads profile before recovery")
     if not ads and not account.sp_api_refresh_token_encrypted:
         raise ValueError("Connect this account before recovery")
@@ -37,9 +46,13 @@ async def recover(db, account, source, windows):
         from app.core.amazon.sp_api_client import resolve_marketplace
         if resolve_marketplace(account.marketplace_country).marketplace_id != account.marketplace_id:
             raise ValueError("Vendor grant does not match the marketplace")
+    service = DataExtractionService(db)
+    org = await service._load_organization(account)
     if ads:
         client, profile = service._create_advertising_api_client(account, org)
     try:
+        if ads and profile != account.advertising_profile_id:
+            raise ValueError("The Ads profile changed. Check the account before recovery.")
         for start, end in windows:
             if ads:
                 campaigns = await service._campaign_ids_by_external_id(account)

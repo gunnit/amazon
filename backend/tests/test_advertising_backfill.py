@@ -10,11 +10,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.exc import IntegrityError
 
 from app.core.exceptions import AmazonAPIError
-from app.services.data_extraction import (
-    ADS_LOOKBACK_DAYS,
-    ADS_REPORT_MAX_WINDOW_DAYS,
-    DataExtractionService,
-)
+from app.services.data_extraction import DataExtractionService
 
 
 class FakeDb:
@@ -97,58 +93,32 @@ async def test_ads_campaign_budget_uses_configured_daily_value_and_clears_lifeti
 
 
 @pytest.mark.asyncio
-async def test_backfill_windows_respect_cap_and_lookback(monkeypatch):
+async def test_backfill_queues_history_without_inline_requests_or_commits(monkeypatch):
     db = FakeDb()
     service = DataExtractionService(db)
-    _prepare(service, monkeypatch)
-    calls = []
+    account = _account(account_name="Example", advertising_profile_id="123", is_active=True)
+    enqueue = AsyncMock(side_effect=[7, 0])
+    monkeypatch.setattr("app.services.ads_history.enqueue_accounts", enqueue)
+    monkeypatch.setattr(service, "_create_advertising_api_client", lambda *_: pytest.fail("inline Ads request"))
 
-    async def fake_run_reports(_client, _profile, _account, _map, start, end, report_types):
-        calls.append((start, end, tuple(report_types)))
-        return 1, []
-
-    monkeypatch.setattr(service, "_run_advertising_reports", fake_run_reports)
-
-    total = await service.backfill_advertising_history(_account())
-
-    today = date.today()
-    yesterday = today - timedelta(days=1)
-    by_types = {}
-    for start, end, report_types in calls:
-        assert start <= end
-        assert (end - start).days + 1 <= ADS_REPORT_MAX_WINDOW_DAYS
-        by_types.setdefault(report_types, []).append((start, end))
-
-    expected = {
-        ("sp_campaigns", "sp_advertised_product", "sp_keyword_targeting"): "sp",
-        ("sb_campaigns", "sb_keyword_targeting"): "sb",
-        ("sd_campaigns", "sd_advertised_product"): "sd",
-    }
-    assert set(by_types) == set(expected)
-    for report_types, product in expected.items():
-        windows = sorted(by_types[report_types])
-        assert windows[0][0] == today - timedelta(days=ADS_LOOKBACK_DAYS[product] - 1)
-        assert windows[-1][1] == yesterday
-        for (_s1, e1), (s2, _e2) in zip(windows, windows[1:]):
-            assert s2 == e1 + timedelta(days=1)  # contiguous: no gaps, no overlaps
-
-    assert total == len(calls)
-    assert db.commits == len(calls)
+    assert await service.backfill_advertising_history(account) == 7
+    assert await service.backfill_advertising_history(account) == 0
+    assert enqueue.await_count == 2
+    enqueue.assert_awaited_with(db, [account])
+    assert db.commits == 0
 
 
 @pytest.mark.asyncio
-async def test_backfill_skips_account_without_ads_token(monkeypatch):
+@pytest.mark.parametrize(("profile", "token"), [(None, "test"), ("123", None)])
+async def test_backfill_skips_account_without_explicit_ads_grant(monkeypatch, profile, token):
     service = DataExtractionService(FakeDb())
+    enqueue = AsyncMock()
+    monkeypatch.setattr("app.services.ads_history.enqueue_accounts", enqueue)
+    account = _account(account_name="Example", advertising_profile_id=profile,
+                       advertising_refresh_token_encrypted=token, is_active=True)
 
-    def explode(*_a, **_k):
-        raise AssertionError("must not create an ads client without a token")
-
-    monkeypatch.setattr(service, "_create_advertising_api_client", explode)
-
-    count = await service.backfill_advertising_history(
-        _account(advertising_refresh_token_encrypted=None)
-    )
-    assert count == 0
+    assert await service.backfill_advertising_history(account) == 0
+    enqueue.assert_not_awaited()
 
 
 @pytest.mark.asyncio
