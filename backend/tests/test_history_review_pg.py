@@ -287,6 +287,75 @@ async def test_vendor_product_sku_and_attribution_are_scoped_and_consistent(scop
 
 
 @pytest.mark.asyncio
+async def test_vendor_po_lookup_requires_verified_party_and_excludes_conflicts(scope, monkeypatch):
+    from time import monotonic
+    from fastapi import HTTPException
+    from app.api.v1.analytics import get_vendor_po_identifiers, _product_performance_page
+    from app.config import settings
+    from app.models.catalog_monitor import CatalogApiCapability
+
+    db, seller, vendor = scope
+    org = await db.get(Organization, vendor.organization_id)
+    vendor.sp_api_refresh_token_encrypted = "test"
+    calls = []
+
+    def order(code, pairs):
+        return {"orderDetails": {"sellingParty": {"partyId": code}, "items": [
+            {"amazonProductIdentifier": f"B0TEST{i:04d}", "vendorProductIdentifier": sku} for i, sku in pairs
+        ]}}
+
+    class ReadOnly:
+        def __init__(self, credentials, market, account_type):
+            assert account_type == "vendor" and market.marketplace_id == vendor.marketplace_id
+
+        def get_vendor_purchase_orders(self, start, end, *, deadline):
+            calls.append((start, end))
+            assert (end - start).days == 59 and 0 < deadline - monotonic() <= 12
+            return [order("OTHER", [(1, "MISMATCH"), (8, "WRONG")]),
+                    order("OWN", [(1, "OK"), (1, "OK"), (2, "X"), (2, "Y"), (3, "REUSED"),
+                                  (10, "reused"), (4, "CAT"), (5, "OLD"), (6, "CONFLICT"),
+                                  (7, "N/A"), (11, "OUTSIDE")])]
+
+    monkeypatch.setattr("app.core.amazon.credentials.resolve_credentials", lambda *_: {})
+    monkeypatch.setattr("app.core.amazon.sp_api_client.SPAPIClient", ReadOnly)
+    monkeypatch.setattr(settings, "DEV_FIXTURE_AMAZON_DIR", None)
+    products = [Product(account_id=vendor.id, asin=f"B0TEST{i:04d}", sku="CAT" if i == 5 else None)
+                for i in range(1, 9)]
+    db.add_all(products)
+    db.add(SalesData(account_id=vendor.id, asin="B0TEST0006", date=DAY, sku="HISTORY",
+                     currency="EUR", shipped_revenue=100, shipped_units=5))
+    await db.flush()
+
+    async def check_unavailable(account_id=vendor.id, status=409):
+        with pytest.raises(HTTPException) as exc:
+            await get_vendor_po_identifiers(None, org, db, account_id)
+        assert exc.value.status_code == status
+
+    await check_unavailable()
+    await check_unavailable(seller.id)
+    await check_unavailable(uuid4(), 404)
+    db.add(CatalogApiCapability(account_id=vendor.id, vendor_code="OWN", results={}))
+    vendor.marketplace_country = "DE"
+    await db.flush()
+    await check_unavailable()
+    vendor.marketplace_country = "IT"
+    await db.flush()
+    monkeypatch.setattr(settings, "DEV_FIXTURE_AMAZON_DIR", "simulated")
+    await check_unavailable()
+    monkeypatch.setattr(settings, "DEV_FIXTURE_AMAZON_DIR", None)
+    page = await _product_performance_page(db, org.id, DAY, DAY, [vendor.id],
+                                           0, 10, "revenue", "desc", None, None)
+    assert page.vendor_po_available and not calls
+    result = await get_vendor_po_identifiers(None, org, db, vendor.id)
+    assert result["identifiers"] == {ASIN: "OK"}
+    assert products[0].sku is None and products[4].sku == "CAT"
+    db.add(CatalogApiCapability(account_id=seller.id, vendor_code="OWN", results={}))
+    await db.flush()
+    await check_unavailable()
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
 async def test_historical_sku_requires_one_unambiguous_identifier_in_the_same_account(scope):
     from app.api.v1.analytics import _product_performance_page
     from app.models.catalog_monitor import ListingContentVersion
@@ -312,6 +381,57 @@ async def test_historical_sku_requires_one_unambiguous_identifier_in_the_same_ac
     assert {p.asin: (p.sku, p.historical_sku) for p in result.items if p.sku} == {
         "B0TEST0001": ("H-1", True), "B0TEST0010": ("H-5", False), "B0TEST0011": ("LIVE", False),
     }
+
+
+@pytest.mark.asyncio
+async def test_missing_catalog_sku_uses_consistent_account_history_and_is_searchable(scope):
+    from app.api.v1.analytics import _product_performance_page
+    from app.models.catalog_monitor import ListingContentVersion
+    from app.models.inventory import InventoryData
+    from app.models.order import OrderItem
+    from app.models.returns_data import ReturnData
+
+    db, seller, other = scope
+    # Sold items can predate the first catalog scan. Three sources agree
+    # for the first item, disagree for the second and only orders know the third.
+    order = Order(account_id=seller.id, amazon_order_id=uuid4().hex,
+                  purchase_date=datetime(2026, 11, 1, tzinfo=timezone.utc),
+                  marketplace_id=seller.marketplace_id, order_status="Shipped")
+    db.add(order)
+    await db.flush()
+    for i in range(1, 8):
+        asin = f"B0TEST{i:04d}"
+        db.add(SalesData(account_id=seller.id, date=DAY, asin=asin, currency="EUR",
+                         units_ordered=1, ordered_product_sales=10))
+        if i <= 3:
+            db.add(OrderItem(order_id=order.id, asin=asin, sku=f" ORD-{i} "))
+        if i in (1, 2, 4):
+            db.add(InventoryData(account_id=seller.id, snapshot_date=DAY, asin=asin,
+                                 sku="OTHER" if i == 2 else f"ORD-{i}"))
+        if i in (1, 5):
+            db.add(ReturnData(account_id=seller.id, return_date=DAY, asin=asin, sku=f"ORD-{i}"))
+        if i == 6:
+            db.add(ListingContentVersion(account_id=seller.id, asin=asin, content_hash="v1", content={"sku": "ORD-6"}))
+        if i == 7:
+            db.add(OrderItem(order_id=order.id, asin=asin, sku="ORD-7"))
+            db.add(ListingContentVersion(account_id=seller.id, asin="B0OTHER111", content_hash="v2",
+                                         content={"sku": "ord-7"}))
+    db.add(InventoryData(account_id=other.id, snapshot_date=DAY, asin=ASIN, sku="OTHER-ACCOUNT"))
+    await db.flush()
+
+    async def page(ids, search=None):
+        return await _product_performance_page(db, seller.organization_id, DAY, DAY, ids,
+                                               0, 20, "revenue", "desc", search, None)
+
+    result = await page([seller.id])
+    assert result.total == 7
+    assert {p.asin: p.sku for p in result.items if p.historical_sku} == {
+        f"B0TEST{i:04d}": f"ORD-{i}" for i in (1, 3, 4, 5, 6)
+    }
+    assert (await page([seller.id], "ord-3")).items[0].asin == "B0TEST0003"
+    assert (await page([seller.id], "ord-2")).total == 0
+    assert (await page([seller.id, other.id], "ord-3")).total == 0
+    assert not await db.scalar(select(Product).where(Product.account_id == seller.id))
 
 
 @pytest.mark.asyncio
@@ -686,3 +806,32 @@ async def test_history_admin_api_uses_real_role_checks_and_rollback(scope, monke
         monkeypatch.setattr(settings, "DEV_FIXTURE_AMAZON_DIR", "demo")
         assert (await api.post(path, **req)).status_code == 403
         assert (await api.post(recovery, params=window)).status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_spend_by_month_respects_profile_boundaries_and_partial_periods(scope):
+    from app.models.advertising import AdvertisingCampaign, AdvertisingMetrics
+
+    db, seller, other = scope
+    first, last = date(2026, 9, 30), date(2026, 10, 2)
+    for account, kind, cost in [(seller, "Sponsored Products", "25.10"), (seller, "sp", "4.90"),
+                                (seller, "SB", "20.01"), (other, "SD", "999.00")]:
+        campaign = AdvertisingCampaign(account_id=account.id, campaign_type=kind, campaign_id=uuid4().hex, state="enabled")
+        db.add(campaign)
+        await db.flush()
+        db.add(AdvertisingMetrics(campaign_id=campaign.id, date=first, cost=Decimal(cost),
+                                  attributed_orders=1, attributed_sales_7d=Decimal("21")))
+    for src in ("sp_campaigns", "sb_campaigns", "sd_campaigns"):
+        db.add(Receipt(account_id=seller.id, profile_id=seller.advertising_profile_id,
+                       report_type=src, report_id=uuid4().hex, start_date=first,
+                       end_date=last if src != "sd_campaigns" else first, status="completed"))
+    db.add(Receipt(account_id=seller.id, profile_id="previous", report_type="sd_campaigns",
+                   report_id=uuid4().hex, start_date=first, end_date=last, status="completed"))
+    await db.flush()
+    result = await audit(db, seller, first, last)
+    assert result["spend"] == Decimal("50.01") and result["spend_days"] == 1
+    sept, oct_ = result["spend_months"]
+    assert sept == dict(start=first, end=first, verified=1,
+                        amounts={"sp": Decimal("30.00"), "sb": Decimal("20.01"), "sd": 0})
+    assert oct_ == dict(start=date(2026, 10, 1), end=last, verified=0, amounts={})
+    assert (await audit(db, seller, last, last))["spend"] is None

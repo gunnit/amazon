@@ -36,7 +36,7 @@ class FakeDb:
 
 
 def metrics_stub(monkeypatch, **values):
-    defaults = dict(coverage="full", missing_marketplaces=[], sources=["seller_fba"],
+    defaults = dict(coverage="full", missing_marketplaces=[], sources=["seller_fba"], seller_report_days=None,
                     denominator_sources=[], daily_units={}, asin_units={}, rate_asins=set(), rate_days=set(),
                     total_units=None, return_rate=None, superseded_events=set())
     metric = SimpleNamespace(**(defaults | values))

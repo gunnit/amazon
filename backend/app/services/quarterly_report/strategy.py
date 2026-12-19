@@ -73,6 +73,9 @@ class _Deck:
         self.period = f"{self.first:%m/%Y} – {self.last:%m/%Y}"
         self.own = sorted(review.products.values(), key=lambda p: (p.category, p.brand, p.asin))
         self.rivals = sorted(review.rivals.values(), key=lambda p: (p.brand, p.asin))
+        self.observed = {p.asin for p in self.rivals if p.sales or p.prices}
+        self.observed.update(row.rival for row in review.comparisons)
+        self.observed.update(review.snapshots)
         self.source = self.t("Spedizioni Vendor", "Vendor shipments") if review.vendor else self.t(
             "Ordini Seller", "Seller orders")
         self.note = self.t("* Mese parziale. Solo giorni verificati. Il trattino indica dati mancanti.",
@@ -101,7 +104,16 @@ class _Deck:
                       size=fit_size(note, 11.6, 11, minimum=9))
         return slide
 
-    def table(self, title, subtitle, headers, rows, widths, note, *, matrix=False, dated=False, change=()):
+    def table(self, title, subtitle, headers, rows, widths, note, *, matrix=False, dated=False, change=(),
+              omit_empty=False):
+        if not rows:
+            return
+        if omit_empty:
+            keep = [i for i in range(len(headers)) if any(row[i] != EMPTY for row in rows)]
+            headers = [headers[i] for i in keep]
+            widths = [widths[i] for i in keep]
+            rows = [[row[i] for i in keep] for row in rows]
+            change = [i for i, original in enumerate(keep) if original in change]
         rows_per_page = 7 if dated else 9 if matrix else 12
         scale = Theme.content_w() / sum(widths)
         widths = [w * scale for w in widths]
@@ -156,9 +168,9 @@ class _Deck:
             (t("Unità", "Units") + f" · {current}", f.integer(series[-1].units), Theme.STEEL_BLUE),
             (t("Mesi completi", "Complete months"),
              f"{sum(review.full(m) for m in review.months)} / {len(review.months)}", Theme.SURFACE),
-            (t("ASIN rivali con dati", "Rival ASINs with data"),
-             f"{sum(bool(p.sales or p.prices) for p in self.rivals)} / {len(self.rivals)}"
-             if self.rivals else EMPTY, Theme.SURFACE),
+            (t("ASIN rivali con dati", "Rival ASINs with data"), f"{len(self.observed)} / {len(self.rivals)}",
+             Theme.SURFACE) if self.rivals else
+            (t("ASIN osservati", "Observed ASINs"), f.integer(len(series[-1].observed)), Theme.SURFACE),
         ]
         for i, (label, value, fill) in enumerate(kpis):
             self.deck.kpi(slide, .36 + i * 3.19, 1.71, 3.03, 1.36, label, value, fill=fill)
@@ -297,7 +309,7 @@ class _Deck:
         for kind, products in ((t("Portafoglio", "Portfolio"), self.own),
                                (t("Concorrente", "Competitor"), self.rivals)):
             for item in products:
-                if not item.sales and not item.prices:
+                if not item.sales and item.asin not in self.observed:
                     continue
                 rows.append([item.asin, kind, truncate(item.brand, 19) or EMPTY,
                              truncate(item.category, 26) or EMPTY, truncate(item.title, 44) or EMPTY])
@@ -309,11 +321,105 @@ class _Deck:
                    t("Le classificazioni riflettono i metadati disponibili per ciascun prodotto.",
                      "Product groupings reflect available listing metadata."))
 
+    def search_comparisons(self):
+        if not self.r.comparisons:
+            return
+        t, f = self.t, self.f
+        first = self.r.comparisons[0]
+        period = f"{first.start:%d/%m/%Y} – {first.end:%d/%m/%Y}"
+        title = t("Concorrenza nelle ricerche", "Competition in search")
+        source = f"Amazon Brand Analytics   /   {period}   /   "
+        if self.r.anonymous:
+            # Presentation mode permits aggregate KPIs only. No comparisons
+            # at individual query or product level, even with masked names.
+            totals = []
+            for label, key in [(t("Clic", "Clicks"), "clicks"), (t("Conversioni", "Conversions"), "conversions")]:
+                pairs = [(getattr(p, "own_" + key), getattr(p, "rival_" + key)) for p in self.r.comparisons]
+                valid = [(a, b) for a, b in pairs if a is not None and b is not None]
+                if valid:
+                    totals.append([label, len(valid), sum(a > b for a, b in valid),
+                                   sum(a == b for a, b in valid), sum(a < b for a, b in valid)])
+            self.table(title, source + t("Confronti tra prodotti per singola ricerca", "Product comparisons by search query"),
+                       [t("Quota", "Share"), t("Confronti", "Comparisons"), t("In vantaggio", "Ahead"),
+                        t("Alla pari", "Tied"), t("In svantaggio", "Behind")],
+                       totals, [3, 2, 2, 2, 2],
+                       t("Ogni confronto riguarda due prodotti per la stessa ricerca. Si contano solo le coppie con entrambe le quote disponibili.",
+                         "Each comparison covers two products on the same query. Counts include only pairs with both shares available."))
+            return
+        rows = []
+        for point in self.r.comparisons:
+            product = self.r.products[point.own]
+            labels = [
+                truncate(point.term, 24) + "\n" + truncate(point.department, 24),
+                point.own + "\n" + truncate(product.category or product.brand, 20),
+                point.rival + "\n" + truncate(self.r.rivals[point.rival].brand, 19),
+            ]
+            rows.append(labels + [f.fraction(point.own_clicks), f.fraction(point.rival_clicks),
+                                  f.fraction(point.own_conversions), f.fraction(point.rival_conversions)])
+        headers = [t("Ricerca", "Query"), t("Prodotto", "Our ASIN"), t("Concorrente", "Rival ASIN")]
+        headers += [t("Clic propri", "Our clicks"), t("Clic rivale", "Rival clicks"),
+                    t("Conv. proprie", "Our conversions"), t("Conv. rivale", "Rival conversions")]
+        self.table(title, source +
+                   t("Quote di clic e conversioni per la stessa ricerca", "Click and conversion shares on the same query"),
+                   headers, rows, [2.78, 2.10, 2.04, 1.26, 1.26, 1.54, 1.56],
+                   t("Ogni riga confronta due ASIN fra i tre più cliccati. Le percentuali si riferiscono alla singola ricerca.",
+                     "Each row compares two of the three most clicked ASINs. Percentages apply to that query only."),
+                   matrix=True, omit_empty=True)
+
+    def market_snapshots(self):
+        if not self.r.snapshots:
+            return
+        t, f = self.t, self.f
+        points = sorted(self.r.snapshots.items(), key=lambda pair: (pair[1].reference, pair[0]))
+        if self.r.anonymous:
+            metrics = [(t("Prezzo", "Price"), "price"), ("BSR", "bsr"),
+                       (t("Voto", "Rating"), "rating"), (t("Recensioni", "Reviews"), "reviews")]
+            totals = []
+            for label, key in metrics:
+                observed = [p for _, p in points if getattr(p, key) is not None]
+                if observed:
+                    days = [p.day for p in observed]
+                    totals.append([label, len(observed), min(days).strftime("%d/%m/%y"), max(days).strftime("%d/%m/%y")])
+            self.table(t("Copertura delle ricerche di mercato", "Market research coverage"),
+                       t("Concorrenti con dati per indicatore", "Competitors with data by metric"),
+                       [t("Indicatore", "Metric"), t("Concorrenti", "Competitors"),
+                        t("Prima data", "Earliest date"), t("Ultima data", "Latest date")],
+                       totals, [3, 2, 2, 2],
+                       t("Ogni concorrente conta una volta per indicatore in base alla rilevazione più recente nel periodo.",
+                         "Each competitor counts once per metric, using the latest observation in the period."))
+            return
+        rows = []
+        for asin, point in points:
+            product = self.r.products[point.reference]
+            def value(key, number):
+                return number + "*" if key in point.modeled and number != EMPTY else number
+            rows.append([
+                point.reference + "\n" + truncate(product.category or product.brand, 20),
+                asin + "\n" + truncate(self.r.rivals[asin].brand, 20),
+                point.day.strftime("%d/%m/%y"), f.number(point.reference_price, 2), value("price", f.number(point.price, 2)),
+                value("bsr", f.integer(point.bsr)) + ("\n" + truncate(point.department, 22) if point.bsr else ""),
+                value("rating", f.number(point.rating, 1)), value("review_count", f.integer(point.reviews)),
+            ])
+        note = t("I prezzi si riferiscono ai singoli ASIN. Confronta il BSR solo all’interno della stessa categoria.",
+                 "Prices are per listing. Compare BSR positions only within the same category.")
+        if any(point.modeled for _, point in points):
+            note = t("* Dato Helium 10. ", "* Helium 10 data. ") + note
+        self.table(t("Concorrenti per prodotto", "Competitors by product"),
+                   t("Ricerche di mercato   /   Ultima rilevazione disponibile per concorrente nel periodo",
+                     "Market Research   /   Latest available observation per competitor in the period"),
+                   [t("Prodotto", "Our ASIN"), t("Concorrente", "Rival ASIN"), t("Data", "Date"),
+                    t("Prezzo proprio", "Our price"), t("Prezzo rivale", "Rival price"), t("BSR e categoria", "BSR and category"),
+                    t("Voto", "Rating"), t("Recensioni", "Reviews")], rows,
+                   [2.20, 2.20, 1.42, 1.55, 1.55, 2.40, 1.16, 1.54], note,
+                   matrix=True, omit_empty=True)
+
     def competitors(self):
         t, f = self.t, self.f
         tracked = []
         for item in self.rivals:
-            a, b = (item.prices[0], item.prices[-1]) if item.prices else (None, None)
+            if not item.prices:
+                continue
+            a, b = (item.prices[0] if len(item.prices) > 1 else None), item.prices[-1]
             change = ((b.price - a.price) * 100 / a.price if a and a != b and a.price and b.price is not None
                       else None)
             tracked.append([item.asin, truncate(item.brand, 17) or EMPTY, a.date.strftime("%d/%m/%y") if a else EMPTY,
@@ -327,7 +433,7 @@ class _Deck:
                     self.r.currency, t("Variaz.", "Change"), "BSR", t("Voto", "Rating")], tracked,
                    [1.5, 2.12, 1.24, 1.36, 1.24, 1.36, 1.34, 1.35, 1.02],
                    t("Storico concorrenti. La classifica BSR non misura il fatturato.",
-                     "Competitor history. BSR does not measure sales."), change=(6,))
+                     "Competitor history. BSR does not measure sales."), change=(6,), omit_empty=True)
         self.groups(self.rivals, "brand", estimated=True)
         self.matrix(self.rivals, t("Stime per ASIN concorrente", "Competitor ASIN estimates"), estimated=True)
 
@@ -336,6 +442,16 @@ class _Deck:
         slide = self.page(t("Come leggere i dati", "Reading the figures"),
                           t("Fonti e criteri di confronto", "Sources and comparison rules"))
         estimates = sum(bool(item.sales) for item in self.rivals)
+        missing = [p.asin for p in self.rivals if p.asin not in self.observed]
+        scope_note = t("ASIN indicati o collegati ai prodotti tramite Ricerche di mercato e Brand Analytics. Il campione non rappresenta l’intero mercato.",
+                       "ASINs selected directly or linked via Market Research and Brand Analytics. The sample covers only part of the market.")
+        if not self.observed:
+            scope_note = t("Nessun confronto verificabile. Seleziona ASIN monitorati con rilevazioni nel periodo o un mese con ricerche sui prodotti scelti.",
+                           "No verified comparison. Choose tracked ASINs with dated observations or a month with research on the selected products.")
+        if missing and not self.r.anonymous:
+            scope_note += t(" Senza dati nel periodo", " Missing data for") + " • " + ", ".join(missing[:3])
+            if len(missing) > 3:
+                scope_note += f" (+{len(missing)-3})"
         cards = [
             (self.source,
              t("La dicitura Mensile indica un report Amazon per ASIN sull’intero mese. Negli altri mesi la copertura conta i giorni verificati.",
@@ -345,9 +461,7 @@ class _Deck:
             (t("Assortimento e crescita", "Assortment and growth"),
              t("Il conteggio include gli ASIN osservati nel mese. Le variazioni richiedono mesi completi e ricavi iniziali positivi.",
                "Counts include observed ASINs in a month. Growth needs complete months and positive starting revenue.")),
-            (t("Confronto competitivo", "Competitor selection"),
-             t("ASIN indicati o collegati ai prodotti tramite Ricerche di mercato e Brand Analytics. Il campione non rappresenta l’intero mercato.",
-               "ASINs selected directly or linked via Market Research and Brand Analytics. The sample covers only part of the market.")),
+            (t("Confronto competitivo", "Competitor selection"), scope_note),
             (f"Helium 10    /    {estimates} ASIN",
              t("Ultima stima mensile disponibile per ASIN nel mese. Le stime annuali MT360 restano separate.",
                "Latest monthly estimate available per ASIN within each month. Annual MT360 estimates stay separate.") if estimates else
@@ -361,6 +475,8 @@ class _Deck:
     def build(self):
         self.overview()
         self.trends()
+        self.search_comparisons()
+        self.market_snapshots()
         if not self.r.anonymous:
             self.groups(self.own, "category")
             self.groups(self.own, "brand")

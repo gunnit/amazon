@@ -21,6 +21,7 @@ from app.services.seller_product_reports import current_seller_day
 class ReturnPeriodMetrics:
     total_returns: int | None = None
     coverage: str = "none"
+    seller_report_days: dict[str, int] | None = None
     missing_marketplaces: list[str] = field(default_factory=list)
     sources: list[str] = field(default_factory=list)
     total_units: int | None = None
@@ -152,8 +153,21 @@ async def return_period_metrics(db, account_ids, start_date, end_date, *, asin=N
         src = known_asins.get(key, {}).get(product, _source(view))
         source_sets[key].add("seller_returns" if accounts[aid].account_type == AccountType.SELLER else src)
 
-    from app.services.history_evidence import seller_return_days
-    seller_days = await seller_return_days(db, seller_ids, start_date, end_date)
+    from app.services.history_evidence import seller_return_channels
+    channels = await seller_return_channels(db, seller_ids, start_date, end_date)
+    seller_days = channels["fba"] & channels["mfn"]
+    if seller_ids and start_date and end_date:
+        # Count a calendar day only once, and only when all selected Sellers have that report.
+        def verified_days(pairs):
+            counts = Counter(day for _, day in pairs)
+            return sum(count == len(seller_ids) for count in counts.values())
+
+        result.seller_report_days = {
+            "expected": (end_date - start_date).days + 1,
+            "fba": verified_days(channels["fba"]),
+            "mfn": verified_days(channels["mfn"]),
+            "both": verified_days(seller_days),
+        }
     for key in seller_days:
         source_sets[key].add("seller_returns")
         observed.add(key)
@@ -218,7 +232,10 @@ async def _add_unit_denominators(db, result, accounts, selected, scope, brand, c
         # Keep one group for all other Seller order items when the whole-account denominator is requested.
         product_column = OrderItem.asin if selected is not None else case((and_(*needed), OrderItem.asin))
         orders = select(Order.account_id, order_day, product_column, func.sum(OrderItem.quantity)).join(
-            OrderItem, OrderItem.order_id == Order.id).where(Order.account_id.in_(seller_ids), *dates)
+            OrderItem, OrderItem.order_id == Order.id).where(
+                Order.account_id.in_(seller_ids), *dates,
+                func.lower(Order.order_status).notin_(["canceled", "cancelled"]),
+            )
         if selected is not None:
             orders = orders.where(*needed)
         orders = orders.group_by(Order.account_id, order_day, product_column)

@@ -7,6 +7,7 @@ import { useAuthStore } from '@/store/authStore'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
 
+import { SpendReconciliation, type SpendMonth } from './SpendReconciliation'
 import { CampaignPeriods, type CampaignBatch } from './CampaignPeriods'
 
 interface Report {
@@ -32,6 +33,7 @@ interface Account {
   missing_sku: number
   spend: number | null
   campaign_periods?: CampaignBatch[]
+  spend_months?: SpendMonth[]
   spend_days: number
   expected: number
   currency: string
@@ -118,6 +120,9 @@ export function HistoryCoverage({ accountIds, dateRange }: { accountIds: string[
           {a.spend != null && a.currency && <p className="font-medium">
             {it ? 'Spesa Ads osservata' : 'Observed ad spend'} · {new Intl.NumberFormat(language, {style: 'currency', currency: a.currency}).format(Number(a.spend))} · {a.spend_days}/{a.expected} {it ? 'giorni con righe di campagna' : 'days with campaign rows'}
           </p>}
+          {a.spend != null && a.currency && !!a.spend_months?.length && <SpendReconciliation
+            key={[a.account_id, a.spend_months[0].start, a.spend_months[a.spend_months.length - 1].end, a.currency].join('/')}
+            months={a.spend_months} spend={a.spend} currency={a.currency} />}
           {!!a.campaign_periods?.length && a.currency && <CampaignPeriods
             key={a.account_id + (period?.start ?? '') + (period?.end ?? '')}
             accountId={a.account_id} periods={a.campaign_periods} spend={a.spend} currency={a.currency} />}

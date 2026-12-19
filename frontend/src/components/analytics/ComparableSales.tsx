@@ -1,4 +1,5 @@
 import { useTranslation } from '@/i18n'
+import { attributedExcess } from '@/lib/adMetrics'
 import { formatCurrency, formatLocalizedDate } from '@/lib/utils'
 import type { AdsVsOrganicMetric, AdsVsOrganicResponse } from '@/types'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
@@ -33,6 +34,7 @@ export function ComparableSales({ data, requestedDays, compact = false }: {
   const total = value(summary.total_sales)
   const paid = value(summary.ad_sales)
   const spend = value(summary.ad_spend)
+  const excess = attributedExcess(summary)
   const split = total != null && total > 0 && paid != null && paid >= 0 && paid <= total && value(summary.organic_sales) != null
   const share = split ? value(summary.ad_share_pct) : null
   const missing = t('comparison.valueNotAvailable')
@@ -57,12 +59,12 @@ export function ComparableSales({ data, requestedDays, compact = false }: {
       </CardHeader>
       <CardContent className="space-y-4">
         {detail && <div>
-          <dl className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+          <dl className={excess != null ? 'grid gap-3 sm:grid-cols-3' : 'grid gap-3 sm:grid-cols-2 xl:grid-cols-4'}>
             {[
               [t('analytics.totalSales'), money(total), ''],
-              [t('analytics.advertisingSales'), money(paid), number(share, '%')],
-              [t('analytics.commonDays.estimated'), money(split ? value(summary.organic_sales) : null),
-                number(split ? value(summary.organic_share_pct) : null, '%')],
+              [t('analytics.advertisingSales'), money(paid), share == null ? '' : number(share, '%')],
+              ...(excess != null ? [] : [[t('analytics.commonDays.estimated'), money(split ? value(summary.organic_sales) : null),
+                split ? number(value(summary.organic_share_pct), '%') : '']]),
               [t('analytics.adSpend'), money(spend), ''],
             ].map(([label, amount, percent]) => (
               <div key={label}>
@@ -88,8 +90,11 @@ export function ComparableSales({ data, requestedDays, compact = false }: {
             </div>
           ))}
         </dl>
-        <p className="text-xs text-muted-foreground">
-          {t(split ? 'analytics.commonDays.explanation' : 'analytics.commonDays.incomparable')}
+        <p className={excess != null ? 'rounded-md bg-muted p-3 text-sm' : 'text-xs text-muted-foreground'}>
+          {excess != null
+            ? t(data.granularity === 'monthly' ? 'analytics.commonDays.excessVendor' : 'analytics.commonDays.excess',
+              { amount: money(excess) })
+            : t(split ? 'analytics.commonDays.explanation' : 'analytics.commonDays.incomparable')}
         </p>
       </CardContent>
     </Card>

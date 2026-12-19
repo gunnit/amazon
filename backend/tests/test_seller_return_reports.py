@@ -66,6 +66,22 @@ async def sync(ctx, daily=False):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["CANCELLED", "FATAL"])
+async def test_failed_duplicate_does_not_hide_completed_channel_report(context, status):
+    context.reports[:] = [
+        report("fba", status, reportId="duplicate", createdTime="2026-01-31T04:00:00Z"),
+        report("fba", "DONE", marketplaceIds=["other"], reportDocumentId="wrong",
+               createdTime="2026-01-31T03:00:00Z"),
+        report("fba", "DONE"),
+        report("mfn", "DONE"),
+    ]
+    assert await sync(context) == (1, True)
+    context.client._create_report_request.assert_not_called()
+    assert [call.args[1] for call in context.download.call_args_list] == ["fba", "mfn"]
+    assert context.evidence.await_count == 2
+
+
+@pytest.mark.asyncio
 async def test_timed_out_mfn_resumes_on_next_run_without_resubmitting(context):
     with pytest.raises(AmazonAPIError, match="pending"):
         await sync(context)

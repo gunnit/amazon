@@ -536,6 +536,21 @@ async def test_search_terms_and_competitors_are_shaped(monkeypatch):
     assert competitor["bsr_change"] == -200
 
 
+@pytest.mark.asyncio
+async def test_quarterly_never_compares_an_owned_asin_or_backfills_current_values(monkeypatch):
+    first = SimpleNamespace(competitor_id=1, date=date(2026, 7, 5), price=Decimal("4.25"),
+                            bsr=None, rating=None)
+    rival = SimpleNamespace(id=1, asin="B0RIVAL001", title="Rival", brand="Sample",
+                            marketplace="IT", current_price=99, current_bsr=123, rating=Decimal("4.0"))
+    assert not qdata._shape_competitors([rival], [])
+    point = qdata._shape_competitors([rival], [first])[0]
+    assert point["price"] == 4.25 and point["price_change_pct"] is None
+    assert point["bsr"] is None and point["rating"] is None
+    _install(monkeypatch, owned={"B0OWN00001"})
+    with pytest.raises(ValueError, match="own products"):
+        await collect_quarter_data(None, QuarterScope(ORG, [ACC], 2026, 3, competitor_asins=["B0OWN00001"]))
+
+
 def test_account_totals_use_daily_total_rows_and_filters_use_asin_rows():
     from sqlalchemy.dialects import postgresql
 

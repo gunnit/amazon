@@ -45,18 +45,25 @@ def covers(intervals, start, end):
     return False
 
 
-async def seller_return_days(db, accounts, start, end):
+async def seller_return_channels(db, accounts, start, end):
+    """Keep verified days by channel so a missing report is distinguishable from zero returns."""
+    days = {"fba": set(), "mfn": set()}
     if not accounts or not start or not end:
-        return set()
+        return days
     rows = (await db.execute(select(HistoryEvidence).where(
         HistoryEvidence.account_id.in_(accounts), HistoryEvidence.source.in_(["fba", "mfn"]),
         HistoryEvidence.start_at < utc(end + timedelta(days=1)), HistoryEvidence.end_at > utc(start)
     ))).scalars()
-    days = {"fba": set(), "mfn": set()}
     for row in rows:
-        day = max(start, row.start_at.date())
-        while day <= end and utc(day + timedelta(days=1)) <= row.end_at:
-            if row.start_at <= utc(day):
+        first, last = utc(row.start_at), utc(row.end_at)
+        day = max(start, first.date())
+        while day <= end and utc(day + timedelta(days=1)) <= last:
+            if first <= utc(day):
                 days[row.source].add((row.account_id, day))
             day += timedelta(days=1)
+    return days
+
+
+async def seller_return_days(db, accounts, start, end):
+    days = await seller_return_channels(db, accounts, start, end)
     return days["fba"] & days["mfn"]

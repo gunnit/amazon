@@ -23,7 +23,7 @@ from uuid import UUID
 
 from dateutil.relativedelta import relativedelta
 from sqlalchemy import Text, and_, func, literal_column, select
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.dialects.postgresql import JSONB, array
 
 from app.core.amazon.sp_api_client import MARKETPLACE_MAP
 from app.models.advertising import AdvertisingCampaign, AdvertisingMetrics, AdvertisingMetricsByAsin
@@ -458,23 +458,20 @@ async def fetch_open_anomalies(db, account_ids: list[UUID], asins: Optional[list
 
 
 async def fetch_search_terms(db, account_ids: list[UUID], asins: Optional[list[str]],
-                             per_account: int, start: date, end: date) -> list:
+                             per_account: int, start: date, end: date, *, rivals: set[str] | None = None) -> list:
     """Each account's most searched Brand Analytics terms of its own latest week.
 
     With ``asins``, only terms whose top clicked ASINs include one of them.
     """
     if asins is not None and not asins:
         return []
-    latest = (
-        select(BrandSearchTerm.account_id, func.max(BrandSearchTerm.week_start).label("week"))
-        .where(BrandSearchTerm.account_id.in_(account_ids),
-               BrandSearchTerm.week_start >= start, BrandSearchTerm.week_end <= end)
-        .group_by(BrandSearchTerm.account_id)
-        .subquery()
-    )
+    # Pick the latest week with evidence for the selected portfolio. A later
+    # report on unrelated products must not erase an earlier valid comparison.
+    latest = func.max(BrandSearchTerm.week_start).over(partition_by=BrandSearchTerm.account_id)
     position = func.row_number().over(
-        partition_by=BrandSearchTerm.account_id,
-        order_by=(BrandSearchTerm.search_frequency_rank.asc().nulls_last(), BrandSearchTerm.search_term),
+        partition_by=(BrandSearchTerm.account_id, BrandSearchTerm.week_start),
+        order_by=(BrandSearchTerm.search_frequency_rank.asc().nulls_last(),
+                  BrandSearchTerm.search_term, BrandSearchTerm.department),
     )
     ranked = select(
         BrandSearchTerm.account_id,
@@ -485,9 +482,11 @@ async def fetch_search_terms(db, account_ids: list[UUID], asins: Optional[list[s
         BrandSearchTerm.search_frequency_rank,
         BrandSearchTerm.top_clicked,
         position.label("position"),
-    ).join(
-        latest,
-        and_(BrandSearchTerm.account_id == latest.c.account_id, BrandSearchTerm.week_start == latest.c.week),
+        latest.label("latest"),
+    ).where(
+        BrandSearchTerm.account_id.in_(account_ids),
+        BrandSearchTerm.week_start >= start,
+        BrandSearchTerm.week_end <= end,
     )
     # Rank only terms tied to the selected account's products. Global bestsellers
     # in the same country are not evidence of demand for this brand.
@@ -501,10 +500,12 @@ async def fetch_search_terms(db, account_ids: list[UUID], asins: Optional[list[s
     )
     ranked = ranked.join(own, own.c.account_id == BrandSearchTerm.account_id).where(
         clicked_asins.has_any(own.c.asins))
+    if rivals:
+        ranked = ranked.where(clicked_asins.has_any(array(sorted(rivals), type_=Text)))
     ranked = ranked.subquery()
     query = (
         select(ranked)
-        .where(ranked.c.position <= per_account)
+        .where(ranked.c.week_start == ranked.c.latest, ranked.c.position <= per_account)
         .order_by(ranked.c.account_id, ranked.c.position)
     )
     return (await db.execute(query)).all()
@@ -558,6 +559,8 @@ async def fetch_competitor_history(db, competitor_ids: list[UUID], start: date, 
             CompetitorHistory.competitor_id.in_(competitor_ids),
             CompetitorHistory.date >= start,
             CompetitorHistory.date <= end,
+            CompetitorHistory.price.is_not(None) | CompetitorHistory.bsr.is_not(None)
+            | CompetitorHistory.rating.is_not(None),
         )
         .order_by(CompetitorHistory.date)
     )
@@ -678,10 +681,12 @@ def _shape_competitors(competitors: list, history: list) -> list[dict]:
     shaped = []
     for comp in competitors:
         rows = points.get(comp.id) or []
-        first, last = (rows[0], rows[-1]) if rows else (None, None)
-        price = _float(last.price) if last else _float(comp.current_price)
-        bsr = last.bsr if last else comp.current_bsr
-        rating = _float(last.rating) if last else _float(comp.rating)
+        if not rows:
+            continue
+        first, last = (rows[0] if len(rows) > 1 else None), rows[-1]
+        price = _float(last.price)
+        bsr = last.bsr
+        rating = _float(last.rating)
         shaped.append({
             "asin": comp.asin,
             "title": comp.title,
@@ -855,11 +860,14 @@ async def collect_quarter_data(db, scope: QuarterScope) -> QuarterData:
         db, scope.organization_id, sorted({a["country"] for a in accounts})
     )
     explicit = {value.strip().upper() for value in scope.competitor_asins or [] if value.strip()}
+    if explicit:
+        owned = await fetch_owned_asins(db, account_ids, explicit)
+        if any(explicit.intersection(products) for products in owned.values()):
+            raise ValueError("Competitor ASINs cannot include own products")
     competitor_rows = [c for c in competitor_rows if (c.asin in explicit if explicit else
                                                         (c.marketplace, c.asin) in related)]
     history = await fetch_competitor_history(db, [c.id for c in competitor_rows], start, end)
-    observed = {row.competitor_id for row in history}
-    competitors = _shape_competitors([row for row in competitor_rows if row.id in observed], history)
+    competitors = _shape_competitors(competitor_rows, history)
     if not competitors:
         gaps.append(t(lang, "gap_competitors_empty"))
 

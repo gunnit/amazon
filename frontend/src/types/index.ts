@@ -499,6 +499,7 @@ export interface PerProductPerformanceItem {
 export interface PaginatedProductPerformance {
   ads_coverage?: 'full' | 'partial' | 'none'
   vendor_only?: boolean
+  vendor_po_available?: boolean
   currency: string | null
   items: PerProductPerformanceItem[]
   total: number
@@ -525,6 +526,7 @@ export type ReturnCoverage = 'none' | 'partial' | 'full'
 
 export interface ReturnsSummary {
   total_returns: number | null
+  seller_report_days?: { expected: number; fba: number; mfn: number; both: number } | null
   total_ordered_units: number | null
   coverage?: ReturnCoverage
   missing_marketplaces?: string[]

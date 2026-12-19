@@ -95,6 +95,46 @@ test('common days show their own paid share, organic estimate and spend ratios',
   expect(errors).toEqual([])
 })
 
+test('Vendor attribution above shipped revenue compares the two sources without negative organic sales', async ({ page }) => {
+  const summary = {
+    ...common, ad_sales: metric(950), total_sales: metric(800), organic_sales: metric(null),
+    organic_share_pct: metric(null), ad_share_pct: metric(null), acos: metric(5.26), roas: metric(19),
+  }
+  const errors = await setup(page, true, {
+    granularity: 'monthly', group_by: 'month', ads_coverage: 'full', comparable_days: 16,
+    comparable_to: end, comparable_summary: summary, summary,
+    time_series: [{ date: start, total_sales: 800, ad_sales: 950, organic_sales: null }],
+  })
+  await page.goto('/performance')
+  await expect(page.getByText(/superano i ricavi da spedizioni di 150,00/)).toBeVisible()
+  await expect(page.getByText('Vendite organiche stimate')).toHaveCount(0)
+  await page.getByRole('tab', { name: 'Ads vs Organico' }).click()
+  await expect(page.getByRole('heading', { name: 'Vendite Retail e vendite attribuite alle Ads' })).toBeVisible()
+  await expect(page.getByText(/superano i ricavi da spedizioni di 150,00/)).toBeVisible()
+  await expect(page.getByText('% Organico', { exact: true })).toHaveCount(0)
+  await expect(page.getByText('Vendite organiche', { exact: true })).toHaveCount(0)
+  await expect(page.getByText('ROAS', { exact: true }).locator('..')).toContainText('19,0×')
+  await expect(page.locator('.recharts-legend-item-text')).toHaveText(['Vendite advertising', 'Vendite totali'])
+  expect(errors).toEqual([])
+})
+
+test('a day above Retail stays visible even when the period has a valid split', async ({ page }) => {
+  const errors = await setup(page, false, {
+    granularity: 'daily', group_by: 'day', ads_coverage: 'full', comparable_days: 16,
+    comparable_to: end, comparable_summary: common, summary: common,
+    time_series: [
+      { date: start, total_sales: 50, ad_sales: 70, organic_sales: null },
+      { date: end, total_sales: 750, ad_sales: 130, organic_sales: 620 },
+    ],
+  })
+  await page.goto('/performance?tab=ads-vs-organic')
+  await expect(page.getByText('% Organico', { exact: true }).locator('..')).toContainText('75.0%')
+  await expect(page.locator('.recharts-legend-item-text')).toHaveText(['Vendite advertising', 'Vendite totali'])
+  await expect(page.locator('.recharts-bar-rectangle')).toHaveCount(4)
+  await expect(page.getByText(/superano le vendite Retail di/)).toHaveCount(0)
+  expect(errors).toEqual([])
+})
+
 test('no common dates and mixed currencies withhold unsupported ratios', async ({ page }) => {
   await setup(page, false, { comparable_summary: null, comparable_days: 0 })
   await page.goto('/performance')
@@ -189,10 +229,11 @@ test('missing conversions stay unknown in campaign rows, format totals and ASINs
     total_impressions: 240, total_clicks: 8, recommendations: [], overall_acos: null, overall_roas: null,
   } }))
   await page.route('**/analytics/per-product-performance?*', route => route.fulfill({ json: {
-    currency: 'EUR', total: 3, catalog_total: 3, vendor_only: true, items: [
+    currency: 'EUR', total: 4, catalog_total: 4, vendor_only: true, items: [
       { asin, total_units: 1, total_revenue: 125, ad_spend: null, ad_sales: null, ad_orders: null, acos: 0, roas: 0 },
       { asin: 'B0EXAMPLE2', total_units: 2, total_revenue: 225, ad_spend: 12, ad_sales: 0, ad_orders: 0, acos: null, roas: 0 },
       { asin: 'B0EXAMPLE3', title: 'Filtro', sku: 'MT-42', total_units: 8, total_revenue: 300, ad_spend: 10, ad_sales: 40, ad_orders: 3, acos: 25, roas: 4 },
+      { asin: 'B0EXAMPLE4', title: 'Storico', sku: 'ORD-1', historical_sku: true, total_units: 1, total_revenue: 10, ad_spend: 0, ad_sales: 0, ad_orders: 0, acos: null, roas: null },
     ],
   } }))
   await page.goto('/advertising')
@@ -207,10 +248,43 @@ test('missing conversions stay unknown in campaign rows, format totals and ASINs
   await expect(page.getByRole('row', { name: new RegExp(asin) }).getByRole('cell')).toHaveText(
     [asin, /.+/, '—', '1', '125,00 €', '—', '—', '—', '—', '—'])
   await expect(page.getByRole('row', { name: /B0EXAMPLE2/ })).toContainText('0,00×')
+  await expect(page.getByRole('row', { name: /B0EXAMPLE2/ })).toContainText('Nessuna vendita Ads')
+  await expect(page.getByRole('row', { name: /B0EXAMPLE4/ })).toContainText('Nessuna spesa')
+  await expect(page.getByRole('row', { name: /B0EXAMPLE4/ })).toContainText('Codice storico')
   await expect(page.getByText(/Quando lo SKU manca/)).toBeVisible()
   await expect(page.getByRole('row', { name: /B0EXAMPLE3/ }).getByRole('cell')).toHaveText(
     ['B0EXAMPLE3', 'Filtro', 'MT-42', '8', '300,00 €', '10,00 €', '40,00 €', '3', '25,0%', '4,00×'])
   await expect(page.locator('main')).not.toContainText('NaN')
+  expect(errors).toEqual([])
+})
+
+test('Vendor order identifiers require a click and never replace catalog SKUs', async ({ page }) => {
+  const errors = await setup(page, true)
+  let requests = 0
+  await page.route('**/analytics/per-product-performance?*', route => route.fulfill({ json: {
+    currency: 'EUR', total: 2, vendor_only: true, vendor_po_available: true, items: [
+      { asin, total_units: 1, total_revenue: 125 },
+      { asin: 'B0EXAMPLE2', sku: 'CAT-2', total_units: 1, total_revenue: 90 },
+    ],
+  } }))
+  await page.route('**/analytics/vendor-po-identifiers?*', async route => {
+    expect(new URL(route.request().url()).searchParams.get('account_id')).toBe(id)
+    requests++
+    await route.fulfill({ json: { start_date: start, end_date: end, identifiers: { [asin]: 'PO-1', B0EXAMPLE2: 'PO-2' } } })
+  })
+  await page.goto('/performance?tab=per-product')
+  const lookup = page.getByRole('button', { name: /Controlla gli ordini di acquisto/ })
+  await expect(lookup).toBeVisible()
+  expect(requests).toBe(0)
+  await lookup.click()
+  await expect(page.getByRole('row', { name: new RegExp(asin) })).toContainText('PO-1')
+  await expect(page.getByText('Codice storico da ordine Vendor')).toBeVisible()
+  await expect(page.getByRole('row', { name: /B0EXAMPLE2/ })).toContainText('CAT-2')
+  await expect(lookup).toHaveCount(0)
+  await page.getByRole('tab', { name: 'Ads vs Organico' }).click()
+  await page.getByRole('tab', { name: 'Per ASIN', exact: true }).click()
+  await expect(page.getByText('Codice storico da ordine Vendor')).toBeVisible()
+  expect(requests).toBe(1)
   expect(errors).toEqual([])
 })
 
@@ -242,6 +316,8 @@ async function openHistory(page: Page, role: 'admin' | 'member' = 'admin', maske
     return route.fulfill({ json: [{
       account_id: id, name: 'Test Italia', market: 'IT', kind: 'seller', can_import: true,
       ads_connected: true, missing_sku: 0, spend: 125, spend_days: 10, expected, currency: 'EUR',
+      spend_months: searchParams.has('start') ? [{ start, end, verified: 16, amounts: { sp: 100.25, sb: 24.75, sd: 0 } }]
+        : [{ start: '2024-01-01', end: '2024-01-31', verified: 0, amounts: { sp: 125 } }],
       campaign_periods: searchParams.has('start') ? [] : [
         { start: '2024-02-01', end: '2024-02-29', spend: 10.25, currency: 'EUR', in_range: true,
           daily_overlap: false, campaigns: [{ campaign_id: '111', kind: 'sp', start: '2024-02-03', end: '2024-02-29',
@@ -419,4 +495,27 @@ test('period exports respect campaign privacy', async ({ page }) => {
   await page.locator('summary').filter({ hasText: /10,25/ }).click()
   await expect(page.getByRole('rowheader', { name: /SP · Campagna [A-Z0-9]+/ })).toBeVisible()
   await expect(page.getByText('SP · 111')).toHaveCount(0)
+})
+
+test('observed spend comparison only enables console checks for documented periods', async ({ page }) => {
+  const { errors, actions, account } = await openHistory(page, 'member')
+  await account.click()
+  const compare = page.getByText('Confronta la spesa con Amazon Ads')
+  await compare.click()
+  await expect(page.getByText(/Copertura parziale. I giorni verificati/)).toBeVisible()
+  const benchmark = page.getByLabel('Totale in console Amazon Ads')
+  await expect(benchmark).toHaveCount(0)
+  await page.getByRole('checkbox', { name: /Limita al periodo selezionato/ }).check()
+  await expect(account).toBeVisible()
+  if (!await compare.isVisible()) await account.click()
+  await compare.click()
+  await expect(page.getByRole('row', { name: /16\/16/ })).toContainText('100,25')
+  await benchmark.fill('1.251,18')
+  await expect(page.getByText(/Spesa osservata meno totale in console.*-1\.?126,18/)).toBeVisible()
+  await benchmark.fill('125,00')
+  await expect(page.getByText(/Spesa osservata meno totale in console.*0,00/)).toBeVisible()
+  await benchmark.fill('10,4,0')
+  await expect(page.getByText('Inserisci un importo valido.')).toBeVisible()
+  expect(actions).toEqual([])
+  expect(errors).toEqual([])
 })

@@ -106,11 +106,13 @@ async def audit(db, account, first, last, today=None):
     valid = defaultdict(set)
     pending = defaultdict(set)
     latest_error = {}
-    spend = (await db.execute(select(
-        func.sum(AdvertisingMetrics.cost), func.count(func.distinct(AdvertisingMetrics.date))
+    # Aggregate only campaign rows, never add overlapping ASIN / keyword reports.
+    # Keep every observed format (even a legacy unknown label) in the grand total.
+    spend_rows = (await db.execute(select(
+        AdvertisingMetrics.date, ad_format(Campaign.campaign_type), func.sum(AdvertisingMetrics.cost)
     ).join(Campaign, Campaign.id == AdvertisingMetrics.campaign_id).where(
         Campaign.account_id == account.id, AdvertisingMetrics.date.between(first, last)
-    ))).one()
+    ).group_by(AdvertisingMetrics.date, Campaign.campaign_type))).all()
     currency = _marketplace_currency(account.marketplace_country)
     service = AnalyticsService(db)
     for src in ("retail", "asin"):
@@ -209,8 +211,38 @@ async def audit(db, account, first, last, today=None):
                                  days, valid[src], pending[src] - valid[src], lo, hi)))
     no_sku = await db.scalar(select(func.count()).select_from(Product).where(
         Product.account_id == account.id, Product.is_active.is_(True), catalog_sku().is_(None)))
+    spend, spend_days, spend_months = _spend_summary(spend_rows, days, valid, formats)
     return dict(account_id=account.id, name=account.account_name, market=account.marketplace_country,
                 currency=_marketplace_currency(account.marketplace_country),
-                spend=spend[0], spend_days=spend[1], expected=len(days),
+                spend=spend, spend_days=spend_days, spend_months=spend_months, expected=len(days),
                 kind=account.account_type.value, missing_sku=no_sku,
                 ads_connected=has_ads_grant(account), sync_error=account.sync_error_code, sections=sections)
+
+
+def _spend_summary(rows, days, valid, formats):
+    """Distinguish a confirmed inactive day from a missing campaign report."""
+    months = {}
+    for day in sorted(days):
+        key = day.replace(day=1)
+        bucket = months.setdefault(key, dict(start=day, end=day, verified=0, amounts={}))
+        bucket["end"] = day
+        bucket["verified"] += int(all(day in valid[src] for src in AD_REPORTS if src.endswith("_campaigns")))
+    observed = set()
+    total = None
+    for day, kind, amount in rows:
+        if amount is None:
+            continue
+        key = formats.get(kind, kind)
+        if key not in ("sp", "sb", "sd"):
+            key = "other"
+        observed.add(day)
+        amounts = months[day.replace(day=1)]["amounts"]
+        amounts[key] = amounts.get(key, 0) + amount
+        total = (total or 0) + amount
+    for item in months.values():
+        if item["verified"] == (item["end"] - item["start"]).days + 1:
+            for key in ("sp", "sb", "sd"):
+                item["amounts"].setdefault(key, 0)
+    if total is None and days and sum(m["verified"] for m in months.values()) == len(days):
+        total = 0
+    return total, len(observed), list(months.values())
