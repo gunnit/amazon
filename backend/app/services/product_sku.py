@@ -1,5 +1,6 @@
 """Read-only product identifiers for analytics. Never populate a listing from sales history."""
 import asyncio
+import re
 from datetime import datetime, timedelta, timezone
 from time import monotonic
 
@@ -52,7 +53,10 @@ def historical_skus(account_ids, *, extra_observations=None):
     ]
     if extra_observations is not None:
         sources.append(extra_observations)
-    pairs = union(*sources).subquery()
+    return _unambiguous_skus(union(*sources).subquery())
+
+
+def _unambiguous_skus(pairs):
     # Check uniqueness before filtering placeholders. A contradictory second
     # value must not make the remaining value look trustworthy.
     counts = select(
@@ -77,8 +81,17 @@ def historical_skus(account_ids, *, extra_observations=None):
     ).subquery()
 
 
-async def vendor_po_scope(db, organization_id, account_id):
-    """Require a uniquely assigned, previously probed selling party. No network calls."""
+async def _assigned_elsewhere(db, account, code):
+    return await db.scalar(
+        select(CatalogApiCapability.id)
+        .join(AmazonAccount, AmazonAccount.id == CatalogApiCapability.account_id)
+        .where(AmazonAccount.organization_id == account.organization_id, AmazonAccount.id != account.id,
+               func.upper(func.trim(CatalogApiCapability.vendor_code)) == code.upper()).limit(1)
+    )
+
+
+async def vendor_identifier_scope(db, organization_id, account_id, *, allow_discovery=False):
+    """Validate the local account and marketplace without contacting Amazon."""
     from app.core.amazon.sp_api_client import resolve_marketplace
     from app.core.exceptions import AmazonAPIError
 
@@ -86,15 +99,14 @@ async def vendor_po_scope(db, organization_id, account_id):
         return None
     row = (await db.execute(
         select(AmazonAccount, CatalogApiCapability.vendor_code)
-        .join(CatalogApiCapability, CatalogApiCapability.account_id == AmazonAccount.id)
+        .outerjoin(CatalogApiCapability, CatalogApiCapability.account_id == AmazonAccount.id)
         .where(AmazonAccount.id == account_id, AmazonAccount.organization_id == organization_id,
-               AmazonAccount.account_type == AccountType.VENDOR, AmazonAccount.is_active,
-               CatalogApiCapability.vendor_code.is_not(None))
+               AmazonAccount.account_type == AccountType.VENDOR, AmazonAccount.is_active)
     )).one_or_none()
     if not row:
         return None
     account, code = row
-    if not account.sp_api_refresh_token_encrypted or not code.strip() or code != code.strip():
+    if not account.sp_api_refresh_token_encrypted:
         return None
     try:
         market = resolve_marketplace(account.marketplace_country)
@@ -102,13 +114,115 @@ async def vendor_po_scope(db, organization_id, account_id):
         return None
     if market.marketplace_id != account.marketplace_id:
         return None
-    other = await db.scalar(
-        select(CatalogApiCapability.id)
-        .join(AmazonAccount, AmazonAccount.id == CatalogApiCapability.account_id)
-        .where(AmazonAccount.organization_id == organization_id, AmazonAccount.id != account_id,
-               func.upper(func.trim(CatalogApiCapability.vendor_code)) == code.upper()).limit(1)
+    if code is None:
+        if not allow_discovery:
+            return None
+        history = historical_skus([account.id])
+        if len((await db.execute(select(history.c.asin).limit(2))).all()) < 2:
+            return None
+    elif not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", code) or await _assigned_elsewhere(db, account, code):
+        return None
+    return account, market, code
+
+
+def _po_pairs(orders, code):
+    pairs = set()
+    for order in orders:
+        details = order.get("orderDetails") or {}
+        if (details.get("sellingParty") or {}).get("partyId") != code:
+            continue
+        for item in details.get("items") or []:
+            asin, sku = item.get("amazonProductIdentifier"), item.get("vendorProductIdentifier")
+            if isinstance(asin, str) and asin.strip() and isinstance(sku, str) and sku.strip():
+                pairs.add((asin.strip().upper(), sku.strip()))
+    return pairs
+
+
+def _remote_observations(account_id, pairs):
+    asins, identifiers = zip(*pairs)
+    values = func.unnest(cast(asins, ARRAY(Text)), cast(identifiers, ARRAY(Text))).table_valued(
+        "asin", "sku"
+    ).render_derived()
+    return select(literal(account_id).label("account_id"), values.c.asin, values.c.sku)
+
+
+async def _corroborated_party(db, account, orders):
+    """A missing vendor code can be inferred for this read only, never for writes."""
+    parties = {((order.get("orderDetails") or {}).get("sellingParty") or {}).get("partyId")
+               for order in orders}
+    if len(parties) != 1:
+        return None
+    code = parties.pop()
+    if not isinstance(code, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", code):
+        return None
+    if await _assigned_elsewhere(db, account, code):
+        return None
+    pairs = _po_pairs(orders, code)
+    if len(pairs) < 2:
+        return None
+    # Both sources must be independently unambiguous. An order carrying
+    # several ASINs still needs two distinct, exact local identifier matches.
+    history = historical_skus([account.id])
+    observations = _remote_observations(account.id, pairs).subquery()
+    recent = _unambiguous_skus(observations)
+    matches = (await db.execute(
+        select(history.c.asin).join(
+            recent, (history.c.asin == recent.c.asin) & (history.c.sku == recent.c.sku)
+        ).limit(2)
+    )).all()
+    return code if len(matches) == 2 else None
+
+
+async def vendor_listing_identifiers(db, organization, account_id, asins):
+    """Return only current marketplace SKUs, keeping historical PO codes separate."""
+    from app.core.amazon.credentials import resolve_credentials
+    from app.core.amazon.sp_api_client import SPAPIClient
+
+    deadline = monotonic() + 16
+    scope = await vendor_identifier_scope(db, organization.id, account_id, allow_discovery=True)
+    if scope is None:
+        return None
+    account, market, code = scope
+    selected = (await db.scalars(
+        select(Product.asin).where(Product.account_id == account.id, Product.asin.in_(asins),
+                                   catalog_sku().is_(None)).order_by(Product.asin)
+    )).all()
+    if not selected:
+        return {}
+    client = SPAPIClient(resolve_credentials(account, organization), market, account_type="vendor")
+    if code is None:
+        end = datetime.now(timezone.utc).date()
+        orders = await asyncio.to_thread(
+            client.get_vendor_purchase_orders, end - timedelta(days=59), end,
+            deadline=deadline, max_pages=24,
+        )
+        code = await _corroborated_party(db, account, orders)
+        if code is None:
+            return None
+    items = await asyncio.to_thread(
+        client.search_listings_by_asins, code, selected, deadline=deadline, max_pages=20,
     )
-    return None if other else (account, market, code)
+    pairs = set()
+    for item in items:
+        sku = item.get("sku")
+        if not isinstance(sku, str) or not sku.strip():
+            continue
+        for summary in item.get("summaries") or []:
+            asin = summary.get("asin")
+            if (summary.get("marketplaceId") == account.marketplace_id
+                    and isinstance(asin, str) and asin.strip()):
+                pairs.add((asin.strip().upper(), sku.strip()))
+    if not pairs:
+        return {}
+    # Check collisions across all returned ASINs before restricting the result.
+    # Historical order identifiers have a separate namespace from listing SKUs.
+    listings = _remote_observations(account.id, pairs)
+    existing = select(Product.account_id, Product.asin, catalog_sku().label("sku")).where(
+        Product.account_id == account.id, catalog_sku().is_not(None)
+    )
+    safe = _unambiguous_skus(union(listings, existing).subquery())
+    rows = (await db.execute(select(safe.c.asin, safe.c.sku).where(safe.c.asin.in_(selected)))).all()
+    return {asin: sku for asin, sku in rows if (asin, sku) in pairs}
 
 
 async def vendor_po_identifiers(db, organization, scope):
@@ -125,27 +239,13 @@ async def vendor_po_identifiers(db, organization, scope):
         asyncio.to_thread(client.get_vendor_purchase_orders, start, end, deadline=deadline),
         deadline - monotonic(),
     )
-    pairs = set()
-    for order in orders:
-        details = order.get("orderDetails") or {}
-        if (details.get("sellingParty") or {}).get("partyId") != code:
-            continue
-        for item in details.get("items") or []:
-            asin, sku = item.get("amazonProductIdentifier"), item.get("vendorProductIdentifier")
-            if isinstance(asin, str) and asin.strip() and isinstance(sku, str) and sku.strip():
-                pairs.add((asin.strip().upper(), sku.strip()))
+    pairs = _po_pairs(orders, code)
     result = {"start_date": start, "end_date": end, "identifiers": {}}
     if not pairs:
         return result
     # Include even out-of-catalog ASINs in the uniqueness test. A shared
     # identifier does not become safe just because one product is missing.
-    asins, identifiers = zip(*pairs)
-    po = func.unnest(cast(asins, ARRAY(Text)), cast(identifiers, ARRAY(Text))).table_valued(
-        "asin", "sku"
-    ).render_derived()
-    history = historical_skus(
-        [account.id], extra_observations=select(literal(account.id), po.c.asin, po.c.sku)
-    )
+    history = historical_skus([account.id], extra_observations=_remote_observations(account.id, pairs))
     rows = (await db.execute(
         select(history.c.asin, history.c.sku).join(
             Product, (Product.account_id == history.c.account_id) & (Product.asin == history.c.asin)

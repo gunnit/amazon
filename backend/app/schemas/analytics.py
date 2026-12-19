@@ -1,9 +1,11 @@
 """Analytics and dashboard schemas."""
 from datetime import date, datetime
-from typing import Optional, List, Dict, Any, Literal
+from typing import Annotated, Optional, List, Dict, Any, Literal
 from decimal import Decimal
 from uuid import UUID
 from pydantic import BaseModel, Field
+
+from app.schemas.catalog import ASIN_PATTERN
 
 
 class MetricValue(BaseModel):
@@ -277,6 +279,15 @@ class TopPerformers(BaseModel):
     by_growth: List[ProductPerformance]
 
 
+class VendorListingSelection(BaseModel, extra="forbid"):
+    account_id: UUID
+    asins: list[Annotated[str, Field(pattern=ASIN_PATTERN)]] = Field(min_length=1, max_length=200)
+
+
+class VendorListingIdentifiers(BaseModel):
+    identifiers: dict[str, str]
+
+
 class PaginatedProductPerformance(BaseModel):
     """Paginated product performance for the full catalog table."""
     currency: str | None = None
@@ -288,6 +299,7 @@ class PaginatedProductPerformance(BaseModel):
     catalog_total: int = 0
     vendor_only: bool = False
     vendor_po_available: bool = False
+    vendor_listings_available: bool = False
     reported_seller_days: int = 0
     expected_seller_days: int = 0
     last_seller_report_date: Optional[date] = None

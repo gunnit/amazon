@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { QueryError } from '@/components/QueryError'
 import { useNavigate } from 'react-router-dom'
-import { useQuery } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { ArrowDown, ArrowUp, ChevronLeft, ChevronRight, Loader2, Search } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
@@ -35,6 +35,18 @@ interface Props {
 }
 
 const PAGE_SIZES = [25, 50, 100, 200]
+
+// Each Amazon request covers one page. Hide any collisions discovered when
+// subsequent pages are checked, retaining the raw observations in the cache.
+function uniqueListingCodes(codes: Record<string, string | null>) {
+  const counts = new Map<string, number>()
+  for (const code of Object.values(codes)) {
+    if (code) counts.set(code.toUpperCase(), (counts.get(code.toUpperCase()) ?? 0) + 1)
+  }
+  return Object.fromEntries(Object.entries(codes).map(([asin, code]) =>
+    [asin, code && counts.get(code.toUpperCase()) === 1 ? code : null] as const
+  ))
+}
 
 export function PerProductPerformanceTable({ dateRange, accountIds, enabled }: Props) {
   const { t } = useTranslation()
@@ -71,6 +83,31 @@ export function PerProductPerformanceTable({ dateRange, accountIds, enabled }: P
     enabled,
   })
 
+  const items = query.data?.items ?? []
+  const listingsEligible = accountIds.length === 1 && query.data?.vendor_listings_available
+  const candidates = items.filter(item => !item.sku || item.historical_sku).map(item => item.asin)
+  // Keep results across pages and searches in the same account. This disabled
+  // query only runs on a click, never during automatic dashboard refreshes.
+  const client = useQueryClient()
+  const listingKey = ['vendor-listing-identifiers', accountIds[0]]
+  const listings = useQuery({
+    queryKey: listingKey,
+    select: uniqueListingCodes,
+    queryFn: async () => {
+      const previous = client.getQueryData<Record<string, string | null>>(listingKey) ?? {}
+      const asins = candidates.filter(asin => !(asin in previous))
+      if (!asins.length) return previous
+      const { identifiers } = await analyticsApi.getVendorListingIdentifiers(accountIds[0], asins)
+      const result = { ...previous }
+      for (const asin of asins) result[asin] = identifiers[asin] ?? null
+      return result
+    },
+    enabled: false,
+    retry: false,
+  })
+  const listingCodes = listingsEligible ? listings.data ?? {} : {}
+  const pendingListings = candidates.some(asin => !(asin in listingCodes))
+  const missingSku = items.some(item => !item.sku && !listingCodes[item.asin])
   const poEligible = accountIds.length === 1 && query.data?.vendor_po_available
   const po = useQuery({
     queryKey: ['vendor-po-identifiers', accountIds[0]],
@@ -82,8 +119,9 @@ export function PerProductPerformanceTable({ dateRange, accountIds, enabled }: P
   const poData = poEligible ? po.data : undefined
   const applySearch = () => {
     const term = searchInput.trim()
-    const match = Object.entries(poData?.identifiers ?? {}).find(([, sku]) => sku.toUpperCase() === term.toUpperCase())
-    setSearch(match?.[0] ?? term)
+    const live = Object.entries(listingCodes).filter(([, sku]) => sku?.toUpperCase() === term.toUpperCase())
+    const historical = Object.entries(poData?.identifiers ?? {}).find(([, sku]) => sku.toUpperCase() === term.toUpperCase())
+    setSearch(live.length === 1 ? live[0][0] : historical?.[0] ?? term)
     setOffset(0)
   }
   const currency = query.data?.currency
@@ -91,7 +129,6 @@ export function PerProductPerformanceTable({ dateRange, accountIds, enabled }: P
     value != null && currency ? formatCurrency(Number(value), currency) : '—'
   const total = query.data?.total ?? 0
   const catalogTotal = query.data?.catalog_total ?? 0
-  const items = query.data?.items ?? []
   const showEstimates = Boolean(query.data?.exact_seller_accounts || query.data?.reported_seller_days)
   const showOrders = items.some((item) => item.total_orders != null)
   const showBsr = items.some((item) => item.current_bsr != null)
@@ -137,9 +174,24 @@ export function PerProductPerformanceTable({ dateRange, accountIds, enabled }: P
         </details>
         <SellerReportCoverage data={query.data} />
         {query.data?.ads_coverage === 'partial' && <p className="text-sm text-muted-foreground">{t('analytics.adsCoverage.partial')}</p>}
-        {query.data?.vendor_only && items.some(item => !item.sku) &&
+        {listingsEligible && candidates.length > 0 && (pendingListings ? (
+          <div className="flex flex-wrap items-center gap-2">
+            <Button size="sm" variant="outline" disabled={listings.isFetching} onClick={() => void listings.refetch({ cancelRefetch: false })}>
+              {listings.isFetching && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
+              {t('analytics.perProduct.checkListings')}
+            </Button>
+            {listings.isError && <span role="alert" className="text-xs">{t('analytics.perProduct.listingError')}</span>}
+          </div>
+        ) : (
+          <p role="status" className="text-xs text-muted-foreground">
+            {t('analytics.perProduct.listingResult', {
+              count: candidates.filter(asin => listingCodes[asin]).length, total: candidates.length,
+            })}
+          </p>
+        ))}
+        {query.data?.vendor_only && missingSku && (!listingsEligible || !pendingListings || listings.isError) &&
           <p className="text-xs text-muted-foreground">{t('analytics.perProduct.vendorSku')}</p>}
-        {poEligible && !poData && items.some(item => !item.sku) && (
+        {poEligible && !poData && missingSku && (!listingsEligible || !pendingListings || listings.isError) && (
           <div className="flex flex-wrap items-center gap-2">
             <Button size="sm" variant="outline" disabled={po.isFetching} onClick={() => void po.refetch({ cancelRefetch: false })}>
               {po.isFetching && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
@@ -305,11 +357,14 @@ export function PerProductPerformanceTable({ dateRange, accountIds, enabled }: P
                     )}
                   </TableCell>
                   <TableCell className="font-mono text-xs">
-                    {item.sku ?? poData?.identifiers[item.asin] ?? '—'}
-                    {!item.sku && poData?.identifiers[item.asin] && (
+                    {item.sku && !item.historical_sku ? item.sku : listingCodes[item.asin] ?? item.sku ?? poData?.identifiers[item.asin] ?? '—'}
+                    {(!item.sku || item.historical_sku) && listingCodes[item.asin] && (
+                      <span className="block font-sans text-muted-foreground">{t('analytics.perProduct.listingSource')}</span>
+                    )}
+                    {!item.sku && !listingCodes[item.asin] && poData?.identifiers[item.asin] && (
                       <span className="block font-sans text-muted-foreground">{t('analytics.perProduct.poSource')}</span>
                     )}
-                    {item.historical_sku && <span className="block font-sans text-muted-foreground">{t('analytics.perProduct.historicalSku')}</span>}
+                    {item.historical_sku && !listingCodes[item.asin] && <span className="block font-sans text-muted-foreground">{t('analytics.perProduct.historicalSku')}</span>}
                   </TableCell>
                   <TableCell className="text-right tabular-nums">
                     {item.total_units.toLocaleString()}

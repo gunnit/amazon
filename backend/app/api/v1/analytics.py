@@ -30,6 +30,7 @@ from app.schemas.analytics import (
     DashboardKPIs, MetricValue, TrendData, TrendDataPoint,
     ComparisonDailyPoint, ComparisonMetric, ComparisonPeriod, ComparisonResponse,
     PaginatedProductPerformance, ProductPerformance, TopPerformers,
+    VendorListingIdentifiers, VendorListingSelection,
     AdvertisingInsights, AdvertisingRecommendation, CampaignDetail, HourlyOrdersData, ProductTrendsResponse,
     CampaignDay, CampaignKeywordSelection, CampaignProductSelection,
     ProductTrendInsightsResponse,
@@ -1181,15 +1182,36 @@ _PER_PRODUCT_SORT_COLUMNS = {
 }
 
 
+@router.post("/vendor-listing-identifiers", response_model=VendorListingIdentifiers)
+async def get_vendor_listing_identifiers(
+    current_user: CurrentUser, organization: CurrentOrganization, db: DbSession, selection: VendorListingSelection,
+):
+    """Read current marketplace listing SKUs for the selected Vendor ASINs, without importing them."""
+    import asyncio
+    from app.services.product_sku import vendor_listing_identifiers
+
+    await _validate_account_ids(db, organization.id, [selection.account_id])
+    try:
+        identifiers = await asyncio.wait_for(
+            vendor_listing_identifiers(db, organization, selection.account_id, selection.asins), 16
+        )
+    except Exception as exc:
+        logger.warning("Vendor listing lookup unavailable for %s (%s)", selection.account_id, type(exc).__name__)
+        raise HTTPException(status_code=503, detail="Vendor listings unavailable") from exc
+    if identifiers is None:
+        raise HTTPException(status_code=409, detail="Verified Vendor scope required")
+    return {"identifiers": identifiers}
+
+
 @router.get("/vendor-po-identifiers")
 async def get_vendor_po_identifiers(
     current_user: CurrentUser, organization: CurrentOrganization, db: DbSession, account_id: UUID,
 ):
     """On-demand historical Vendor order identifiers for one verified account."""
-    from app.services.product_sku import vendor_po_identifiers, vendor_po_scope
+    from app.services.product_sku import vendor_identifier_scope, vendor_po_identifiers
 
     await _validate_account_ids(db, organization.id, [account_id])
-    scope = await vendor_po_scope(db, organization.id, account_id)
+    scope = await vendor_identifier_scope(db, organization.id, account_id)
     if scope is None:
         raise HTTPException(status_code=409, detail="Verified Vendor scope required")
     try:
@@ -1228,7 +1250,7 @@ async def get_per_product_performance(
 async def _product_performance_page(db, organization_id, start_date, end_date, account_ids,
                                     offset, limit, sort_by, sort_dir, search, asin):
     from app.models.amazon_account import AccountType
-    from app.services.product_sku import catalog_sku, historical_skus, vendor_po_scope
+    from app.services.product_sku import catalog_sku, historical_skus, vendor_identifier_scope
     from app.services.catalog_service import _CURRENCY_BY_MARKETPLACE
     from app.services.seller_product_reports import current_seller_day, exact_seller_periods, seller_period_products
 
@@ -1553,13 +1575,14 @@ async def _product_performance_page(db, organization_id, start_date, end_date, a
         )
         for row in rows
     ]
+    vendor_scope = None
+    if account_ids and len(account_ids) == 1 and not seller_count:
+        vendor_scope = await vendor_identifier_scope(db, organization_id, account_ids[0], allow_discovery=True)
     return PaginatedProductPerformance(
         currency=currency, items=items, total=total, offset=offset, limit=limit, catalog_total=catalog_total,
         vendor_only=bool(accounts) and not seller_count,
-        vendor_po_available=bool(
-            account_ids and len(account_ids) == 1 and not seller_count
-            and await vendor_po_scope(db, organization_id, account_ids[0])
-        ),
+        vendor_po_available=bool(vendor_scope and vendor_scope[2]),
+        vendor_listings_available=vendor_scope is not None,
         ads_coverage=coverage,
         reported_seller_days=reported_days, last_seller_report_date=last_report_date,
         expected_seller_days=(seller_count - exact_count) * requested_days,
