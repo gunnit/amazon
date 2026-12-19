@@ -713,6 +713,15 @@ export const analyticsApi = {
     return response.data
   },
 
+  getVendorPoIdentifiers: async (account_id: string): Promise<{
+    identifiers: Record<string, string>
+    start_date: string
+    end_date: string
+  }> => {
+    const response = await api.get('/analytics/vendor-po-identifiers', { params: { account_id } })
+    return response.data
+  },
+
   getPerProductPerformance: async (params: {
     start_date: string
     end_date: string

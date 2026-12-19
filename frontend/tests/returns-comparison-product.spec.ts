@@ -105,7 +105,7 @@ test('single-ASIN returns describe a partial subtotal with an unknown historical
   await expect(page.getByText(/Il subtotale comprende solo i resi documentati/)).toBeVisible()
   await expect(page.getByText(/Fonti dei resi registrati.*vista storica non verificata/)).toBeVisible()
   await expect(page.getByText('Dati sui resi mancanti per FR.')).toBeVisible()
-  await expect(page.getByText('Tasso di reso', { exact: true }).locator('..')).not.toContainText('%')
+  await expect(page.getByText('Tasso di reso', { exact: true })).toHaveCount(0)
 })
 
 test('single-ASIN returns leave the count unavailable when there is no source evidence', async ({ page }) => {

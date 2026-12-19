@@ -79,6 +79,7 @@ import ProductTrendSparkline from '@/components/analytics/ProductTrendSparkline'
 import TrendInsightsCard from '@/components/analytics/TrendInsightsCard'
 import { PerProductPerformanceTable } from '@/components/analytics/PerProductPerformanceTable'
 import { ComparableSales } from '@/components/analytics/ComparableSales'
+import { salesComparison } from '@/lib/adMetrics'
 import { HistoryCoverage } from '@/components/analytics/HistoryCoverage'
 import { knownReturnDetail, returnDetails } from '@/lib/returnDetails'
 import { ReturnsCoverageNote } from '@/components/analytics/ReturnsCoverageNote'
@@ -1578,12 +1579,12 @@ function ResiTab({ active, dateRange, accountIds }: TabProps) {
               ? t('comparison.valueNotAvailable') : formatNumber(returnsAnalytics.summary.total_returns)}
           </p>
         </div>
-        <div className="rounded-lg border p-4">
+        {returnsAnalytics?.summary.return_rate != null && <div className="rounded-lg border p-4">
           <p className="text-sm text-muted-foreground">{t('analytics.returns.overallRate')}</p>
           <p className="mt-2 text-2xl font-bold">
-            {formatOptionalPercent(returnsAnalytics?.summary.return_rate)}
+            {formatOptionalPercent(returnsAnalytics.summary.return_rate)}
           </p>
-        </div>
+        </div>}
         {topReason && <div className="rounded-lg border p-4">
           <p className="text-sm text-muted-foreground">{t('analytics.returns.topReason')}</p>
           <p className="mt-2 text-2xl font-bold">{topReason}</p>
@@ -1731,7 +1732,7 @@ function ResiTab({ active, dateRange, accountIds }: TabProps) {
                     dataKey="returned_units"
                     stroke={CHART_PRIMARY}
                     strokeWidth={2.5}
-                    dot={false}
+                    dot={returnTrendChartData.length === 1}
                     activeDot={{ r: 4 }}
                   />
                 </LineChart>
@@ -1851,8 +1852,7 @@ function AdsVsOrganicTab({
   const ads = adsVsOrganicData?.ads_coverage
   const hasRetailReports = retail === 'full' || retail === 'partial'
   const hasAdsReports = ads === 'full' || ads === 'partial'
-  const fullCoverage = adsVsOrganicData?.granularity !== 'mixed' && retail === 'full' && ads === 'full' && !!currency && (adsVsOrganicData?.currencies?.length ?? 0) <= 1
-  const hasAdsSplit = fullCoverage && adsVsOrganicData?.summary.organic_sales.value != null
+  const { full: fullCoverage, excess, split: hasAdsSplit, separate } = salesComparison(adsVsOrganicData)
   const hasAdsShare = hasAdsSplit && (adsVsOrganicData?.summary.total_sales.value ?? 0) > 0
   const periodLabel = t('analytics.vsPreviousPeriod')
   const adsComparisonLabel = ads === 'full' && adsVsOrganicData?.previous_ads_coverage === 'full' ? periodLabel : undefined
@@ -1870,13 +1870,13 @@ function AdsVsOrganicTab({
   const visibleCampaigns = campaignTotals.slice(campaignOffset, campaignOffset + CAMPAIGN_PAGE_SIZE)
 
   const adsEffectiveGroupBy = adsVsOrganicData?.group_by ?? analyticsGroupBy
-  const adsChartData = hasAdsSplit ? (adsVsOrganicData?.time_series || []).flatMap(point => {
-    if (point.total_sales == null || point.ad_sales == null || point.organic_sales == null) return []
+  const adsChartData = hasAdsSplit || separate ? (adsVsOrganicData?.time_series || []).flatMap(point => {
+    if (point.total_sales == null || point.ad_sales == null || (!separate && point.organic_sales == null)) return []
     return [{
       ...point,
       total_sales: point.total_sales,
       displayDate: formatTimeBucketLabel(point.date, adsEffectiveGroupBy, language),
-      chartTotal: point.ad_sales + point.organic_sales,
+      chartTotal: separate ? point.ad_sales : point.ad_sales + (point.organic_sales ?? 0),
     }]
   }) : []
   const adsChartAxisMax = getChartAxisMax(
@@ -1923,7 +1923,7 @@ function AdsVsOrganicTab({
       )}
       {adsVsOrganicData && <ComparableSales data={adsVsOrganicData} compact
         requestedDays={1 + Math.round((Date.parse(dateRange.end) - Date.parse(dateRange.start)) / 86400000)} />}
-      {adsVsOrganicData && !hasAdsSplit && (
+      {adsVsOrganicData && !hasAdsSplit && !excess && (
         <Alert>
           <AlertDescription>
             <p>{t(adsVsOrganicData.granularity === 'mixed' ? 'analytics.commonDays.mixed'
@@ -1968,24 +1968,26 @@ function AdsVsOrganicTab({
           comparisonLabel={adsComparisonLabel}
           partial={ads === 'partial'}
         />
-        <AdsVsOrganicKpiCard
-          label={t('analytics.organicSales')}
-          metric={hasAdsSplit ? adsVsOrganicData?.summary.organic_sales : undefined}
-          formatter={formatSalesAmount}
-          comparisonLabel={splitComparisonLabel}
-        />
-        <AdsVsOrganicKpiCard
-          label={t('analytics.shareFromAds')}
-          metric={hasAdsShare ? adsVsOrganicData?.summary.ad_share_pct : undefined}
-          formatter={formatPercentValue}
-          comparisonLabel={shareComparisonLabel}
-        />
-        <AdsVsOrganicKpiCard
-          label={t('analytics.shareOrganic')}
-          metric={hasAdsShare ? adsVsOrganicData?.summary.organic_share_pct : undefined}
-          formatter={formatPercentValue}
-          comparisonLabel={shareComparisonLabel}
-        />
+        {!excess && <>
+          <AdsVsOrganicKpiCard
+            label={t('analytics.organicSales')}
+            metric={hasAdsSplit ? adsVsOrganicData?.summary.organic_sales : undefined}
+            formatter={formatSalesAmount}
+            comparisonLabel={splitComparisonLabel}
+          />
+          <AdsVsOrganicKpiCard
+            label={t('analytics.shareFromAds')}
+            metric={hasAdsShare ? adsVsOrganicData?.summary.ad_share_pct : undefined}
+            formatter={formatPercentValue}
+            comparisonLabel={shareComparisonLabel}
+          />
+          <AdsVsOrganicKpiCard
+            label={t('analytics.shareOrganic')}
+            metric={hasAdsShare ? adsVsOrganicData?.summary.organic_share_pct : undefined}
+            formatter={formatPercentValue}
+            comparisonLabel={shareComparisonLabel}
+          />
+        </>}
       </div>
 
       {hasAdsReports && selectedAsin !== ALL_ASINS_VALUE && (
@@ -2001,14 +2003,14 @@ function AdsVsOrganicTab({
         </div>
       )}
 
-      {hasAdsSplit && <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
+      {(hasAdsSplit || separate) && <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
         <Card className={selectedAsin === ALL_ASINS_VALUE ? 'lg:col-span-2' : 'lg:col-span-3'}>
           <CardHeader>
-            <CardTitle>{t('analytics.adsVsOrganic')}</CardTitle>
+            <CardTitle>{t(separate ? 'analytics.commonDays.sources' : 'analytics.adsVsOrganic')}</CardTitle>
             <CardDescription>
               {selectedAsin !== ALL_ASINS_VALUE
                 ? `${selectedAsinTitle || selectedAsin} (${selectedAsin})`
-                : t('analytics.adsVsOrganicDesc')}
+                : t(separate ? 'analytics.commonDays.sourcesDesc' : 'analytics.adsVsOrganicDesc')}
             </CardDescription>
           </CardHeader>
           <CardContent>
@@ -2044,15 +2046,15 @@ function AdsVsOrganicTab({
                     <Bar
                       dataKey="ad_sales"
                       name={t('analytics.advertisingSales')}
-                      stackId="sales"
+                      stackId={separate ? undefined : 'sales'}
                       fill={CHART_SERIES[2]}
                       radius={[0, 0, 0, 0]}
                       maxBarSize={42}
                     />
                     <Bar
-                      dataKey="organic_sales"
-                      name={t('analytics.organicSales')}
-                      stackId="sales"
+                      dataKey={separate ? 'total_sales' : 'organic_sales'}
+                      name={t(separate ? 'analytics.totalSales' : 'analytics.organicSales')}
+                      stackId={separate ? undefined : 'sales'}
                       fill={CHART_SERIES[1]}
                       radius={[4, 4, 0, 0]}
                       maxBarSize={42}

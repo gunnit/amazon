@@ -105,6 +105,7 @@ class SellerReturnReports:
             raise AmazonAPIError("Seller returns queue unavailable", error_code="RETURNS_QUEUE_UNAVAILABLE") from None
 
     def find(self, source, start, end, *, prior=False):
+        failed = None
         for report in self.recent:
             interval = _window(report, self.market, source)
             if not interval:
@@ -118,9 +119,16 @@ class SellerReturnReports:
             elif lower <= start and end <= upper:
                 # Resume a wider pending request too. A cancelled wider request
                 # must not suppress a narrower retry.
+                if report.get("processingStatus") in {"CANCELLED", "FATAL"}:
+                    # A failed duplicate can be newer than a valid document
+                    # for the same window. Only fall back to the failure when
+                    # there is no matching result or request left to resume.
+                    if interval == (start, end) and failed is None:
+                        failed = (report, interval)
+                    continue
                 if interval == (start, end) or report.get("processingStatus") in PENDING | {"DONE"}:
                     return report, interval
-        return None, None
+        return failed or (None, None)
 
     def fetch(self, source: str, start: date, end: date, daily: bool):
         state, window = self.find(source, start, end)

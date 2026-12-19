@@ -29,6 +29,33 @@ class Observation:
     units: int | None = None
 
 
+@dataclass(frozen=True)
+class SearchComparison:
+    term: str
+    department: str
+    start: date
+    end: date
+    own: str
+    rival: str
+    own_clicks: Decimal
+    rival_clicks: Decimal
+    own_conversions: Decimal | None
+    rival_conversions: Decimal | None
+
+
+@dataclass(frozen=True)
+class MarketSnapshot:
+    day: date
+    reference: str
+    price: Decimal | None
+    bsr: int | None
+    department: str
+    rating: Decimal | None
+    reviews: int | None
+    modeled: frozenset[str]
+    reference_price: Decimal | None = None
+
+
 @dataclass
 class Item:
     asin: str
@@ -52,6 +79,8 @@ class Review:
     rivals: dict[str, Item] = field(default_factory=dict)
     account: str = ""
     receipts: set[date] = field(default_factory=set)
+    comparisons: list[SearchComparison] = field(default_factory=list)
+    snapshots: dict[str, MarketSnapshot] = field(default_factory=dict)
 
     def full(self, month: date) -> bool:
         return month in self.receipts or self.coverage.get(month, 0) == calendar.monthrange(month.year, month.month)[1]
@@ -175,6 +204,85 @@ async def _portfolio(db, scope, review, wanted):
         item.sales[row.period] = Observation(row.period, row.revenue, int(row.units))
 
 
+def _bounded(value, minimum, maximum):
+    try:
+        number = Decimal(str(value))
+    except InvalidOperation:
+        return None
+    return number if number.is_finite() and minimum <= number <= maximum else None
+
+
+def _share(value):
+    return _bounded(value, 0, 1)
+
+
+def _same_currency(hit, currency):
+    return all(hit.get(k, currency) == currency for k in ("currency", "currency_code"))
+
+
+def _price(hit, currency):
+    if hit.get("price_unreliable") or not _same_currency(hit, currency):
+        return None
+    return _bounded(hit.get("price"), Decimal("0.01"), 10**9)
+
+
+def _snapshot(hit, reference, day, currency, own=None):
+    """A point-in-time listing from the saved research report, never a monthly average."""
+    price = _price(hit, currency)
+    rating = _bounded(hit.get("rating"), 1, 5)
+    department = _label(hit.get("bsr_category"))
+    rank = _bounded(hit.get("bsr"), 1, 10**10) if department else None
+    reviews = _bounded(hit.get("review_count"), 0, 10**10)
+    rank = int(rank) if rank is not None and int(rank) == rank else None
+    reviews = int(reviews) if reviews is not None and int(reviews) == reviews else None
+    if price is None and rating is None and rank is None and reviews is None:
+        return None
+    modeled = hit.get("helium10_fields")
+    fields = frozenset(k for k in ("price", "rating", "review_count", "bsr")
+                       if isinstance(modeled, list) and k in modeled)
+    # Only use a reference price from the same report, tied to the selected
+    # ASIN. A third-party estimate cannot stand in for our own listing price.
+    reference_price = None
+    if (price is not None and isinstance(own, dict) and own.get("asin") == reference
+            and isinstance(own.get("helium10_fields", []), list)
+            and "price" not in own.get("helium10_fields", [])):
+        reference_price = _price(own, currency)
+    return MarketSnapshot(day, reference, price, rank, department, rating, reviews, fields, reference_price)
+
+
+def _compare_search(review, term, blocked, requested):
+    """Compare listings on the same query and week. Never infer a market share."""
+    if not isinstance(term.top_clicked, list):
+        return
+    selected, others = {}, {}
+    for hit in term.top_clicked:
+        if not isinstance(hit, dict):
+            continue
+        asin = _label(hit.get("asin")).upper()
+        if not re.fullmatch("[A-Z0-9]{10}", asin):
+            continue
+        if asin in review.products:
+            selected[asin] = hit
+        elif asin not in blocked and (not requested or asin in requested):
+            others[asin] = hit
+    if not selected:
+        return
+    for rival, hit in others.items():
+        review.rivals.setdefault(rival, Item(rival, title=_label(hit.get("product_title"))))
+        their_clicks = _share(hit.get("click_share"))
+        if their_clicks is None:
+            continue
+        for own, product in selected.items():
+            our_clicks = _share(product.get("click_share"))
+            if our_clicks is None:
+                continue
+            review.comparisons.append(SearchComparison(
+                _label(term.search_term), _label(term.department), term.week_start, term.week_end,
+                own, rival, our_clicks, their_clicks, _share(product.get("conversion_share")),
+                _share(hit.get("conversion_share")),
+            ))
+
+
 async def _competition(db, scope, review, requested):
     account = scope.account_ids[0]
     start, end = scope.start_date, scope.end_date
@@ -187,19 +295,16 @@ async def _competition(db, scope, review, requested):
     for asin in sorted(requested):
         review.rivals[asin] = Item(asin)
     own = list(review.products)
-    if own and not requested:
-        for term in await fetch_search_terms(db, [account], own, 20, start, end):
-            for hit in term.top_clicked or []:
-                asin = _label(hit.get("asin")) if isinstance(hit, dict) else ""
-                if asin not in blocked and re.fullmatch("[A-Z0-9]{10}", asin):
-                    review.rivals.setdefault(asin, Item(asin, title=_label(hit.get("product_title"))))
+    if own:
+        for term in await fetch_search_terms(db, [account], own, 20, start, end, rivals=requested):
+            _compare_search(review, term, blocked, requested)
 
     # Market research snapshots belong to one account and one reference ASIN.
     # Refreshes merge old and new fields with no individual timestamps. Neither
     # those nor annual MT360 estimates can be assigned to a calendar month.
     if own:
         model = MarketResearchReport
-        research = select(model.completed_at, model.competitor_data).where(
+        research = select(model.completed_at, model.source_asin, model.product_snapshot, model.competitor_data).where(
             model.organization_id == scope.organization_id, model.account_id == account,
             model.marketplace == review.country, model.source_asin.in_(own),
             model.status == "completed", model.last_refreshed_at.is_(None),
@@ -212,7 +317,7 @@ async def _competition(db, scope, review, requested):
                 day = row.completed_at.astimezone(timezone.utc).date()
                 month = day.replace(day=1)
                 for hit in row.competitor_data or []:
-                    if not isinstance(hit, dict):
+                    if not isinstance(hit, dict) or hit.get("marketplace", review.country) != review.country:
                         continue
                     asin = _label(hit.get("asin")).upper()
                     if (not re.fullmatch("[A-Z0-9]{10}", asin) or asin in blocked
@@ -224,7 +329,13 @@ async def _competition(db, scope, review, requested):
                     item.brand = item.brand or _label(hit.get("brand"))
                     item.category = item.category or _label(hit.get("category"))
                     item.title = item.title or _label(hit.get("title"))
-                    amount = _number(hit, "estimated_revenue")
+                    # Rows are newest first. Never combine fields from different
+                    # dates into a single observation or use today's listing.
+                    if asin not in review.snapshots:
+                        point = _snapshot(hit, row.source_asin, day, review.currency, row.product_snapshot)
+                        if point is not None:
+                            review.snapshots[asin] = point
+                    amount = _number(hit, "estimated_revenue") if _same_currency(hit, review.currency) else None
                     units = _number(hit, "estimated_monthly_sales")
                     if amount is not None or units is not None:
                         item.sales.setdefault(month, Observation(day, amount, units))

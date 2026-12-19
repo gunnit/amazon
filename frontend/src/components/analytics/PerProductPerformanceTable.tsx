@@ -23,7 +23,8 @@ import {
 } from '@/components/ui/table'
 import { analyticsApi } from '@/services/api'
 import { SellerReportCoverage } from './SellerReportCoverage'
-import { formatCurrency, formatDecimal } from '@/lib/utils'
+import { formatCurrency } from '@/lib/utils'
+import { productAdRatio } from '@/lib/adMetrics'
 import { useTranslation } from '@/i18n'
 import type { PerProductSortKey } from '@/types'
 
@@ -70,6 +71,21 @@ export function PerProductPerformanceTable({ dateRange, accountIds, enabled }: P
     enabled,
   })
 
+  const poEligible = accountIds.length === 1 && query.data?.vendor_po_available
+  const po = useQuery({
+    queryKey: ['vendor-po-identifiers', accountIds[0]],
+    queryFn: () => analyticsApi.getVendorPoIdentifiers(accountIds[0]),
+    enabled: false,
+    retry: false,
+    staleTime: Infinity,
+  })
+  const poData = poEligible ? po.data : undefined
+  const applySearch = () => {
+    const term = searchInput.trim()
+    const match = Object.entries(poData?.identifiers ?? {}).find(([, sku]) => sku.toUpperCase() === term.toUpperCase())
+    setSearch(match?.[0] ?? term)
+    setOffset(0)
+  }
   const currency = query.data?.currency
   const money = (value: string | number | null | undefined) =>
     value != null && currency ? formatCurrency(Number(value), currency) : '—'
@@ -123,6 +139,21 @@ export function PerProductPerformanceTable({ dateRange, accountIds, enabled }: P
         {query.data?.ads_coverage === 'partial' && <p className="text-sm text-muted-foreground">{t('analytics.adsCoverage.partial')}</p>}
         {query.data?.vendor_only && items.some(item => !item.sku) &&
           <p className="text-xs text-muted-foreground">{t('analytics.perProduct.vendorSku')}</p>}
+        {poEligible && !poData && items.some(item => !item.sku) && (
+          <div className="flex flex-wrap items-center gap-2">
+            <Button size="sm" variant="outline" disabled={po.isFetching} onClick={() => void po.refetch({ cancelRefetch: false })}>
+              {po.isFetching && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
+              {t('analytics.perProduct.lookupPo')}
+            </Button>
+            {po.isError && <span role="alert" className="text-xs">{t('analytics.perProduct.poError')}</span>}
+          </div>
+        )}
+        {poData && (
+          <p role="status" className="text-xs text-muted-foreground">
+            {t('analytics.perProduct.poResult', { start: poData.start_date, end: poData.end_date })}
+            {!Object.keys(poData.identifiers).length && ' ' + t('analytics.perProduct.poEmpty')}
+          </p>
+        )}
         {items.some(item => item.ad_sales == null || item.ad_spend == null || item.ad_orders == null) &&
           <p className="text-xs text-muted-foreground">{t('analytics.incompleteAttribution')}</p>}
         {items.length > 0 && !currency && (
@@ -145,19 +176,13 @@ export function PerProductPerformanceTable({ dateRange, accountIds, enabled }: P
               value={searchInput}
               onChange={(e) => setSearchInput(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === 'Enter') {
-                  setSearch(searchInput.trim())
-                  setOffset(0)
-                }
+                if (e.key === 'Enter') applySearch()
               }}
             />
           </div>
           <Button
             variant="outline"
-            onClick={() => {
-              setSearch(searchInput.trim())
-              setOffset(0)
-            }}
+            onClick={applySearch}
           >
             {t('analytics.perProduct.applySearch')}
           </Button>
@@ -280,7 +305,10 @@ export function PerProductPerformanceTable({ dateRange, accountIds, enabled }: P
                     )}
                   </TableCell>
                   <TableCell className="font-mono text-xs">
-                    {item.sku ?? '—'}
+                    {item.sku ?? poData?.identifiers[item.asin] ?? '—'}
+                    {!item.sku && poData?.identifiers[item.asin] && (
+                      <span className="block font-sans text-muted-foreground">{t('analytics.perProduct.poSource')}</span>
+                    )}
                     {item.historical_sku && <span className="block font-sans text-muted-foreground">{t('analytics.perProduct.historicalSku')}</span>}
                   </TableCell>
                   <TableCell className="text-right tabular-nums">
@@ -309,13 +337,11 @@ export function PerProductPerformanceTable({ dateRange, accountIds, enabled }: P
                   <TableCell className="text-right tabular-nums">
                     {item.ad_orders?.toLocaleString() ?? '—'}
                   </TableCell>
-                  <TableCell className="text-right tabular-nums">
-                    {item.ad_spend != null && item.ad_sales != null && item.ad_sales > 0 && item.acos != null
-                      ? formatDecimal(Number(item.acos), 1) + '%' : '—'}
+                  <TableCell className={item.ad_sales === 0 ? 'text-right text-xs text-muted-foreground' : 'text-right tabular-nums'}>
+                    {productAdRatio(item, 'acos', t)}
                   </TableCell>
-                  <TableCell className="text-right tabular-nums">
-                    {item.ad_spend != null && item.ad_spend > 0 && item.ad_sales != null && item.roas != null
-                      ? formatDecimal(Number(item.roas)) + '×' : '—'}
+                  <TableCell className={item.ad_spend === 0 ? 'text-right text-xs text-muted-foreground' : 'text-right tabular-nums'}>
+                    {productAdRatio(item, 'roas', t)}
                   </TableCell>
                   {showBsr && <TableCell className="text-right tabular-nums">
                     {item.current_bsr != null ? item.current_bsr.toLocaleString() : '—'}

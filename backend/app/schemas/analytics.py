@@ -64,9 +64,18 @@ class HourlyOrdersData(BaseModel):
     orders: int | None
 
 
+class SellerReturnReportDays(BaseModel):
+    """Calendar days with verified channel reports across the selected Seller accounts."""
+    expected: int
+    fba: int
+    mfn: int
+    both: int
+
+
 class ReturnsSummary(BaseModel):
     """High-level summary for returns analytics."""
     total_returns: int | None
+    seller_report_days: SellerReturnReportDays | None = None
     coverage: Literal["full", "partial", "none"] = "none"
     missing_marketplaces: list[str] = Field(default_factory=list)
     sources: list[str] = Field(default_factory=list)
@@ -278,6 +287,7 @@ class PaginatedProductPerformance(BaseModel):
     ads_coverage: Literal["full", "partial", "none"] = "none"
     catalog_total: int = 0
     vendor_only: bool = False
+    vendor_po_available: bool = False
     reported_seller_days: int = 0
     expected_seller_days: int = 0
     last_seller_report_date: Optional[date] = None

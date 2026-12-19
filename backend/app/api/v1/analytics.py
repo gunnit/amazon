@@ -1078,6 +1078,7 @@ async def get_returns_analysis(
 
     summary = ReturnsSummary(
         total_returns=metrics.total_returns,
+        seller_report_days=metrics.seller_report_days,
         total_ordered_units=metrics.total_units,
         coverage=metrics.coverage,
         missing_marketplaces=metrics.missing_marketplaces,
@@ -1180,6 +1181,24 @@ _PER_PRODUCT_SORT_COLUMNS = {
 }
 
 
+@router.get("/vendor-po-identifiers")
+async def get_vendor_po_identifiers(
+    current_user: CurrentUser, organization: CurrentOrganization, db: DbSession, account_id: UUID,
+):
+    """On-demand historical Vendor order identifiers for one verified account."""
+    from app.services.product_sku import vendor_po_identifiers, vendor_po_scope
+
+    await _validate_account_ids(db, organization.id, [account_id])
+    scope = await vendor_po_scope(db, organization.id, account_id)
+    if scope is None:
+        raise HTTPException(status_code=409, detail="Verified Vendor scope required")
+    try:
+        return await vendor_po_identifiers(db, organization, scope)
+    except Exception as exc:
+        logger.warning("Vendor identifier lookup unavailable for %s (%s)", account_id, type(exc).__name__)
+        raise HTTPException(status_code=503, detail="Vendor identifiers unavailable") from exc
+
+
 @router.get("/per-product-performance", response_model=PaginatedProductPerformance)
 async def get_per_product_performance(
     current_user: CurrentUser,
@@ -1209,7 +1228,7 @@ async def get_per_product_performance(
 async def _product_performance_page(db, organization_id, start_date, end_date, account_ids,
                                     offset, limit, sort_by, sort_dir, search, asin):
     from app.models.amazon_account import AccountType
-    from app.services.product_sku import catalog_sku, historical_skus
+    from app.services.product_sku import catalog_sku, historical_skus, vendor_po_scope
     from app.services.catalog_service import _CURRENCY_BY_MARKETPLACE
     from app.services.seller_product_reports import current_seller_day, exact_seller_periods, seller_period_products
 
@@ -1310,13 +1329,11 @@ async def _product_performance_page(db, organization_id, start_date, end_date, a
     # Historical identifiers are account-specific and must never be shown against
     # pooled sales from other advertisers.
     historical = historical_skus(accounts_query) if len(accounts) == 1 else None
-    sku = func.coalesce(official, historical.c.sku) if historical is not None else official
     product_subq = (
         select(
             Product.asin.label("asin"),
             func.max(Product.title).label("title"),
-            case((func.count(func.distinct(sku)) == 1, func.min(sku))).label("sku"),
-            func.bool_and(official.is_(None)).label("no_current_sku"),
+            case((func.count(func.distinct(official)) == 1, func.min(official))).label("sku"),
             case((func.count(func.distinct(Product.current_bsr)) == 1, func.min(Product.current_bsr))).label("current_bsr"),
             func.max(Product.rating).label("rating"),
             func.max(Product.review_count).label("review_count"),
@@ -1324,11 +1341,11 @@ async def _product_performance_page(db, organization_id, start_date, end_date, a
         .where(Product.account_id.in_(accounts_query))
         .group_by(Product.asin)
     )
-    if historical is not None:
-        product_subq = product_subq.outerjoin(historical, and_(
-            historical.c.account_id == Product.account_id, historical.c.asin == Product.asin,
-        ))
     product_subq = product_subq.subquery()
+    # A sold ASIN can predate catalog ingestion. Attach history directly to
+    # the sales rows so that those ASINs are also searchable by their SKU.
+    sku = (func.coalesce(product_subq.c.sku, historical.c.sku)
+           if historical is not None else product_subq.c.sku)
 
     # Latest price/Buy Box snapshot per ASIN (sellers only; vendors have none).
     price_ranked = (
@@ -1416,8 +1433,8 @@ async def _product_performance_page(db, organization_id, start_date, end_date, a
             sales_subq.c.estimated_units,
             sales_subq.c.estimated_revenue,
             product_subq.c.title,
-            product_subq.c.sku,
-            product_subq.c.no_current_sku,
+            sku.label("sku"),
+            product_subq.c.sku.is_(None).label("no_current_sku"),
             product_subq.c.current_bsr,
             product_subq.c.rating,
             product_subq.c.review_count,
@@ -1440,11 +1457,13 @@ async def _product_performance_page(db, organization_id, start_date, end_date, a
         .join(fee_subq, fee_subq.c.asin == sales_subq.c.asin, isouter=True)
         .join(econ_subq, econ_subq.c.asin == sales_subq.c.asin, isouter=True)
     )
+    if historical is not None:
+        base = base.outerjoin(historical, historical.c.asin == sales_subq.c.asin)
 
     if search:
         like = f"%{search}%"
         base = base.where(
-            sales_subq.c.asin.ilike(like) | product_subq.c.title.ilike(like) | product_subq.c.sku.ilike(like)
+            sales_subq.c.asin.ilike(like) | product_subq.c.title.ilike(like) | sku.ilike(like)
         )
 
     total_revenue_row = await db.execute(
@@ -1537,6 +1556,10 @@ async def _product_performance_page(db, organization_id, start_date, end_date, a
     return PaginatedProductPerformance(
         currency=currency, items=items, total=total, offset=offset, limit=limit, catalog_total=catalog_total,
         vendor_only=bool(accounts) and not seller_count,
+        vendor_po_available=bool(
+            account_ids and len(account_ids) == 1 and not seller_count
+            and await vendor_po_scope(db, organization_id, account_ids[0])
+        ),
         ads_coverage=coverage,
         reported_seller_days=reported_days, last_seller_report_date=last_report_date,
         expected_seller_days=(seller_count - exact_count) * requested_days,

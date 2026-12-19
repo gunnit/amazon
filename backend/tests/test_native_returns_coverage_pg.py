@@ -88,6 +88,71 @@ async def test_no_return_source_is_not_a_confirmed_zero(scope):
     metric = next(m for m in comp.metrics if m.metric_name == "returns")
     assert metric.current_value is None and not metric.is_available
 
+
+async def test_seller_channels_count_distinct_days_and_do_not_certify_missing_fba(scope):
+    from datetime import timedelta
+    from app.services.history_evidence import record_interval
+
+    db, org, (_, seller, _) = scope
+    tomorrow, after = DAY + timedelta(days=1), DAY + timedelta(days=2)
+    await record_interval(db, seller.id, "mfn", DAY, after)
+    await record_interval(db, seller.id, "mfn", tomorrow, after)
+    report = await get_returns_analysis(None, org, db, seller.id, None, DAY, tomorrow, None, 10, "en")
+    counts = report.summary.seller_report_days
+    assert (counts.expected, counts.fba, counts.mfn, counts.both) == (2, 0, 2, 0)
+    assert report.summary.coverage == "partial" and report.summary.total_returns == 1
+    assert report.summary.return_rate is None
+    # An empty merchant report alone cannot prove an empty day.
+    blank = await get_returns_analysis(None, org, db, seller.id, None, tomorrow, tomorrow, None, 10, "en")
+    assert blank.summary.total_returns is None and blank.summary.seller_report_days.mfn == 1
+    await record_interval(db, seller.id, "fba", tomorrow, after)
+    verified = await get_returns_analysis(None, org, db, seller.id, None, tomorrow, tomorrow, None, 10, "en")
+    assert verified.summary.total_returns == 0 and verified.summary.seller_report_days.both == 1
+    assert verified.summary.coverage == "full"
+
+
+async def test_seller_return_rates_ignore_cancelled_order_lines(scope):
+    from datetime import timedelta
+    from app.services.history_evidence import record_interval
+
+    db, _, (_, seller, _) = scope
+    for channel in ("fba", "mfn"):
+        await record_interval(db, seller.id, channel, DAY, DAY + timedelta(days=1))
+    for status in ("Canceled", "CANCELLED"):
+        order = Order(account_id=seller.id, amazon_order_id=uuid4().hex, order_status=status,
+                      purchase_date=datetime(2026, 8, 1, tzinfo=timezone.utc))
+        db.add(order)
+        await db.flush()
+        db.add(OrderItem(order_id=order.id, asin="ITEM", quantity=8))
+    await db.flush()
+    for asin in (None, "ITEM"):
+        report = await analyze(scope, [seller], asin)
+        assert report.summary.total_ordered_units == 15
+        assert report.summary.return_rate == pytest.approx(100 / 15, abs=0.0001)
+        assert report.top_asins_by_returns[0].ordered_units == 15
+
+
+async def test_seller_counts_require_matching_days_for_all_selected_accounts(scope):
+    from datetime import timedelta
+    from app.services.history_evidence import record_interval
+
+    db, org, (_, seller, _) = scope
+    other = AmazonAccount(organization_id=org.id, account_type=AccountType.SELLER,
+                          account_name="Other", marketplace_id="DE", marketplace_country="DE")
+    db.add(other)
+    await db.flush()
+    tomorrow, after = DAY + timedelta(days=1), DAY + timedelta(days=2)
+    await record_interval(db, seller.id, "mfn", DAY, after)
+    await record_interval(db, other.id, "mfn", DAY, tomorrow)
+    await record_interval(db, seller.id, "fba", tomorrow, after)
+    await record_interval(db, other.id, "fba", DAY, after)
+    result = await get_returns_analysis(None, org, db, None, [seller.id, other.id],
+                                        DAY, tomorrow, None, 10, "en")
+    counts = result.summary.seller_report_days
+    assert (counts.expected, counts.fba, counts.mfn, counts.both) == (2, 1, 1, 0)
+    assert result.summary.coverage == "partial" and result.summary.return_rate is None
+
+
 async def test_valid_return_zero_stays_separate_from_unreported_asin_and_stale_aggregate(scope):
     from datetime import timedelta
     from app.models.vendor_sales_report import VendorSalesReportRequest as Receipt

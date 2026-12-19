@@ -20,7 +20,8 @@ import { ArrowLeft, Loader2 } from 'lucide-react'
 import { Link, useParams } from 'react-router-dom'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { analyticsApi } from '@/services/api'
-import { formatCurrency, formatDecimal, formatNumber, formatTrendPercent } from '@/lib/utils'
+import { formatCurrency, formatNumber, formatTrendPercent } from '@/lib/utils'
+import { productAdRatio, salesComparison } from '@/lib/adMetrics'
 import { formatPeriodLabel } from '@/lib/granularity'
 import { AREA_FILL, CHART_PRIMARY, CHART_SERIES } from '@/lib/chart-theme'
 import { FilterBar, DateRangeFilter, AccountFilter } from '@/components/filters'
@@ -164,7 +165,7 @@ export default function ProductAnalytics() {
   const avgPrice = kpiRow?.avg_price
 
   const retailReported = adsData?.retail_coverage === 'full' || adsData?.retail_coverage === 'partial'
-  const fullSplit = adsData?.granularity !== 'mixed' && adsData?.ads_coverage === 'full' && adsData?.retail_coverage === 'full' && !!currency && (adsData.currencies?.length ?? 0) <= 1
+  const { full: fullSplit, split, separate } = salesComparison(adsData)
   const revenueChartData = (adsData?.time_series || []).map((point) => ({
     ...point,
     displayDate: formatPeriodLabel(point.date.slice(0, 10), adsData?.group_by ?? 'day', language),
@@ -172,7 +173,7 @@ export default function ProductAnalytics() {
   const retailAmounts = revenueChartData.flatMap(point => point.total_sales == null ? [] : [point.total_sales])
   const revenueAxisMax = getChartAxisMax(retailAmounts)
   const adsAxisMax = getChartAxisMax(revenueChartData.flatMap(point =>
-    point.ad_sales == null || point.organic_sales == null ? [] : [Math.max(point.ad_sales + point.organic_sales, point.total_sales ?? 0)]
+    point.ad_sales == null ? [] : [Math.max(point.ad_sales + (separate ? 0 : point.organic_sales ?? 0), point.total_sales ?? 0)]
   ))
 
   const { reasons: reasonChartData, topReason } = returnDetails(returnsData)
@@ -256,8 +257,8 @@ export default function ProductAnalytics() {
                 />
                 <KpiCell label={t('campaign.sales')} value={formatRetailAmount(kpiRow.ad_sales)} />
                 <KpiCell label={t('campaign.orders')} value={kpiRow.ad_orders == null ? '—' : formatNumber(kpiRow.ad_orders)} />
-                <KpiCell label="ACoS" value={kpiRow.ad_spend != null && kpiRow.ad_sales != null && kpiRow.ad_sales > 0 && kpiRow.acos != null ? `${formatDecimal(Number(kpiRow.acos), 1)}%` : '—'} />
-                <KpiCell label="ROAS" value={kpiRow.ad_spend != null && kpiRow.ad_spend > 0 && kpiRow.ad_sales != null && kpiRow.roas != null ? formatDecimal(Number(kpiRow.roas)) + '×' : '—'} />
+                <KpiCell label="ACoS" value={productAdRatio(kpiRow, 'acos', t)} />
+                <KpiCell label="ROAS" value={productAdRatio(kpiRow, 'roas', t)} />
               </div>
 
               <div className="rounded-lg border p-4">
@@ -396,8 +397,8 @@ export default function ProductAnalytics() {
 
           <Card>
             <CardHeader>
-              <CardTitle>{t('analytics.adsVsOrganic')}</CardTitle>
-              <CardDescription>{t('analytics.adsVsOrganicDesc')}</CardDescription>
+              <CardTitle>{t(separate ? 'analytics.commonDays.sources' : 'analytics.adsVsOrganic')}</CardTitle>
+              <CardDescription>{t(separate ? 'analytics.commonDays.sourcesDesc' : 'analytics.adsVsOrganicDesc')}</CardDescription>
             </CardHeader>
             <CardContent className="space-y-4">
               <div className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">
@@ -415,7 +416,7 @@ export default function ProductAnalytics() {
                   <div className="flex h-full items-center justify-center">
                     <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" />
                   </div>
-                ) : adsData && (!fullSplit || adsData.summary.organic_sales.value == null) ? (
+                ) : adsData && !split && !separate ? (
                   <div className="flex h-full items-center justify-center text-sm text-muted-foreground">
                     {t(adsData.comparable_summary && !fullSplit ? 'analytics.commonDays.partial'
                       : fullSplit ? 'analytics.splitIncomparable' : 'analytics.splitRequiresReports')}
@@ -440,14 +441,14 @@ export default function ProductAnalytics() {
                       <Bar
                         dataKey="ad_sales"
                         name={t('analytics.advertisingSales')}
-                        stackId="sales"
+                        stackId={separate ? undefined : 'sales'}
                         fill={CHART_SERIES[2]}
                         maxBarSize={42}
                       />
                       <Bar
-                        dataKey="organic_sales"
-                        name={t('analytics.organicSales')}
-                        stackId="sales"
+                        dataKey={separate ? 'total_sales' : 'organic_sales'}
+                        name={t(separate ? 'analytics.totalSales' : 'analytics.organicSales')}
+                        stackId={separate ? undefined : 'sales'}
                         fill={CHART_SERIES[1]}
                         radius={[4, 4, 0, 0]}
                         maxBarSize={42}
@@ -480,7 +481,7 @@ export default function ProductAnalytics() {
             </div>
           ) : (
             <div className="space-y-6">
-              <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
+              <div className="grid gap-4 sm:grid-cols-[repeat(auto-fit,minmax(210px,1fr))]">
                 <div className="rounded-lg border p-4">
                   <p className="text-sm text-muted-foreground">{t('analytics.returns.totalReturns')}</p>
                   <p className="mt-2 text-2xl font-bold tabular-nums">
@@ -488,12 +489,12 @@ export default function ProductAnalytics() {
                       ? t('comparison.valueNotAvailable') : formatNumber(returnsData.summary.total_returns)}
                   </p>
                 </div>
-                <div className="rounded-lg border p-4">
+                {returnsData?.summary.return_rate != null && <div className="rounded-lg border p-4">
                   <p className="text-sm text-muted-foreground">{t('analytics.returns.overallRate')}</p>
                   <p className="mt-2 text-2xl font-bold tabular-nums">
-                    {formatOptionalPercent(returnsData?.summary.return_rate)}
+                    {formatOptionalPercent(returnsData.summary.return_rate)}
                   </p>
-                </div>
+                </div>}
                 {topReason && <div className="rounded-lg border p-4">
                   <p className="text-sm text-muted-foreground">{t('analytics.returns.topReason')}</p>
                   <p className="mt-2 text-2xl font-bold">{topReason}</p>
@@ -559,7 +560,7 @@ export default function ProductAnalytics() {
                             dataKey="returned_units"
                             stroke={CHART_PRIMARY}
                             strokeWidth={2.5}
-                            dot={false}
+                            dot={returnTrendData.length === 1}
                             activeDot={{ r: 4 }}
                           />
                         </LineChart>
