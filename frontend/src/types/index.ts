@@ -500,6 +500,7 @@ export interface PaginatedProductPerformance {
   ads_coverage?: 'full' | 'partial' | 'none'
   vendor_only?: boolean
   vendor_po_available?: boolean
+  vendor_listings_available?: boolean
   currency: string | null
   items: PerProductPerformanceItem[]
   total: number

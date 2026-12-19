@@ -713,6 +713,13 @@ export const analyticsApi = {
     return response.data
   },
 
+  getVendorListingIdentifiers: async (account_id: string, asins: string[]): Promise<{
+    identifiers: Record<string, string>
+  }> => {
+    const response = await api.post('/analytics/vendor-listing-identifiers', { account_id, asins }, { timeout: 30000 })
+    return response.data
+  },
+
   getVendorPoIdentifiers: async (account_id: string): Promise<{
     identifiers: Record<string, string>
     start_date: string

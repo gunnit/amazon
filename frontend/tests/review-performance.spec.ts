@@ -288,6 +288,65 @@ test('Vendor order identifiers require a click and never replace catalog SKUs', 
   expect(errors).toEqual([])
 })
 
+test('Vendor Listings checks the visible page on request and keeps current, historical and missing codes distinct', async ({ page }) => {
+  const errors = await setup(page, true)
+  const requests: string[][] = []
+  const rows = [
+    { asin, total_units: 2, total_revenue: 125 },
+    { asin: 'B0EXAMPLE2', sku: 'CAT-2', total_units: 1, total_revenue: 90 },
+    { asin: 'B0EXAMPLE3', sku: 'OLD-3', historical_sku: true, total_units: 1, total_revenue: 70 },
+    { asin: 'B0EXAMPLE4', sku: 'OLD-4', historical_sku: true, total_units: 1, total_revenue: 50 },
+    { asin: 'B0EXAMPLE5', total_units: 1, total_revenue: 20 },
+  ]
+  await page.route('**/analytics/per-product-performance?*', route => {
+    const search = new URL(route.request().url()).searchParams.get('search')
+    const items = search === 'B0EXAMPLE6' ? [{ asin: search, total_units: 1, total_revenue: 10 }]
+      : search ? rows.filter(row => row.asin === search) : rows
+    return route.fulfill({ json: {
+      currency: 'EUR', total: items.length, vendor_only: true, vendor_po_available: true,
+      vendor_listings_available: true, items,
+    } })
+  })
+  await page.route('**/analytics/vendor-listing-identifiers', async route => {
+    const request = route.request()
+    expect(request.method()).toBe('POST')
+    const { account_id, asins } = request.postDataJSON()
+    expect(account_id).toBe(id)
+    requests.push(asins)
+    await route.fulfill({ json: { identifiers: { [asin]: 'L-1', B0EXAMPLE2: 'L-2', B0EXAMPLE3: 'L-3', B0EXAMPLE6: 'l-3' } } })
+  })
+  await page.goto('/performance?tab=per-product')
+  const lookup = page.getByRole('button', { name: 'Verifica gli SKU su Amazon' })
+  const orders = page.getByRole('button', { name: /Controlla gli ordini di acquisto/ })
+  await expect(lookup).toBeVisible()
+  await expect(orders).toHaveCount(0)
+  expect(requests).toHaveLength(0)
+  await lookup.click()
+  await expect(page.getByText(/SKU Amazon verificati.*2\/4/)).toBeVisible()
+  await expect(page.getByRole('row', { name: /B0EXAMPLE1/ })).toContainText('L-1')
+  await expect(page.getByRole('row', { name: /B0EXAMPLE2/ })).toContainText('CAT-2')
+  await expect(page.getByRole('row', { name: /B0EXAMPLE3/ })).toContainText('L-3')
+  await expect(page.getByRole('row', { name: /B0EXAMPLE4/ })).toContainText('OLD-4')
+  await expect(page.getByText('SKU da Amazon Listings')).toHaveCount(2)
+  await expect(page.getByText('Codice storico', { exact: true })).toHaveCount(1)
+  await expect(orders).toBeVisible()
+  const search = page.getByPlaceholder(/Cerca ASIN, SKU/)
+  await search.fill('l-3')
+  await search.press('Enter')
+  await expect(page.getByRole('row', { name: /B0EXAMPLE1/ })).toHaveCount(0)
+  await expect(page.getByRole('row', { name: /B0EXAMPLE3/ })).toContainText('L-3')
+  await search.fill('B0EXAMPLE6')
+  await search.press('Enter')
+  await expect(lookup).toBeVisible()
+  await lookup.click()
+  await expect(page.getByText(/SKU Amazon verificati.*0\/1/)).toBeVisible()
+  await search.fill('B0EXAMPLE3')
+  await search.press('Enter')
+  await expect(page.getByRole('row', { name: /B0EXAMPLE3/ })).toContainText('OLD-3')
+  expect(requests).toEqual([[asin, 'B0EXAMPLE3', 'B0EXAMPLE4', 'B0EXAMPLE5'], ['B0EXAMPLE6']])
+  expect(errors).toEqual([])
+})
+
 const source = 'sp_campaigns'
 const windowStart = '2026-12-03'
 const windowEnd = '2026-12-05'

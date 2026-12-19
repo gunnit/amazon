@@ -1812,6 +1812,7 @@ class SPAPIClient:
         end_date: date,
         *,
         deadline: float | None = None,
+        max_pages: int | None = None,
     ) -> List[Dict]:
         """Read all pages of at most seven UTC days within the six-month PO history."""
         from dateutil.relativedelta import relativedelta
@@ -1832,6 +1833,10 @@ class SPAPIClient:
             }
             tokens = set()
             while True:
+                if max_pages is not None:
+                    if max_pages <= 0:
+                        raise AmazonAPIError("Vendor order page limit reached", error_code="VENDOR_PO_LIMIT")
+                    max_pages -= 1
                 payload = self._vendor_order_page(api, deadline, **params)
                 for order in payload["orders"]:
                     if not isinstance(order, dict) or not order.get("purchaseOrderNumber"):
@@ -2561,7 +2566,12 @@ class SPAPIClient:
         return response.payload or {}
 
     @with_throttle_retry(max_retries=3, base_delay=2.0)
-    def search_listings_by_asins(self, seller_id: str, asins: List[str]) -> List[Dict[str, Any]]:
+    def _search_listings_page(self, api, **params):
+        return api.search_listings_items(**params)
+
+    def search_listings_by_asins(
+        self, seller_id: str, asins: List[str], *, deadline: float | None = None, max_pages: int | None = None
+    ) -> List[Dict[str, Any]]:
         """Seller's listings (summaries and issues) for the given ASINs, 20 per call."""
         api = self._listings_api()
         items: List[Dict[str, Any]] = []
@@ -2577,7 +2587,22 @@ class SPAPIClient:
             }
             seen_tokens = set()
             while True:
-                response = api.search_listings_items(**params)
+                if max_pages is not None:
+                    if max_pages <= 0:
+                        raise AmazonAPIError("Listings page limit reached", error_code="LISTINGS_LIMIT")
+                    max_pages -= 1
+                if deadline is None:
+                    response = self._search_listings_page(api, **params)
+                else:
+                    # Interactive reads must not repeat a batch after throttling.
+                    # Cancellation of the caller alone cannot stop an SDK thread.
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("Listings lookup timed out")
+                    api.timeout = (min(5, remaining), min(10, remaining))
+                    response = api.search_listings_items(**params)
+                    if not isinstance(response.payload, dict) or not isinstance(response.payload.get("items"), list):
+                        raise AmazonAPIError("Invalid Listings response", error_code="LISTINGS_INVALID")
                 items.extend((response.payload or {}).get("items") or [])
                 token = _next_page_token(response, seen_tokens)
                 if not token:
