@@ -143,7 +143,10 @@ def _remote_observations(account_id, pairs):
     values = func.unnest(cast(asins, ARRAY(Text)), cast(identifiers, ARRAY(Text))).table_valued(
         "asin", "sku"
     ).render_derived()
-    return select(literal(account_id).label("account_id"), values.c.asin, values.c.sku)
+    # asyncpg returns its own UUID subclass. Without an explicit bind type a
+    # standalone observation can become text before it joins the UUID column.
+    owner = literal(account_id, type_=AmazonAccount.id.type).label("account_id")
+    return select(owner, values.c.asin, values.c.sku)
 
 
 async def _corroborated_party(db, account, orders):
