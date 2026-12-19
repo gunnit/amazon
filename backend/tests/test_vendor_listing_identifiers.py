@@ -85,6 +85,9 @@ async def read(scope, *numbers):
 @pytest.mark.asyncio
 async def test_single_party_proof_allows_listings_only_without_persisting_codes(scope):
     db, org, vendor, _, client = scope
+    # Use the driver's UUID, as in an actual API request, instead of the
+    # Python UUID assigned to a new account before the first database read.
+    await db.refresh(vendor)
     page = await _product_performance_page(db, org.id, DAY, DAY, [vendor.id], 0, 10, "revenue", "desc", None, None)
     assert page.vendor_listings_available and not page.vendor_po_available and not client.mock_calls
     assert await read(scope, 1, 3, 9, 3) == {"identifiers": {asin(1): "REAL1", asin(3): "REAL3"}}
