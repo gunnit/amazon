@@ -195,8 +195,9 @@ async def test_quality_anomalies_history_and_variations(stack):
     keywords = {
         i["asin"]: {r["key"]: r["state"] for r in i["results"]}["backend_keywords"] for i in vendor["items"]
     }
-    # Read through Listings with the vendor code; grey (not red) where there is no SKU.
-    assert keywords["B0TEST0004"] == "grey"
+    # The account has no local SKU for this ASIN, but Listings confirms a unique
+    # current match. Its short keywords are measurable for quality only.
+    assert keywords["B0TEST0004"] == "yellow"
     assert all(state != "grey" for asin, state in keywords.items() if asin != "B0TEST0004")
 
     anomalies = await stack.anomalies(stack.seller_id)
