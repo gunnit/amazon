@@ -1,6 +1,7 @@
 """Market research service for competitive analysis."""
 import asyncio
 import logging
+import math
 import time
 from datetime import datetime
 from typing import Any, Callable, List, Optional
@@ -190,6 +191,25 @@ async def _backfill_missing_prices_from_catalog(
             snapshot["price"] = price
 
 
+def _metric_value(field: str, value: Any) -> Optional[float | int]:
+    """Accept only usable values, including an explicit count of zero."""
+    if value is None or isinstance(value, bool):
+        return None
+    if field == "rating" and isinstance(value, str):
+        value = value.replace(",", ".")
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(number):
+        return None
+    if field == "rating":
+        return number if 1 <= number <= 5 else None
+    if field == "price":
+        return number if number > 0 else None
+    return int(number) if number.is_integer() and 0 <= number <= 2_147_483_647 else None
+
+
 def _seed_market_search_snapshots(
     snapshots: List[dict],
     market_search_results: Optional[List[dict]],
@@ -204,19 +224,24 @@ def _seed_market_search_snapshots(
     if not market_search_results:
         return
 
-    seeds: dict[str, dict] = {}
+    seeds: dict[str, Optional[dict]] = {}
     for result in market_search_results:
-        asin = str((result or {}).get("asin") or "").upper()
-        if asin:
+        asin = str((result or {}).get("asin") or "").strip().upper()
+        if not asin:
+            continue
+        # A search returns a single row per ASIN. Ignore conflicting duplicates.
+        if asin not in seeds:
             seeds[asin] = result
+        elif seeds[asin] != result:
+            seeds[asin] = None
 
     for snapshot in snapshots:
-        asin = str(snapshot.get("asin") or "").upper()
+        asin = str(snapshot.get("asin") or "").strip().upper()
         seed = seeds.get(asin)
         if not seed:
             continue
 
-        for field in ("title", "brand", "category", "review_count", "rating"):
+        for field in ("title", "brand", "category"):
             if snapshot.get(field) is None and seed.get(field) is not None:
                 snapshot[field] = seed[field]
 
@@ -224,10 +249,25 @@ def _seed_market_search_snapshots(
             snapshot["bsr"] = seed["bsr"]
             snapshot["bsr_category"] = seed["bsr_category"]
 
-        if _snapshot_price(snapshot) is None and not seed.get("price_unreliable"):
-            price = _snapshot_price(seed)
-            if price is not None and price > 0:
-                snapshot["price"] = price
+        copied = set()
+        for field in ("price", "review_count", "rating"):
+            if snapshot.get(field) is not None or (field == "price" and seed.get("price_unreliable")):
+                continue
+            value = _metric_value(field, seed.get(field))
+            if value is not None:
+                snapshot[field] = value
+                copied.add(field)
+
+        # Provenance follows the individual value. A fresh Amazon price must
+        # not inherit the source/date of a fallback price from the search.
+        for key in ("metric_sources", "metric_dates"):
+            metadata = seed.get(key) or {}
+            inherited = {field: metadata[field] for field in copied if metadata.get(field)}
+            if inherited:
+                snapshot[key] = {**(snapshot.get(key) or {}), **inherited}
+        estimates = copied.intersection(seed.get("helium10_fields") or [])
+        if estimates:
+            snapshot["helium10_fields"] = sorted(estimates.union(snapshot.get("helium10_fields") or []))
 
 
 class MarketResearchService:
@@ -822,17 +862,11 @@ def process_report_background(
                 # persisted or fed to the AI.
                 product_snapshot = dict(report.product_snapshot or {})
                 comp_data = [dict(c) for c in (report.competitor_data or [])]
-                _seed_market_search_snapshots(
-                    [product_snapshot, *comp_data],
-                    market_search_results,
-                )
-                _backfill_missing_prices(client, [product_snapshot, *comp_data])
-                await _backfill_missing_prices_from_catalog(
-                    db,
-                    report.account_id,
-                    [product_snapshot, *comp_data],
-                )
-                _flag_sentinel_prices([product_snapshot, *comp_data])
+                snapshots = [product_snapshot, *comp_data]
+                _backfill_missing_prices(client, snapshots)
+                _seed_market_search_snapshots(snapshots, market_search_results)
+                await _backfill_missing_prices_from_catalog(db, report.account_id, snapshots)
+                _flag_sentinel_prices(snapshots)
                 report.product_snapshot = product_snapshot
                 report.competitor_data = comp_data
 
@@ -1074,42 +1108,58 @@ def _call_sp_api_with_single_retry(
         return None, _classify_fetch_exception(exc)
 
 
-def _extract_rating_and_reviews(attributes: dict) -> tuple[Optional[float], Optional[int]]:
-    """Pull average rating and review count from a catalog attributes payload.
+def _matches_product(row: Any, asin: Optional[str], marketplace_id: Optional[str]) -> bool:
+    """Reject conflicting identifiers, including those in Product Pricing responses."""
+    if not isinstance(row, dict):
+        return False
+    for key in ("asin", "ASIN"):
+        if asin and row.get(key) and str(row[key]).strip().upper() != asin.strip().upper():
+            return False
+    for key in ("marketplace_id", "marketplaceId", "MarketplaceId"):
+        if marketplace_id and row.get(key) and row[key] != marketplace_id:
+            return False
+    return all(
+        _matches_product(row[key], asin, marketplace_id)
+        for key in ("Identifier", "Identifiers", "MarketplaceASIN", "Product", "payload")
+        if isinstance(row.get(key), dict)
+    )
 
-    SP-API exposes these under shapes that vary by marketplace. We probe a
-    few well-known paths and return ``(None, None)`` if nothing is found.
-    Never invent or default a value.
-    """
-    rating: Optional[float] = None
-    reviews: Optional[int] = None
 
-    def _read_number(value):
-        if value is None:
-            return None
-        if isinstance(value, (int, float)):
-            return value
-        if isinstance(value, dict):
-            for key in ("value", "average", "Value"):
-                if key in value:
-                    return _read_number(value[key])
-        if isinstance(value, list) and value:
-            return _read_number(value[0])
-        try:
-            return float(value)
-        except (TypeError, ValueError):
-            return None
+def _extract_rating_and_reviews(
+    attributes: dict, marketplace_id: Optional[str] = None, asin: Optional[str] = None,
+) -> tuple[Optional[float], Optional[int]]:
+    """Read only explicit product review aggregates for the requested market."""
+    values = {"rating": set(), "review_count": set()}
 
-    customer_reviews = attributes.get("customer_reviews") or attributes.get("customerReviews") or {}
-    if isinstance(customer_reviews, dict):
-        rating_value = _read_number(customer_reviews.get("average_rating") or customer_reviews.get("averageRating"))
-        reviews_value = _read_number(customer_reviews.get("review_count") or customer_reviews.get("reviewCount"))
-        if rating_value is not None:
-            rating = float(rating_value)
-        if reviews_value is not None:
-            reviews = int(reviews_value)
+    def collect(node, field=None):
+        if isinstance(node, list):
+            for entry in node:
+                collect(entry, field)
+        elif isinstance(node, dict):
+            if not _matches_product(node, asin, marketplace_id):
+                return
+            if field is None:
+                for key in ("rating", "average_rating", "averageRating"):
+                    if key in node:
+                        collect(node[key], "rating")
+                for key in ("review_count", "reviewCount"):
+                    if key in node:
+                        collect(node[key], "review_count")
+            for key in ("value", "Value", "average"):
+                if key in node:
+                    collect(node[key], field)
+        elif field:
+            value = _metric_value(field, node)
+            if value is not None:
+                values[field].add(value)
 
-    return rating, reviews
+    for key in ("customer_reviews", "customerReviews"):
+        collect(attributes.get(key))
+    ratings, counts = values["rating"], values["review_count"]
+    return (
+        ratings.pop() if len(ratings) == 1 else None,
+        counts.pop() if len(counts) == 1 else None,
+    )
 
 
 def _extract_text_attribute_values(attributes: dict, *keys: str) -> list[str]:
@@ -1161,12 +1211,12 @@ def _extract_offers_metadata(payload: Any) -> tuple[Optional[int], Optional[str]
 
     offers = None
     if isinstance(payload, dict):
-        offers = payload.get("Offers") or payload.get("offers")
-        if offers is None:
+        offers = payload.get("Offers", payload.get("offers"))
+        if not offers:
             summary = payload.get("Summary") or payload.get("summary") or {}
-            total_offer = summary.get("TotalOfferCount") or summary.get("totalOfferCount")
+            total_offer = summary.get("TotalOfferCount", summary.get("totalOfferCount"))
             if total_offer is not None:
-                return int(total_offer), None
+                return _metric_value("offer_count", total_offer), None
     if not offers:
         return None, None
 
@@ -1197,12 +1247,13 @@ def _fetch_product_data(client, asin: str, *, enrich_third_party: bool = True, o
     """
     snapshot = {"asin": asin}
     fetch_errors: list[str] = []
+    marketplace_id = client.marketplace.marketplace_id
 
     def _fetch_catalog():
         api = client._catalog_api()
         response = api.get_catalog_item(
             asin=asin,
-            marketplaceIds=client.marketplace.marketplace_id,
+            marketplaceIds=marketplace_id,
             includedData=["summaries", "salesRanks", "classifications", "attributes", "images"],
         )
         return response.payload
@@ -1216,14 +1267,14 @@ def _fetch_product_data(client, asin: str, *, enrich_third_party: bool = True, o
         fetch_errors.append(f"catalog:{catalog_error}")
         if catalog_error == "forbidden":
             snapshot["catalog_unavailable_reason"] = "forbidden"
-    if catalog:
-        snapshot.update(catalog_fields(catalog, client.marketplace.marketplace_id))
+    if catalog and _matches_product(catalog, asin, marketplace_id):
+        snapshot.update(catalog_fields(catalog, marketplace_id))
         snapshot["subcategory"] = snapshot["category"]
 
         # Customer reviews (rating + review_count) live under attributes when
         # SP-API exposes them. Failure to find them must not invent a value.
         attributes = catalog.get("attributes") or {}
-        rating, review_count = _extract_rating_and_reviews(attributes)
+        rating, review_count = _extract_rating_and_reviews(attributes, marketplace_id, asin)
         if rating is not None:
             snapshot["rating"] = rating
         if review_count is not None:
@@ -1284,7 +1335,12 @@ def _fetch_product_data(client, asin: str, *, enrich_third_party: bool = True, o
         def _fetch_competitive_price():
             api = client._products_api()
             response = api.get_competitive_pricing_for_asins([asin])
-            return client._extract_price_amount(response.payload)
+            payload = response.payload
+            if isinstance(payload, list):
+                payload = [row for row in payload if _matches_product(row, asin, marketplace_id)]
+            elif isinstance(payload, dict) and not _matches_product(payload, asin, marketplace_id):
+                return None
+            return client._extract_price_amount(payload)
 
         def _fetch_offers():
             api = client._products_api()
@@ -1310,7 +1366,7 @@ def _fetch_product_data(client, asin: str, *, enrich_third_party: bool = True, o
         )
         if offers_error:
             fetch_errors.append(f"offers:{offers_error}")
-        elif offers_payload:
+        elif offers_payload and _matches_product(offers_payload, asin, marketplace_id):
             sellers_count, buy_box_owner = _extract_offers_metadata(offers_payload)
             offers_meta = {
                 "sellers_count": sellers_count,

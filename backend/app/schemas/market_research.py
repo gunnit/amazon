@@ -3,7 +3,15 @@ from typing import List, Literal, Optional
 from pydantic import BaseModel, Field
 
 
-class MarketSearchSeedSnapshot(BaseModel):
+class MetricProvenance(BaseModel):
+    """Origin of each displayed metric for the selected product."""
+    helium10_fields: Optional[List[str]] = None
+    metric_sources: Optional[dict[str, str]] = None
+    metric_dates: Optional[dict[str, str]] = None
+    enrichment_status: Optional[str] = None
+
+
+class MarketSearchSeedSnapshot(MetricProvenance):
     """Market Tracker result snapshot used to seed report generation.
 
     Values are never invented: they come from the just-completed market-search
@@ -40,7 +48,7 @@ class MarketResearchCreate(BaseModel):
     market_search_results: Optional[List[MarketSearchSeedSnapshot]] = Field(default=None, max_length=20)
 
 
-class ProductSnapshot(BaseModel):
+class ProductSnapshot(MetricProvenance):
     """Snapshot of a product's metrics."""
     asin: str
     title: Optional[str] = None
@@ -60,7 +68,6 @@ class ProductSnapshot(BaseModel):
     # were filled from Helium 10 rather than Amazon.
     estimated_monthly_sales: Optional[int] = None
     estimated_revenue: Optional[float] = None
-    helium10_fields: Optional[List[str]] = None
 
 
 class CompetitorSnapshot(ProductSnapshot):
@@ -153,10 +160,12 @@ class MarketSearchRequest(BaseModel):
     account_id: str
     search_type: str = Field(..., pattern="^(keyword|brand|asin)$")
     query: str = Field(..., min_length=1, max_length=200)
+    enrich_asin: Optional[bool] = None
+    reference_only: bool = False
     language: str = Field(default="it", pattern="^(en|it)$")
 
 
-class MarketSearchResult(BaseModel):
+class MarketSearchResult(MetricProvenance):
     """A single product found in the market search.
 
     Fields can be ``None`` when SP-API does not surface them. Callers
@@ -174,7 +183,6 @@ class MarketSearchResult(BaseModel):
     rating: Optional[float] = None
     estimated_monthly_sales: Optional[int] = None
     estimated_revenue: Optional[float] = None
-    helium10_fields: Optional[List[str]] = None
     missing_data: Optional[List[str]] = None
     price_unreliable: Optional[bool] = None
     price_unavailable_reason: Optional[

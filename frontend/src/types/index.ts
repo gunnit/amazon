@@ -1014,7 +1014,11 @@ export interface CompetitorHistoryResponse {
 }
 
 // Market Research types
-export interface ProductSnapshot {
+export interface ProductSnapshot extends MarketSearchResult {
+  fetch_errors?: string[] | null
+}
+
+export interface MarketSearchResult {
   bsr_category?: string | null
   asin: string
   title: string | null
@@ -1024,8 +1028,21 @@ export interface ProductSnapshot {
   bsr: number | null
   review_count: number | null
   rating: number | null
-  fetch_errors?: string[] | null
+  helium10_fields?: string[] | null
+  metric_sources?: Record<string, string> | null
+  metric_dates?: Record<string, string> | null
+  enrichment_status?: string | null
+  missing_data?: string[] | null
   price_unreliable?: boolean | null
+  price_unavailable_reason?:
+    | 'api_no_price'
+    | 'pricing_forbidden'
+    | 'pricing_unsupported_account_type'
+    | 'pricing_throttled'
+    | 'pricing_failed'
+    | 'price_unreliable'
+    | 'invalid_price'
+    | null
 }
 
 export type CompetitorSnapshot = ProductSnapshot
@@ -1093,30 +1110,6 @@ export interface ComparisonMatrixResponse {
   dimensions: ComparisonDimension[]
   overall_score: number | null
   opportunities: Array<'price' | 'bsr' | 'reviews' | 'rating'>
-}
-
-// Market Tracker 360 types
-export interface MarketSearchResult {
-  bsr_category?: string | null
-  asin: string
-  title: string | null
-  brand: string | null
-  category: string | null
-  price: number | null
-  bsr: number | null
-  review_count: number | null
-  rating: number | null
-  missing_data?: string[] | null
-  price_unreliable?: boolean | null
-  price_unavailable_reason?:
-    | 'api_no_price'
-    | 'pricing_forbidden'
-    | 'pricing_unsupported_account_type'
-    | 'pricing_throttled'
-    | 'pricing_failed'
-    | 'price_unreliable'
-    | 'invalid_price'
-    | null
 }
 
 export interface MarketSearchResponse {

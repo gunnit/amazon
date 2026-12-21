@@ -20,8 +20,9 @@ client trips a circuit breaker and the platform falls back to Amazon-only data.
 Amazon data always wins: fills only touch fields that are still ``None``, and
 every filled field is recorded in the snapshot's ``helium10_fields``
 provenance list because Helium 10 values are modeled estimates refreshed
-~daily, not live marketplace data. Market Research gap-filling is off unless
-``HELIUM10_MARKET_RESEARCH_FILL`` is set, to keep the monthly quota for decks.
+~daily, not live marketplace data. Automatic Market Research gap filling requires
+``HELIUM10_MARKET_RESEARCH_FILL``. Users may also request a single lookup for
+their selected ASIN, including a product in their own catalog.
 """
 
 import json

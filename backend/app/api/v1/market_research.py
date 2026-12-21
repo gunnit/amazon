@@ -2,6 +2,7 @@
 import asyncio
 from datetime import datetime
 import logging
+import re
 import time
 from typing import List, Optional
 from uuid import UUID
@@ -28,6 +29,7 @@ from app.services.market_research_service import (
     process_report_background,
     _backfill_missing_prices,
     _detect_sentinel_prices,
+    _metric_value,
     _flag_sentinel_prices,
 )
 from app.config import settings
@@ -68,13 +70,7 @@ def _mark_missing_price(row: dict, reason: str) -> None:
 
 
 def _coerce_positive_price(value) -> Optional[float]:
-    try:
-        price = float(value)
-    except (TypeError, ValueError):
-        return None
-    if price <= 0:
-        return None
-    return price
+    return _metric_value("price", value)
 
 
 def _report_to_response(report) -> MarketResearchResponse:
@@ -415,6 +411,90 @@ async def delete_report(
     return {"status": "deleted"}
 
 
+_REFERENCE_FIELDS = ("price", "rating", "review_count")
+
+
+def _reference_asin(data: MarketSearchRequest) -> str | None:
+    """Recognize pasted ASINs without changing intentional brand searches."""
+    if data.search_type == "brand":
+        return None
+    query = data.query.strip().upper()
+    link = re.match(
+        r"^(?:HTTPS?://)?(?:WWW\.|M\.)?AMAZON\.[A-Z]{2,3}(?:\.[A-Z]{2})?/"
+        r"(?:[^?#]*/)?(?:DP|GP/PRODUCT)/([A-Z0-9]{10})(?:[/?#]|$)", query,
+    )
+    if link:
+        return link.group(1)
+    if re.fullmatch(r"B0[A-Z0-9]{8}", query):
+        return query
+    if data.search_type == "asin":
+        if not re.fullmatch(r"[A-Z0-9]{10}", query):
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Invalid ASIN")
+        return query
+    return None
+
+
+def _fill_reference_from_helium(item: dict, organization_id: UUID, country: str) -> None:
+    """One opt-in lookup, scoped to this organization's requested ASIN and store."""
+    try:
+        provider = helium10.get_brand_client(organization_id)
+        if not provider or not provider.available:
+            item["enrichment_status"] = "not_connected"
+            return
+        asin = item["asin"]
+        payload = provider.get_listing_details(asin, country, strict=True)
+        metrics = helium10.extract_metrics(payload, asin=asin, country=country)
+    except helium10.Helium10QuotaError:
+        item["enrichment_status"] = "quota_exceeded"
+        return
+    except Exception as exc:
+        logger.warning("ASIN metric lookup unavailable (%s)", type(exc).__name__)
+        item["enrichment_status"] = "unavailable"
+        return
+
+    filled = []
+    for key in _REFERENCE_FIELDS:
+        value = _metric_value(key, metrics.get(key))
+        if item.get(key) is None and value is not None:
+            item[key] = value
+            item.setdefault("metric_sources", {})[key] = "helium10"
+            filled.append(key)
+    if filled:
+        item["helium10_fields"] = sorted(filled)
+    if any(item.get(k) is None for k in _REFERENCE_FIELDS):
+        item["enrichment_status"] = "no_data"
+
+
+async def _complete_reference(db, account, item: dict, enrich: bool | None) -> None:
+    from app.services.market_search_evidence import fill_saved_metrics
+    from app.models.product import Product
+
+    for key in _REFERENCE_FIELDS:
+        item[key] = _metric_value(key, item.get(key))
+        if item[key] is not None:
+            item.setdefault("metric_sources", {})[key] = "amazon"
+    await fill_saved_metrics(db, account, item)
+    if any(item.get(k) is None for k in _REFERENCE_FIELDS):
+        # Automatic enrichment remains competitor-only. A user can request
+        # the exact product in their own catalog from either ASIN search tab.
+        if enrich is None and settings.HELIUM10_MARKET_RESEARCH_FILL:
+            owned = await db.execute(sa_select(Product.id).where(
+                Product.account_id == account.id, Product.asin == item["asin"]
+            ).limit(1))
+            enrich = owned.scalar_one_or_none() is None
+            if not enrich:
+                item["enrichment_status"] = "own_catalog"
+        if enrich:
+            await asyncio.to_thread(
+                _fill_reference_from_helium, item, account.organization_id, account.marketplace_country.upper()
+            )
+        else:
+            item.setdefault("enrichment_status", "disabled")
+    if item["price"] is not None:
+        item.pop("price_unavailable_reason", None)
+    item["missing_data"] = [k for k in (*_REFERENCE_FIELDS, "bsr") if item.get(k) is None] or None
+
+
 @router.post("/market-search", response_model=MarketSearchResponse)
 async def market_search(
     data: MarketSearchRequest,
@@ -433,6 +513,8 @@ async def market_search(
     from app.core.amazon.credentials import resolve_credentials
     from app.models.user import Organization
     from app.models.product import Product
+
+    reference = _reference_asin(data)
 
     # Verify account belongs to org
     result = await db.execute(
@@ -489,7 +571,7 @@ async def market_search(
                 prices[str(asin).upper()] = price
         return prices
 
-    async def _priced_results(items: List[dict], limit: int) -> List[dict]:
+    async def _priced_results(items: List[dict], limit: int, *, selected=False) -> List[dict]:
         """Return up to ``limit`` catalog results, enriching with Pricing API data when possible.
 
         Products without a price are still returned. The previous behaviour
@@ -498,6 +580,7 @@ async def market_search(
         403s, or items with no live offers). Missing fields are flagged via
         ``missing_data`` so the UI can display "N/A" markers explicitly.
         """
+        items = items[:limit]
         missing_price_asins = [
             item["asin"]
             for item in items
@@ -509,7 +592,7 @@ async def market_search(
             pricing_failure_reason = "pricing_unsupported_account_type"
         else:
             try:
-                price_map = client.get_market_prices_for_asins(missing_price_asins)
+                price_map = await asyncio.to_thread(client.get_market_prices_for_asins, missing_price_asins) if missing_price_asins else {}
             except Exception as exc:
                 pricing_failure_reason = _classify_market_search_pricing_failure(exc)
                 logger.warning(
@@ -523,7 +606,7 @@ async def market_search(
             for asin in missing_price_asins
             if price_map.get(str(asin).upper()) is None
         ]
-        internal_price_map = await _load_internal_price_fallbacks(still_missing)
+        internal_price_map = {} if selected else await _load_internal_price_fallbacks(still_missing)
 
         enriched_items: List[dict] = []
         for item in items[:limit]:
@@ -555,6 +638,13 @@ async def market_search(
                 enriched["missing_data"] = missing_fields
 
             enriched_items.append(enriched)
+
+        if selected:
+            await _complete_reference(db, account, enriched_items[0], data.enrich_asin)
+            return enriched_items
+        # A single-ASIN search must never fan out to paid related lookups.
+        if reference:
+            return enriched_items
 
         # Helium 10 last: fills fields Amazon never returns here (rating,
         # review_count, sales estimates) and still-missing prices. Amazon
@@ -588,31 +678,30 @@ async def market_search(
     from app.core.exceptions import AmazonAPIError
 
     try:
-        if data.search_type == "asin":
-            # For ASIN search: get the specific product + discover competitors
+        if reference:
             from app.services.market_research_service import _fetch_product_data
-            # The batch below applies optional organization-scoped enrichment once.
-            product = _fetch_product_data(client, data.query.upper(), enrich_third_party=False)
-            results = await _priced_results([product], limit=1)
-
-            # Also discover related products using the product title
-            title = product.get("title", "")
-            if title:
-                related = client.search_catalog_by_keyword(
-                    title[:80],
-                    max_results=MARKET_SEARCH_CANDIDATE_LIMIT,
-                )
-                related = [item for item in related if item["asin"] != data.query.upper()]
-                results.extend(
-                    await _priced_results(
-                        related,
-                        limit=max(MARKET_SEARCH_RESULT_LIMIT - len(results), 0),
+            product = await asyncio.to_thread(
+                _fetch_product_data, client, reference, enrich_third_party=False
+            )
+            if str(product.get("asin", "")).strip().upper() != reference:
+                raise AmazonAPIError("Unexpected ASIN for the requested product")
+            product["asin"] = reference
+            results = await _priced_results([product], limit=1, selected=True)
+            title = product.get("title")
+            if title and not data.reference_only:
+                try:
+                    related = await asyncio.to_thread(
+                        client.search_catalog_by_keyword, title[:80], max_results=MARKET_SEARCH_CANDIDATE_LIMIT
                     )
-                )
+                except Exception as exc:
+                    logger.warning("Related product lookup unavailable (%s)", type(exc).__name__)
+                    related = []
+                related = [r for r in related if r.get("asin") and r["asin"].upper() != reference]
+                results.extend(await _priced_results(related, limit=MARKET_SEARCH_RESULT_LIMIT - 1))
         else:
             # keyword or brand search
-            raw_results = client.search_catalog_by_keyword(
-                data.query,
+            raw_results = await asyncio.to_thread(
+                client.search_catalog_by_keyword, data.query,
                 max_results=MARKET_SEARCH_CANDIDATE_LIMIT,
             )
             results = await _priced_results(raw_results, limit=MARKET_SEARCH_RESULT_LIMIT)
@@ -662,6 +751,9 @@ async def market_search(
             estimated_monthly_sales=r.get("estimated_monthly_sales"),
             estimated_revenue=r.get("estimated_revenue"),
             helium10_fields=r.get("helium10_fields"),
+            metric_sources=r.get("metric_sources"),
+            metric_dates=r.get("metric_dates"),
+            enrichment_status=r.get("enrichment_status"),
             missing_data=r.get("missing_data") or None,
             price_unreliable=r.get("price_unreliable") or None,
             price_unavailable_reason=r.get("price_unavailable_reason"),
@@ -672,6 +764,6 @@ async def market_search(
     return MarketSearchResponse(
         results=search_results,
         total_found=len(search_results),
-        query=data.query,
-        search_type=data.search_type,
+        query=reference or data.query,
+        search_type="asin" if reference else data.search_type,
     )

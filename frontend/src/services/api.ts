@@ -1494,8 +1494,11 @@ export const marketResearchApi = {
     search_type: string
     query: string
     language?: string
+    enrich_asin?: boolean
+    reference_only?: boolean
   }): Promise<MarketSearchResponse> => {
-    const response = await api.post('/market-research/market-search', params)
+    // A single ASIN can require sequential catalog, pricing and Helium 10 requests.
+    const response = await api.post('/market-research/market-search', params, { timeout: 90000 })
     return response.data
   },
 }

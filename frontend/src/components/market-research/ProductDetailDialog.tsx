@@ -9,14 +9,17 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog'
 import { useTranslation } from '@/i18n'
-import { ResearchMarketplace, formatMarketPrice } from '@/lib/market-research'
+import { ResearchMarketplace, isUsablePrice } from '@/lib/market-research'
+import { AMAZON_STORES } from '@/lib/amazonStores'
+import ProductMetrics from './ProductMetrics'
 import type { MarketSearchResult } from '@/types'
 
 interface ProductDetailDialogProps {
   product: MarketSearchResult | null
+  rows: MarketSearchResult[]
   open: boolean
   onClose: () => void
-  onSelectAsReference: (product: MarketSearchResult) => void
+  onSelectAsReference?: (product: MarketSearchResult) => void
   averagePrice: number | null
   averageBsr: number | null
 }
@@ -46,6 +49,7 @@ function formatDiff(
 
 export default function ProductDetailDialog({
   product,
+  rows,
   open,
   onClose,
   onSelectAsReference,
@@ -57,7 +61,9 @@ export default function ProductDetailDialog({
 
   if (!product) return null
 
-  const priceDiff = product.price != null && !product.price_unreliable && averagePrice != null
+  const country = marketplace?.toUpperCase()
+  const store = AMAZON_STORES[country === 'GB' ? 'UK' : country || '']
+  const priceDiff = product.price != null && !product.price_unreliable && isUsablePrice(product.price, rows) && averagePrice != null
     ? formatDiff(product.price, averagePrice, true, t)
     : null
 
@@ -67,7 +73,7 @@ export default function ProductDetailDialog({
 
   return (
     <Dialog open={open} onOpenChange={(o) => { if (!o) onClose() }}>
-      <DialogContent className="sm:max-w-lg">
+      <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-lg">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
             <Target className="h-5 w-5 text-primary" />
@@ -100,38 +106,24 @@ export default function ProductDetailDialog({
             )}
           </div>
 
-          {/* Metrics grid */}
-          <div className="grid grid-cols-2 gap-3">
-            {/* Price */}
-            <div className="rounded-lg border p-3 space-y-1">
-              <p className="text-xs text-muted-foreground">{t('marketResearch.price')}</p>
-              <p className="text-lg font-bold">
-                {product.price != null && !product.price_unreliable
-                  ? formatMarketPrice(product.price, marketplace)
-                  : product.price_unreliable
-                    ? t('marketResearch.priceUnreliable')
-                    : '—'}
-              </p>
-              {priceDiff && (
-                <p className={`text-xs ${priceDiff.color}`}>{priceDiff.text}</p>
-              )}
-            </div>
-
-            {/* BSR */}
-            <div className="rounded-lg border p-3 space-y-1">
-              <p className="text-xs text-muted-foreground">{t('marketResearch.bsr')}</p>
-              <p className="text-lg font-bold">
-                {product.bsr != null ? product.bsr.toLocaleString() : '--'}
-              </p>
-              {bsrDiff && (
-                <p className={`text-xs ${bsrDiff.color}`}>{bsrDiff.text}</p>
-              )}
-            </div>
-          </div>
+          <ProductMetrics
+            product={product}
+            rows={rows}
+            priceNote={priceDiff && <p className={`text-xs font-normal ${priceDiff.color}`}>{priceDiff.text}</p>}
+            bsr={(
+              <div className="rounded-lg border p-3 space-y-1">
+                <dt className="text-xs text-muted-foreground">{t('marketResearch.bsr')}</dt>
+                <dd className="text-lg font-bold">
+                  {product.bsr != null ? product.bsr.toLocaleString() : t('marketResearch.noData')}
+                  {bsrDiff && <p className={`text-xs font-normal ${bsrDiff.color}`}>{bsrDiff.text}</p>}
+                </dd>
+              </div>
+            )}
+          />
 
           {/* Actions */}
-          <div className="flex gap-2 pt-2">
-            <Button
+          <div className="flex flex-wrap gap-2 pt-2">
+            {onSelectAsReference && <Button
               className="flex-1"
               onClick={() => {
                 onSelectAsReference(product)
@@ -140,20 +132,20 @@ export default function ProductDetailDialog({
             >
               <Target className="mr-2 h-4 w-4" />
               {t('marketTracker.selectAsReference')}
-            </Button>
-            <Button
+            </Button>}
+            {store && /^[A-Z0-9]{10}$/i.test(product.asin) && <Button
               variant="outline"
               asChild
             >
               <a
-                href={`https://www.amazon.com/dp/${product.asin}`}
+                href={`https://www.${store}/dp/${product.asin}`}
                 target="_blank"
                 rel="noopener noreferrer"
               >
                 <ExternalLink className="mr-2 h-4 w-4" />
                 {t('marketTracker.openOnAmazon')}
               </a>
-            </Button>
+            </Button>}
           </div>
         </div>
       </DialogContent>

@@ -27,7 +27,7 @@ import {
 import { useToast } from '@/components/ui/use-toast'
 import { marketResearchApi, accountsApi, catalogApi } from '@/services/api'
 import { cn, formatDate, formatNumber, formatPercent } from '@/lib/utils'
-import { ResearchMarketplace, formatMarketPrice, hasCompetitiveMetrics, usablePrices } from '@/lib/market-research'
+import { ResearchMarketplace, formatMarketPrice, hasCompetitiveMetrics, productToSnapshot, usablePrices } from '@/lib/market-research'
 import { useTranslation } from '@/i18n'
 import { translateProgressStep } from '@/lib/progressSteps'
 import { useLanguageStore } from '@/store/languageStore'
@@ -42,6 +42,7 @@ import PriceDistributionChart from '@/components/market-research/PriceDistributi
 import BsrPositionChart from '@/components/market-research/BsrPositionChart'
 import MarketSearchResultsTable from '@/components/market-research/MarketSearchResultsTable'
 import ProductDetailDialog from '@/components/market-research/ProductDetailDialog'
+import ProductMetrics from '@/components/market-research/ProductMetrics'
 import PdfExportButton from '@/components/market-research/PdfExportButton'
 import type {
   AmazonAccount,
@@ -180,6 +181,7 @@ export default function MarketResearch() {
   const [activeTab, setActiveTab] = useState<'product-analysis' | 'market-search' | 'competitor-tracking'>('product-analysis')
   const [selectedReportId, setSelectedReportId] = useState<string | null>(null)
   const [marketTrackerState, setMarketTrackerState] = useState<MarketTrackerState>({
+    enrichAsin: true,
     searchType: 'keyword',
     searchQuery: '',
     searchResults: null,
@@ -198,6 +200,7 @@ export default function MarketResearch() {
   const { toast } = useToast()
   const { t } = useTranslation()
   const reportSectionRef = useRef<HTMLDivElement | null>(null)
+  const searchSectionRef = useRef<HTMLDivElement | null>(null)
   const priceDistChartRef = useRef<HTMLDivElement>(null)
   const bsrChartRef = useRef<HTMLDivElement>(null)
 
@@ -258,6 +261,12 @@ export default function MarketResearch() {
 
   // ── Mutations ──
 
+  const productLookup = useMutation({ mutationFn: marketResearchApi.marketSearch, retry: false })
+  const productSnapshot = productLookup.variables?.account_id === selectedAccount &&
+    productLookup.variables.query === selectedProductAsin
+    ? productLookup.data?.results.find(row => row.asin.toUpperCase() === selectedProductAsin.toUpperCase())
+    : undefined
+
   const generateMutation = useMutation({
     mutationFn: (params: {
       source_asin?: string
@@ -294,6 +303,12 @@ export default function MarketResearch() {
 
   // ── Handlers ──
 
+  const selectProduct = (asin: string) => {
+    // Detach any pending lookup so a late response cannot attach to a new selection.
+    productLookup.reset()
+    setSelectedProductAsin(asin)
+  }
+
   const handleGenerate = () => {
     if (!selectedAccount) {
       toast({ variant: 'destructive', title: t('marketResearch.selectAccountError') })
@@ -305,14 +320,16 @@ export default function MarketResearch() {
       source_asin: selectedProductAsin,
       account_id: selectedAccount,
       language: analysisLanguage,
+      ...(productSnapshot ? { market_search_results: [productSnapshot] } : {}),
       ...(extraAsins.length > 0 ? { extra_competitor_asins: extraAsins } : {}),
     })
   }
 
   const handleAccountChange = (accountId: string) => {
     setSelectedAccount(accountId)
-    setSelectedProductAsin('')
+    selectProduct('')
     setMarketTrackerState({
+      enrichAsin: marketTrackerState.enrichAsin,
       searchType: 'keyword',
       searchQuery: '',
       searchResults: null,
@@ -348,22 +365,24 @@ export default function MarketResearch() {
   const reportIsMarketSearch = isMarketSearchReport(selectedReport)
 
   const selectedProduct = products?.find((p) => p.asin === selectedProductAsin)
+  const catalogPreview = selectedProduct && (productSnapshot ?? productToSnapshot(selectedProduct))
+  const searchAgain = () => {
+    if (!selectedReport?.product_snapshot) return
+    setSelectedAccount(selectedReport.account_id)
+    selectProduct('')
+    setSelectedReportId(null)
+    setMarketTrackerState({
+      enrichAsin: marketTrackerState.enrichAsin,
+      searchType: 'asin',
+      searchQuery: selectedReport.product_snapshot.asin,
+      searchResults: null,
+      referenceAsin: null,
+    })
+    setActiveTab('market-search')
+    window.requestAnimationFrame(() => searchSectionRef.current?.scrollIntoView({ block: 'start' }))
+  }
   const historicalMarketResults: MarketSearchResult[] = reportIsMarketSearch && selectedReport?.product_snapshot
-    ? [
-        selectedReport.product_snapshot,
-        ...(selectedReport.competitor_data || []),
-      ].map((item) => ({
-        asin: item.asin,
-        title: item.title,
-        brand: item.brand,
-        category: item.category,
-        price: item.price,
-        price_unreliable: item.price_unreliable,
-        bsr: item.bsr,
-        bsr_category: item.bsr_category,
-        review_count: item.review_count,
-        rating: item.rating,
-      }))
+    ? [selectedReport.product_snapshot, ...(selectedReport.competitor_data || [])]
     : []
   const historicalPrices = usablePrices(historicalMarketResults)
   const historicalBsrs = comparableRanks(historicalMarketResults).map((item) => item.bsr!)
@@ -507,7 +526,7 @@ export default function MarketResearch() {
                 <label className="text-sm font-medium">{t('marketResearch.selectProduct')}</label>
                 <Select
                   value={selectedProductAsin}
-                  onValueChange={setSelectedProductAsin}
+                  onValueChange={selectProduct}
                   disabled={!selectedAccount || productsLoading}
                 >
                   <SelectTrigger className="w-[400px]">
@@ -546,6 +565,34 @@ export default function MarketResearch() {
                 </div>
               )}
 
+              {catalogPreview && (
+                <div className="space-y-3">
+                  <ProductMetrics product={catalogPreview} />
+                  <div className="flex flex-wrap items-center gap-3">
+                    <Button
+                      type="button"
+                      variant="outline"
+                      disabled={productLookup.isPending || generateMutation.isPending}
+                      onClick={() => productLookup.mutate({
+                        account_id: selectedAccount,
+                        search_type: 'asin',
+                        query: selectedProductAsin,
+                        language: analysisLanguage,
+                        enrich_asin: true,
+                        reference_only: true,
+                      })}
+                    >
+                      {productLookup.isPending && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
+                      {t('marketResearch.completeAsin')}
+                    </Button>
+                    <p className="max-w-lg text-xs text-muted-foreground">{t('marketResearch.completeAsinHelp')}</p>
+                  </div>
+                  {(productLookup.isError || (productLookup.isSuccess && !productSnapshot)) && (
+                    <p role="alert" className="text-sm text-destructive">{t('marketResearch.completeAsinFailed')}</p>
+                  )}
+                </div>
+              )}
+
               {/* Advanced: extra ASINs */}
               <button
                 type="button"
@@ -565,7 +612,7 @@ export default function MarketResearch() {
 
               <Button
                 onClick={handleGenerate}
-                disabled={generateMutation.isPending || !selectedAccount || !selectedProductAsin}
+                disabled={generateMutation.isPending || productLookup.isPending || !selectedAccount || !selectedProductAsin}
                 className="mt-2"
               >
                 {generateMutation.isPending ? (
@@ -582,8 +629,9 @@ export default function MarketResearch() {
         </TabsContent>
 
         {/* ── Tab 2: Market Tracker 360 ── */}
-        <TabsContent value="market-search">
+        <TabsContent value="market-search" ref={searchSectionRef}>
           <MarketTracker
+            key={selectedAccount}
             selectedAccount={selectedAccount}
             analysisLanguage={analysisLanguage}
             state={marketTrackerState}
@@ -721,7 +769,6 @@ export default function MarketResearch() {
                     <MarketSearchResultsTable
                       results={historicalMarketResults}
                       referenceAsin={selectedReport.product_snapshot?.asin || null}
-                      onSelectReference={() => {}}
                       onProductClick={(product) => {
                         setHistoricalMarketProduct(product)
                         setHistoricalMarketDialogOpen(true)
@@ -750,6 +797,15 @@ export default function MarketResearch() {
                       <p className="mt-2 text-sm">
                         {selectedReport.product_snapshot.title || selectedReport.title || '—'}
                       </p>
+                      <div className="mt-3">
+                        <ProductMetrics product={selectedReport.product_snapshot} rows={reportSnapshots} />
+                      </div>
+                      {accounts?.some(account => account.id === selectedReport.account_id && account.is_active) && (
+                        <Button size="sm" variant="outline" className="mt-3" onClick={searchAgain}>
+                          <Search className="mr-2 h-4 w-4" />
+                          {t('marketTracker.searchAgain')}
+                        </Button>
+                      )}
                     </div>
                     <div className="rounded-lg border p-4">
                       <p className="text-xs font-medium text-muted-foreground">
@@ -1203,9 +1259,9 @@ export default function MarketResearch() {
 
       <ProductDetailDialog
         product={historicalMarketProduct}
+        rows={historicalMarketResults}
         open={historicalMarketDialogOpen}
         onClose={() => setHistoricalMarketDialogOpen(false)}
-        onSelectAsReference={() => {}}
         averagePrice={historicalAvgPrice}
         averageBsr={historicalAvgBsr}
       />

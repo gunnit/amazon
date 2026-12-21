@@ -15,6 +15,7 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 import { useToast } from '@/components/ui/use-toast'
+import { asinFromAmazonUrl } from '@/lib/amazonStores'
 import { marketResearchApi } from '@/services/api'
 import { useTranslation } from '@/i18n'
 import { usablePrices } from '@/lib/market-research'
@@ -24,11 +25,13 @@ import MarketSearchResultsTable from './MarketSearchResultsTable'
 import PriceDistributionChart from './PriceDistributionChart'
 import BsrPositionChart from './BsrPositionChart'
 import ProductDetailDialog from './ProductDetailDialog'
-import type { MarketSearchResult, MarketSearchResponse } from '@/types'
+import ProductMetrics from './ProductMetrics'
+import type { MarketSearchResult } from '@/types'
 
 export interface MarketTrackerState {
   searchType: 'keyword' | 'brand' | 'asin'
   searchQuery: string
+  enrichAsin: boolean
   searchResults: MarketSearchResult[] | null
   referenceAsin: string | null
 }
@@ -61,8 +64,16 @@ export default function MarketTracker({
 
   const [detailProduct, setDetailProduct] = useState<MarketSearchResult | null>(null)
   const [detailOpen, setDetailOpen] = useState(false)
-
-  const { searchType, searchQuery, searchResults, referenceAsin } = state
+  const { searchType, searchQuery, searchResults, referenceAsin, enrichAsin } = state
+  const input = searchQuery.trim()
+  const asin = searchType === 'brand' ? undefined : asinFromAmazonUrl(input) ?? (
+    (searchType === 'asin' && /^[A-Z0-9]{10}$/i.test(input)) ||
+    (searchType === 'keyword' && /^B0[A-Z0-9]{8}$/i.test(input))
+      ? input.toUpperCase() : undefined
+  )
+  const query = asin || input
+  const type = asin ? 'asin' : searchType
+  const reference = searchResults?.find(result => result.asin === referenceAsin)
 
   const patchState = (patch: Partial<MarketTrackerState>) => {
     onStateChange({
@@ -72,32 +83,7 @@ export default function MarketTracker({
   }
 
   const searchMutation = useMutation({
-    mutationFn: (params: {
-      account_id: string
-      search_type: string
-      query: string
-      language?: string
-    }) => marketResearchApi.marketSearch(params),
-    onSuccess: (data: MarketSearchResponse) => {
-      if (data.results.length > 0) {
-        onStateChange({
-          ...state,
-          searchResults: data.results,
-          referenceAsin: data.results[0].asin,
-        })
-      } else {
-        onStateChange({
-          ...state,
-          searchResults: data.results,
-          referenceAsin: null,
-        })
-        toast({
-          variant: 'destructive',
-          title: t('marketTracker.noResults'),
-          description: t('marketTracker.noResultsDesc'),
-        })
-      }
-    },
+    mutationFn: marketResearchApi.marketSearch,
     onError: (error: unknown) => {
       console.error('Market search error:', error)
       // Extract detail from various possible error shapes
@@ -126,7 +112,11 @@ export default function MarketTracker({
       toast({ variant: 'destructive', title: t('marketResearch.selectAccountError') })
       return
     }
-    if (!searchQuery.trim()) return
+    if (!query || searchMutation.isPending) return
+    if (type === 'asin' && !asin) {
+      toast({ variant: 'destructive', title: t('marketTracker.asinInvalid') })
+      return
+    }
 
     patchState({
       searchResults: null,
@@ -135,14 +125,21 @@ export default function MarketTracker({
 
     searchMutation.mutate({
       account_id: selectedAccount,
-      search_type: searchType,
-      query: searchQuery.trim(),
+      search_type: type,
+      query,
       language: analysisLanguage,
+      ...(asin ? { enrich_asin: enrichAsin } : {}),
+    }, {
+      // The per-search callback is discarded when this account's panel unmounts.
+      onSuccess: ({ results }) => {
+        const match = asin ? results.find(row => row.asin.toUpperCase() === asin) : results[0]
+        patchState({ searchResults: results, referenceAsin: match?.asin ?? null })
+      },
     })
   }
 
   const handleGenerateFromSearch = () => {
-    if (!searchQuery.trim()) return
+    if (!query || !reference) return
     const competitorAsins = (searchResults || [])
       .filter((product) => product.asin !== referenceAsin)
       .map((product) => product.asin)
@@ -155,9 +152,9 @@ export default function MarketTracker({
       .slice(0, 11)
 
     onGenerateReport({
-      search_query: searchQuery.trim(),
-      search_type: searchType,
-      ...(referenceAsin ? { source_asin: referenceAsin } : {}),
+      search_query: query,
+      search_type: type,
+      source_asin: reference.asin,
       ...(competitorAsins.length > 0 ? { market_competitor_asins: competitorAsins } : {}),
       ...(selectedSnapshots.length > 0 ? { market_search_results: selectedSnapshots } : {}),
     })
@@ -197,7 +194,8 @@ export default function MarketTracker({
               <label className="text-sm font-medium">{t('marketTracker.searchType')}</label>
               <Select
                 value={searchType}
-                onValueChange={(v) => patchState({ searchType: v as 'keyword' | 'brand' | 'asin' })}
+                disabled={searchMutation.isPending}
+                onValueChange={(v) => patchState({ searchType: v as MarketTrackerState['searchType'], searchResults: null, referenceAsin: null })}
               >
                 <SelectTrigger className="w-[150px]">
                   <SelectValue />
@@ -211,7 +209,7 @@ export default function MarketTracker({
             </div>
 
             <div className="space-y-1.5 flex-1 min-w-[250px]">
-              <label className="text-sm font-medium">
+              <label htmlFor="market-query" className="text-sm font-medium">
                 {searchType === 'keyword'
                   ? t('marketTracker.enterKeyword')
                   : searchType === 'brand'
@@ -219,8 +217,10 @@ export default function MarketTracker({
                     : t('marketTracker.enterAsin')}
               </label>
               <Input
+                id="market-query"
                 value={searchQuery}
-                onChange={(e) => patchState({ searchQuery: e.target.value })}
+                disabled={searchMutation.isPending}
+                onChange={(e) => patchState({ searchQuery: e.target.value, searchResults: null, referenceAsin: null })}
                 placeholder={
                   searchType === 'keyword'
                     ? 'e.g. wireless earbuds'
@@ -247,6 +247,22 @@ export default function MarketTracker({
               {searchMutation.isPending ? t('marketTracker.searching') : t('marketTracker.searchMarket')}
             </Button>
           </div>
+
+          {asin && (
+            <label className="flex items-start gap-2 text-sm">
+              <input
+                type="checkbox"
+                className="mt-1 accent-primary"
+                checked={enrichAsin}
+                onChange={event => patchState({ enrichAsin: event.target.checked })}
+                disabled={searchMutation.isPending}
+              />
+              <span>
+                {t('marketTracker.fillAsin', { asin })}
+                <span className="block text-xs text-muted-foreground">{t('marketTracker.fillAsinHint')}</span>
+              </span>
+            </label>
+          )}
 
           {/* Loading skeleton */}
           {searchMutation.isPending && (
@@ -290,12 +306,12 @@ export default function MarketTracker({
                     {searchResults.length} {t('marketTracker.totalProducts').toLowerCase()}
                   </h3>
                   <Badge variant="outline" className="text-xs">
-                    {searchType}: {searchQuery}
+                    {type}: {query}
                   </Badge>
                 </div>
                 <Button
                   onClick={handleGenerateFromSearch}
-                  disabled={isGenerating}
+                  disabled={isGenerating || !reference}
                   size="sm"
                 >
                   {isGenerating ? (
@@ -307,34 +323,37 @@ export default function MarketTracker({
                 </Button>
               </div>
 
-              {/* Overview stats */}
-              <MarketOverviewStats results={searchResults} />
+              {reference ? (
+                <section aria-label={t('marketTracker.referenceTitle')} className="space-y-3 rounded-lg border bg-primary/5 p-4">
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="space-y-1">
+                      <p className="text-sm font-semibold">{t('marketTracker.referenceTitle')}</p>
+                      <p className="text-sm text-muted-foreground">
+                        {reference.title || t('marketTracker.referenceDesc')}
+                      </p>
+                    </div>
+                    <Badge variant="default">{referenceAsin}</Badge>
+                  </div>
+                  <ProductMetrics product={reference} rows={searchResults} />
+                  <p className="text-xs text-muted-foreground">
+                    {t('marketTracker.referenceHelp')}
+                  </p>
+                </section>
+              ) : asin && (
+                <Alert>
+                  <Info className="h-4 w-4" />
+                  <AlertDescription>{t('marketTracker.asinMissing', { asin })}</AlertDescription>
+                </Alert>
+              )}
 
-              {/* Only price is available for these results — be honest about it. */}
-              {!searchResults.some(
+              <MarketOverviewStats results={searchResults} />
+              {prices.length > 0 && !searchResults.some(
                 (r) => r.bsr != null || r.review_count != null || r.rating != null
               ) && (
                 <Alert>
                   <Info className="h-4 w-4" />
                   <AlertDescription>{t('marketTracker.priceOnlyNote')}</AlertDescription>
                 </Alert>
-              )}
-
-              {referenceAsin && (
-                <div className="rounded-lg border bg-primary/5 p-4">
-                  <div className="flex flex-wrap items-start justify-between gap-3">
-                    <div className="space-y-1">
-                      <p className="text-sm font-semibold">{t('marketTracker.referenceTitle')}</p>
-                      <p className="text-sm text-muted-foreground">
-                        {t('marketTracker.referenceDesc')}
-                      </p>
-                    </div>
-                    <Badge variant="default">{referenceAsin}</Badge>
-                  </div>
-                  <p className="mt-3 text-xs text-muted-foreground">
-                    {t('marketTracker.referenceHelp')}
-                  </p>
-                </div>
               )}
 
               {/* Charts */}
@@ -358,6 +377,7 @@ export default function MarketTracker({
       {/* Product detail dialog */}
       <ProductDetailDialog
         product={detailProduct}
+        rows={searchResults ?? []}
         open={detailOpen}
         onClose={() => setDetailOpen(false)}
         onSelectAsReference={handleSelectReference}
