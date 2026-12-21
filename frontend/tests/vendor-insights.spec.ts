@@ -1,5 +1,8 @@
 import { expect, test, type Page } from '@playwright/test'
 
+// Run this panel suite with VITE_VENDOR_ANALYTICS=true on both Vite and Playwright.
+test.skip(process.env.VITE_VENDOR_ANALYTICS !== 'true', 'Vendor Analytics is hidden by default')
+
 const vendor = '10000000-0000-4000-8000-000000000011'
 const second = '10000000-0000-4000-8000-000000000012'
 const seller = '10000000-0000-4000-8000-000000000013'

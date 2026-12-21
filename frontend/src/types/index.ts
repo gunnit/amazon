@@ -306,6 +306,8 @@ export interface DashboardKPIs {
   total_units: MetricValue
   total_orders: MetricValue
   average_order_value: MetricValue
+  average_unit_revenue?: number | null
+  units_per_reporting_day?: number | null
   return_rate: MetricValue
   total_ad_spend: MetricValue
   roas: MetricValue
@@ -555,6 +557,7 @@ export interface ReturnReasonBreakdown {
 
 export interface ReturnAsinMetric {
   asin: string
+  title?: string | null
   sku: string | null
   quantity_returned: number
   primary_reason: string | null

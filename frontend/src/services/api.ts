@@ -709,7 +709,7 @@ export const analyticsApi = {
     limit?: number
     account_ids?: string[]
   }): Promise<TopPerformersResponse> => {
-    const response = await api.get('/analytics/top-performers', { params })
+    const response = await api.get('/analytics/top-performers', { params, timeout: 60000 })
     return response.data
   },
 
@@ -765,7 +765,7 @@ export const analyticsApi = {
     brand?: string
     category?: string
   }): Promise<ProductTrendsResponse> => {
-    const response = await api.get('/analytics/product-trends', { params })
+    const response = await api.get('/analytics/product-trends', { params, timeout: 60000 })
     return response.data
   },
 

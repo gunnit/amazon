@@ -29,11 +29,11 @@ from app.models.market_snapshot import FeeEstimate, PriceSnapshot
 from app.schemas.analytics import (
     DashboardKPIs, MetricValue, TrendData, TrendDataPoint,
     ComparisonDailyPoint, ComparisonMetric, ComparisonPeriod, ComparisonResponse,
-    PaginatedProductPerformance, ProductPerformance, TopPerformers,
+    PaginatedProductPerformance, ProductPerformance, ProductSearchTerms, TopPerformers,
     VendorListingIdentifiers, VendorListingSelection,
     AdvertisingInsights, AdvertisingRecommendation, CampaignDetail, HourlyOrdersData, ProductTrendsResponse,
     CampaignDay, CampaignKeywordSelection, CampaignProductSelection,
-    ProductTrendInsightsResponse,
+    ProductTrendInsightsResponse, ProductTrendItem,
     ReturnAsinMetric, ReturnReasonBreakdown, ReturnsAnalyticsResponse, ReturnsSummary,
     ReturnsTrendPoint,
     AdsVsOrganicResponse,
@@ -302,6 +302,13 @@ async def _get_sales_period_metrics(
             reason = None
         result["conversion_rate"] = units / sessions * 100 if reason is None else None
         result["conversion_reason"] = reason
+        # Keep Seller orders and Vendor shipments separate. Count actual
+        # account-days, including confirmed zeroes, never an unpublished day.
+        unit_basis = len(set(dashboard_account_types)) == 1 and row.has_units and units is not None
+        result["units_per_reporting_day"] = units / row.reported_days if unit_basis and row.reported_days else None
+        result["average_unit_revenue"] = (
+            revenue / units if unit_basis and units > 0 and row.has_revenue and revenue is not None else None
+        )
     return result
 
 
@@ -807,6 +814,8 @@ async def get_dashboard_kpis(
         total_units=_metric_value_from_comparison(units_metric),
         total_orders=_metric_value_from_comparison(orders_metric),
         average_order_value=_metric_value_from_comparison(aov_metric),
+        average_unit_revenue=None if mixed_currency else sales_current["average_unit_revenue"],
+        units_per_reporting_day=sales_current["units_per_reporting_day"],
         return_rate=_metric_value_from_comparison(_build_comparison_metric(
             "return_rate", "Return Rate", "percent", returns_current.return_rate, returns_previous.return_rate,
         )),
@@ -1001,8 +1010,10 @@ async def get_returns_analysis(
             select(
                 ReturnData.asin,
                 func.max(func.nullif(ReturnData.sku, "")).label("sku"),
+                func.max(func.nullif(func.trim(Product.title), "")).label("title"),
                 func.sum(ReturnData.quantity).label("quantity_returned"),
             )
+            .outerjoin(Product, and_(Product.account_id == ReturnData.account_id, Product.asin == ReturnData.asin))
             .where(
                 *returns_filters,
                 ReturnData.asin.is_not(None),
@@ -1030,6 +1041,7 @@ async def get_returns_analysis(
         asin_metrics_by_asin[row.asin] = ReturnAsinMetric(
             asin=row.asin,
             sku=row.sku,
+            title=row.title,
             quantity_returned=quantity_returned,
             ordered_units=ordered_units,
             return_rate=_return_rate_percent(quantity_returned, ordered_units) if row.asin in metrics.rate_asins else None,
@@ -1148,6 +1160,33 @@ async def get_comparison(
     )
 
 
+@router.get("/search-terms", response_model=ProductSearchTerms)
+async def get_search_terms(
+    current_user: CurrentUser,
+    organization: CurrentOrganization,
+    db: DbSession,
+    start_date: date = Query(default_factory=lambda: date.today() - timedelta(days=29)),
+    end_date: date = Query(default_factory=lambda: date.today()),
+    account_ids: Optional[List[UUID]] = Query(default=None),
+    asin: Optional[str] = Query(default=None, max_length=20),
+    q: Optional[str] = Query(default=None, max_length=500),
+    offset: int = Query(default=0, ge=0),
+    limit: int = Query(default=50, ge=1, le=100),
+):
+    """Brand Analytics terms for catalog ASINs in complete weeks within the date range.
+
+    Newest weeks first, then Amazon search frequency rank. Shares are percentages.
+    """
+    from app.services.product_search_terms import product_search_terms
+
+    _validate_period(start_date, end_date, "period")
+    await _validate_account_ids(db, organization.id, account_ids)
+    return await product_search_terms(
+        db, _accounts_query(organization.id, account_ids), start_date, end_date,
+        _normalize_optional_asin(asin), q, offset, limit,
+    )
+
+
 @router.get("/top-performers", response_model=TopPerformers)
 async def get_top_performers(
     current_user: CurrentUser,
@@ -1159,17 +1198,25 @@ async def get_top_performers(
     limit: int = Query(default=10, le=50),
 ):
     """Rank the same published/provisional retail series as the per-product table."""
-    units = await _product_performance_page(db, organization.id, start_date, end_date, account_ids,
-                                            0, limit, "units", "desc", None, None)
-    if not units.currency:
-        return TopPerformers(currency=None, by_revenue=[], by_units=units.items, by_growth=[])
-    if units.total <= limit:
-        by_revenue = sorted(units.items, key=lambda row: (-(row.total_revenue or 0), row.asin))
-    else:
-        revenue = await _product_performance_page(db, organization.id, start_date, end_date, account_ids,
-                                                  0, limit, "revenue", "desc", None, None)
-        by_revenue = revenue.items
-    return TopPerformers(currency=units.currency, by_revenue=by_revenue, by_units=units.items, by_growth=[])
+    return await _product_performance_page(db, organization.id, start_date, end_date, account_ids,
+                                           0, limit, "units", "desc", None, None, rankings=True)
+
+
+def _rank_product_sales(sales, limit, currency):
+    """Rank once over the full retail scope, then enrich at most two pages of ASINs."""
+    def rank(column):
+        return func.row_number().over(order_by=(column.desc().nulls_last(), sales.c.asin))
+
+    ranked = select(
+        sales,
+        rank(sales.c.total_units).label("unit_rank"),
+        (rank(sales.c.total_revenue) if currency else literal(None)).label("revenue_rank"),
+        func.sum(sales.c.total_revenue).over().label("period_revenue"),
+    ).subquery()
+    winners = ranked.c.unit_rank <= limit
+    if currency:
+        winners |= ranked.c.revenue_rank <= limit
+    return select(ranked).where(winners).cte("top_sales")
 
 
 _PER_PRODUCT_SORT_COLUMNS = {
@@ -1248,7 +1295,7 @@ async def get_per_product_performance(
 
 
 async def _product_performance_page(db, organization_id, start_date, end_date, account_ids,
-                                    offset, limit, sort_by, sort_dir, search, asin):
+                                    offset, limit, sort_by, sort_dir, search, asin, *, rankings=False):
     from app.models.amazon_account import AccountType
     from app.services.product_sku import catalog_sku, historical_skus, vendor_identifier_scope
     from app.services.catalog_service import _CURRENCY_BY_MARKETPLACE
@@ -1283,15 +1330,17 @@ async def _product_performance_page(db, organization_id, start_date, end_date, a
     reported_days, last_report_date = (await db.execute(
         select(func.count(), func.max(published_days.c.date)).select_from(published_days)
     )).one()
-    reported = (AmazonAccount.account_type == AccountType.VENDOR) | published_days.c.date.is_not(None)
+    # Only membership is needed. Joining every ASIN observation to all
+    # daily markers can trigger repeated scans on long, partitioned ranges.
+    reported = (AmazonAccount.account_type == AccountType.VENDOR) | tuple_(
+        SalesData.account_id, SalesData.date
+    ).in_(select(published_days.c.account_id, published_days.c.date))
 
     daily = (
         select(SalesData.asin, display_units_expr().label("units"), display_revenue_expr().label("revenue"),
                SalesData.total_order_items.label("orders"), reported.label("reported"),
                (AmazonAccount.account_type == AccountType.SELLER).label("seller"), SalesData.currency)
         .join(AmazonAccount, AmazonAccount.id == SalesData.account_id)
-        .outerjoin(published_days, and_(published_days.c.account_id == SalesData.account_id,
-                                       published_days.c.date == SalesData.date))
         .where(
             SalesData.account_id.in_(accounts_query),
             SalesData.account_id.not_in(exact_accounts),
@@ -1331,6 +1380,14 @@ async def _product_performance_page(db, organization_id, start_date, end_date, a
         case((func.bool_and(retail.c.seller), primary_sum(retail.c.orders)), else_=None).label("total_orders"),
     ).group_by(retail.c.asin).subquery()
 
+    if rankings:
+        sales_subq = _rank_product_sales(sales_subq, limit, currency)
+
+    def selected_products(model):
+        if rankings:
+            return [model.asin.in_(select(sales_subq.c.asin))]
+        return []
+
     ad_subq = (
         select(
             AdvertisingMetricsByAsin.asin.label("asin"),
@@ -1340,6 +1397,7 @@ async def _product_performance_page(db, organization_id, start_date, end_date, a
         )
         .where(
             AdvertisingMetricsByAsin.account_id.in_(accounts_query),
+            *selected_products(AdvertisingMetricsByAsin),
             AdvertisingMetricsByAsin.date >= start_date,
             AdvertisingMetricsByAsin.date <= end_date,
         )
@@ -1360,7 +1418,7 @@ async def _product_performance_page(db, organization_id, start_date, end_date, a
             func.max(Product.rating).label("rating"),
             func.max(Product.review_count).label("review_count"),
         )
-        .where(Product.account_id.in_(accounts_query))
+        .where(Product.account_id.in_(accounts_query), *selected_products(Product))
         .group_by(Product.asin)
     )
     product_subq = product_subq.subquery()
@@ -1382,7 +1440,8 @@ async def _product_performance_page(db, organization_id, start_date, end_date, a
             )
             .label("rn"),
         )
-        .where(PriceSnapshot.account_id.in_(accounts_query), PriceSnapshot.currency == currency)
+        .where(PriceSnapshot.account_id.in_(accounts_query), PriceSnapshot.currency == currency,
+               *selected_products(PriceSnapshot))
         .subquery()
     )
     price_subq = (
@@ -1403,7 +1462,8 @@ async def _product_performance_page(db, organization_id, start_date, end_date, a
             )
             .label("rn"),
         )
-        .where(FeeEstimate.account_id.in_(accounts_query), FeeEstimate.currency == currency)
+        .where(FeeEstimate.account_id.in_(accounts_query), FeeEstimate.currency == currency,
+               *selected_products(FeeEstimate))
         .subquery()
     )
     fee_subq = (
@@ -1422,6 +1482,7 @@ async def _product_performance_page(db, organization_id, start_date, end_date, a
         )
         .where(
             AsinEconomics.account_id.in_(accounts_query),
+            *selected_products(AsinEconomics),
             AsinEconomics.currency == currency,
             AsinEconomics.date >= start_date,
             AsinEconomics.date <= end_date,
@@ -1488,39 +1549,26 @@ async def _product_performance_page(db, organization_id, start_date, end_date, a
             sales_subq.c.asin.ilike(like) | product_subq.c.title.ilike(like) | sku.ilike(like)
         )
 
-    total_revenue_row = await db.execute(
-        select(func.coalesce(func.sum(sales_subq.c.total_revenue), 0))
-    )
-    total_revenue = float(total_revenue_row.scalar() or 0)
-
-    count_query = select(func.count()).select_from(base.subquery())
-    total = int((await db.execute(count_query)).scalar() or 0)
-
-    # Full catalog size for the scoped accounts, so the UI can clarify that the
-    # period-scoped list ("products with sales in the period") is a subset.
-    catalog_total = int(
-        (
-            await db.execute(
-                select(func.count(func.distinct(Product.asin))).where(
-                    Product.account_id.in_(accounts_query)
-                )
-            )
-        ).scalar()
-        or 0
-    )
-
-    sort_expr = {
-        "total_revenue": sales_subq.c.total_revenue,
-        "total_units": sales_subq.c.total_units,
-        "total_orders": sales_subq.c.total_orders,
-        "acos": acos_col,
-        "roas": roas_col,
-        "ad_spend": ad_spend_col,
-    }[sort_col]
-    base = base.order_by((sort_expr.desc() if sort_desc else sort_expr.asc()).nulls_last(), sales_subq.c.asin)
-    base = base.limit(limit).offset(offset)
-
-    rows = (await db.execute(base)).all()
+    if rankings:
+        base = base.add_columns(sales_subq.c.revenue_rank, sales_subq.c.period_revenue)
+        rows = (await db.execute(base.order_by(sales_subq.c.unit_rank))).all()
+        total_revenue = float(rows[0].period_revenue or 0) if rows else 0
+    else:
+        total_revenue = float(await db.scalar(select(func.sum(sales_subq.c.total_revenue))) or 0)
+        total = int(await db.scalar(select(func.count()).select_from(base.subquery())) or 0)
+        catalog_total = int(await db.scalar(select(func.count(func.distinct(Product.asin))).where(
+            Product.account_id.in_(accounts_query)
+        )) or 0)
+        sort_expr = {
+            "total_revenue": sales_subq.c.total_revenue,
+            "total_units": sales_subq.c.total_units,
+            "total_orders": sales_subq.c.total_orders,
+            "acos": acos_col,
+            "roas": roas_col,
+            "ad_spend": ad_spend_col,
+        }[sort_col]
+        base = base.order_by((sort_expr.desc() if sort_desc else sort_expr.asc()).nulls_last(), sales_subq.c.asin)
+        rows = (await db.execute(base.limit(limit).offset(offset))).all()
 
     def _margin_fields(row) -> dict:
         """Prefer Amazon-computed economics actuals; fall back to fee estimates."""
@@ -1575,6 +1623,11 @@ async def _product_performance_page(db, organization_id, start_date, end_date, a
         )
         for row in rows
     ]
+    if rankings:
+        revenue_rank = {row.asin: row.revenue_rank for row in rows}
+        by_revenue = sorted(items, key=lambda item: revenue_rank[item.asin])[:limit] if currency else []
+        return TopPerformers(currency=currency, by_revenue=by_revenue, by_units=items[:limit], by_growth=[])
+
     vendor_scope = None
     if account_ids and len(account_ids) == 1 and not seller_count:
         vendor_scope = await vendor_identifier_scope(db, organization_id, account_ids[0], allow_discovery=True)
@@ -1647,12 +1700,27 @@ async def get_product_trends(
         language=language,
     )
 
+    # A ranked ASIN can also win a directional ranking and the summary.
+    # Validate its (potentially annual) series once, then reuse that model.
+    items: dict[str, ProductTrendItem] = {}
+
+    def product(row):
+        asin = row["asin"]
+        if asin not in items:
+            items[asin] = ProductTrendItem.model_validate(row)
+        return items[asin]
+
+    summary = dict(trend_data["summary"])
+    for key in ("strongest_riser", "strongest_decliner"):
+        if summary.get(key) is not None:
+            summary[key] = product(summary[key])
+
     return ProductTrendsResponse(
-        summary=trend_data["summary"],
+        summary=summary,
         comparison_window_days=trend_data["comparison_window_days"],
-        rising_products=trend_data["rising_products"],
-        declining_products=trend_data["declining_products"],
-        products=trend_data["products"],
+        rising_products=[product(row) for row in trend_data["rising_products"]],
+        declining_products=[product(row) for row in trend_data["declining_products"]],
+        products=[product(row) for row in trend_data["products"]],
         insights=insights,
         generated_with_ai=False,
         ai_available=bool(settings.ANTHROPIC_API_KEY),
@@ -1708,6 +1776,7 @@ async def get_product_trend_insights(
         asin=asin,
         trend_class=trend_class,
         limit=limit,
+        include_charts=False,
     )
 
     insights = build_rule_based_insights(

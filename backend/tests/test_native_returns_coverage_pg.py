@@ -300,3 +300,21 @@ async def test_tagged_alternate_event_cannot_be_relabelled_by_native_evidence(sc
         assert [(row.asin, row.quantity_returned) for row in report.top_asins_by_returns] == [("ITEM", 1)]
         assert [(row.reason, row.quantity) for row in report.reason_breakdown] == [("native", 1)]
     assert await db.scalar(select(func.sum(ReturnData.quantity)).where(ReturnData.account_id == vendor.id)) == 6
+
+async def test_return_title_uses_the_returning_account_without_dropping_unlisted_asins(scope):
+    from app.models.product import Product
+
+    db, org, (vendor, seller, empty) = scope
+    db.add_all([
+        Product(account_id=vendor.id, asin="ITEM", title="  Biscotti al cacao  "),
+        Product(account_id=seller.id, asin="ITEM", title="Galletas de cacao"),
+        Product(account_id=empty.id, asin="ITEM", title="Zzz unrelated"),
+        ReturnData(account_id=vendor.id, return_date=DAY, asin="UNLISTED", quantity=2),
+    ])
+    await db.flush()
+    vendor_rows = (await analyze(scope, [vendor, empty])).top_asins_by_returns
+    assert [(r.asin, r.title, r.quantity_returned) for r in vendor_rows] == [
+        ("ITEM", "Biscotti al cacao", 4), ("UNLISTED", None, 2),
+    ]
+    assert (await analyze(scope, [seller])).top_asins_by_returns[0].title == "Galletas de cacao"
+    assert (await analyze(scope, [vendor, seller])).top_asins_by_returns[0].quantity_returned == 5

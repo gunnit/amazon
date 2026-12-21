@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { QueryError } from '@/components/QueryError'
 import { useNavigate } from 'react-router-dom'
-import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { useQuery } from '@tanstack/react-query'
 import { ArrowDown, ArrowUp, ChevronLeft, ChevronRight, Loader2, Search } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
@@ -24,6 +24,8 @@ import {
 import { analyticsApi } from '@/services/api'
 import { SellerReportCoverage } from './SellerReportCoverage'
 import { formatCurrency } from '@/lib/utils'
+import { resolveProductCode } from '@/lib/productCode'
+import { useVendorProductCodes } from './useVendorProductCodes'
 import { productAdRatio } from '@/lib/adMetrics'
 import { useTranslation } from '@/i18n'
 import type { PerProductSortKey } from '@/types'
@@ -35,18 +37,6 @@ interface Props {
 }
 
 const PAGE_SIZES = [25, 50, 100, 200]
-
-// Each Amazon request covers one page. Hide any collisions discovered when
-// subsequent pages are checked, retaining the raw observations in the cache.
-function uniqueListingCodes(codes: Record<string, string | null>) {
-  const counts = new Map<string, number>()
-  for (const code of Object.values(codes)) {
-    if (code) counts.set(code.toUpperCase(), (counts.get(code.toUpperCase()) ?? 0) + 1)
-  }
-  return Object.fromEntries(Object.entries(codes).map(([asin, code]) =>
-    [asin, code && counts.get(code.toUpperCase()) === 1 ? code : null] as const
-  ))
-}
 
 export function PerProductPerformanceTable({ dateRange, accountIds, enabled }: Props) {
   const { t } = useTranslation()
@@ -84,39 +74,11 @@ export function PerProductPerformanceTable({ dateRange, accountIds, enabled }: P
   })
 
   const items = query.data?.items ?? []
-  const listingsEligible = accountIds.length === 1 && query.data?.vendor_listings_available
-  const candidates = items.filter(item => !item.sku || item.historical_sku).map(item => item.asin)
-  // Keep results across pages and searches in the same account. This disabled
-  // query only runs on a click, never during automatic dashboard refreshes.
-  const client = useQueryClient()
-  const listingKey = ['vendor-listing-identifiers', accountIds[0]]
-  const listings = useQuery({
-    queryKey: listingKey,
-    select: uniqueListingCodes,
-    queryFn: async () => {
-      const previous = client.getQueryData<Record<string, string | null>>(listingKey) ?? {}
-      const asins = candidates.filter(asin => !(asin in previous))
-      if (!asins.length) return previous
-      const { identifiers } = await analyticsApi.getVendorListingIdentifiers(accountIds[0], asins)
-      const result = { ...previous }
-      for (const asin of asins) result[asin] = identifiers[asin] ?? null
-      return result
-    },
-    enabled: false,
-    retry: false,
-  })
-  const listingCodes = listingsEligible ? listings.data ?? {} : {}
-  const pendingListings = candidates.some(asin => !(asin in listingCodes))
-  const missingSku = items.some(item => !item.sku && !listingCodes[item.asin])
-  const poEligible = accountIds.length === 1 && query.data?.vendor_po_available
-  const po = useQuery({
-    queryKey: ['vendor-po-identifiers', accountIds[0]],
-    queryFn: () => analyticsApi.getVendorPoIdentifiers(accountIds[0]),
-    enabled: false,
-    retry: false,
-    staleTime: Infinity,
-  })
-  const poData = poEligible ? po.data : undefined
+  const { candidates, listingsEligible, listings, listingCodes, pendingListings, poEligible, po, poData } =
+    useVendorProductCodes(accountIds, query.data)
+  const rows = items.map(item => ({ item, code: resolveProductCode(item, listingCodes, poData?.identifiers) }))
+  const missingCode = rows.some(row => !row.code)
+  const codeColumns = (['EAN', 'SKU'] as const).filter(type => rows.some(row => row.code?.type === type))
   const applySearch = () => {
     const term = searchInput.trim()
     const live = Object.entries(listingCodes).filter(([, sku]) => sku?.toUpperCase() === term.toUpperCase())
@@ -135,7 +97,7 @@ export function PerProductPerformanceTable({ dateRange, accountIds, enabled }: P
   const showRating = items.some((item) => item.rating != null)
   const showBuyBox = items.some((item) => item.buy_box_owned != null)
   const showMargin = items.some((item) => item.net_margin_pct != null || item.estimated_fees != null)
-  const columnCount = 10 + [showOrders, showBsr, showRating, showBuyBox, showMargin].filter(Boolean).length
+  const columnCount = 9 + codeColumns.length + [showOrders, showBsr, showRating, showBuyBox, showMargin].filter(Boolean).length
   const page = Math.floor(offset / limit) + 1
   const lastPage = total === 0 ? 1 : Math.ceil(total / limit)
 
@@ -189,9 +151,9 @@ export function PerProductPerformanceTable({ dateRange, accountIds, enabled }: P
             })}
           </p>
         ))}
-        {query.data?.vendor_only && missingSku && (!listingsEligible || !pendingListings || listings.isError) &&
+        {query.data?.vendor_only && missingCode && (!listingsEligible || !pendingListings || listings.isError) &&
           <p className="text-xs text-muted-foreground">{t('analytics.perProduct.vendorSku')}</p>}
-        {poEligible && !poData && missingSku && (!listingsEligible || !pendingListings || listings.isError) && (
+        {poEligible && !poData && missingCode && (!listingsEligible || !pendingListings || listings.isError) && (
           <div className="flex flex-wrap items-center gap-2">
             <Button size="sm" variant="outline" disabled={po.isFetching} onClick={() => void po.refetch({ cancelRefetch: false })}>
               {po.isFetching && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
@@ -266,7 +228,7 @@ export function PerProductPerformanceTable({ dateRange, accountIds, enabled }: P
               <TableRow>
                 <TableHead>ASIN</TableHead>
                 <TableHead>{t('analytics.perProduct.col.title')}</TableHead>
-                <TableHead>SKU</TableHead>
+                {codeColumns.map(type => <TableHead key={type}>{type}</TableHead>)}
                 <TableHead
                   className="text-right cursor-pointer select-none"
                   onClick={() => toggleSort('units')}
@@ -340,7 +302,7 @@ export function PerProductPerformanceTable({ dateRange, accountIds, enabled }: P
                   </TableCell>
                 </TableRow>
               )}
-              {items.map((item) => (
+              {rows.map(({ item, code }) => (
                 <TableRow
                   key={item.asin}
                   className="cursor-pointer hover:bg-muted/40"
@@ -356,16 +318,16 @@ export function PerProductPerformanceTable({ dateRange, accountIds, enabled }: P
                       </span>
                     )}
                   </TableCell>
-                  <TableCell className="font-mono text-xs">
-                    {item.sku && !item.historical_sku ? item.sku : listingCodes[item.asin] ?? item.sku ?? poData?.identifiers[item.asin] ?? '—'}
-                    {(!item.sku || item.historical_sku) && listingCodes[item.asin] && (
-                      <span className="block font-sans text-muted-foreground">{t('analytics.perProduct.listingSource')}</span>
-                    )}
-                    {!item.sku && !listingCodes[item.asin] && poData?.identifiers[item.asin] && (
-                      <span className="block font-sans text-muted-foreground">{t('analytics.perProduct.poSource')}</span>
-                    )}
-                    {item.historical_sku && !listingCodes[item.asin] && <span className="block font-sans text-muted-foreground">{t('analytics.perProduct.historicalSku')}</span>}
-                  </TableCell>
+                  {codeColumns.map(type => (
+                    <TableCell key={type} className="font-mono text-xs">
+                      {code?.type === type ? (
+                        <>
+                          {code.value}
+                          {code.source && <span className="block font-sans text-muted-foreground">{t(code.source)}</span>}
+                        </>
+                      ) : '—'}
+                    </TableCell>
+                  ))}
                   <TableCell className="text-right tabular-nums">
                     {item.total_units.toLocaleString()}
                     {showEstimates && item.estimated_units != null && item.estimated_units > 0 &&

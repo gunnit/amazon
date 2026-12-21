@@ -42,11 +42,23 @@ async def test_ordered_only_vendor_day_does_not_inflate_shipped_sales_or_coverag
             dashboard = await get_dashboard_kpis(None, org, db, begin, end, ids, None, None)
             assert (dashboard.total_revenue.value, dashboard.total_units.value) == (100, 10)
             assert dashboard.conversion_rate.unavailable_reason == "vendor_traffic_unsupported"
+            # The confirmed zero counts in the daily average, the missing day does not.
+            assert dashboard.average_unit_revenue == 10
+            assert dashboard.units_per_reporting_day == 5
             unpublished = await get_dashboard_kpis(None, org, db, end, end, ids, None, None)
             assert unpublished.active_asins == 0
             confirmed_zero = await get_dashboard_kpis(None, org, db, end - timedelta(days=1), end - timedelta(days=1), ids, None, None)
             assert confirmed_zero.total_units.value == 0 and confirmed_zero.total_units.change_percent == -100
             assert confirmed_zero.total_revenue.value == 0 and confirmed_zero.total_revenue.change_percent == -100
+            assert confirmed_zero.average_unit_revenue is None
+            assert confirmed_zero.units_per_reporting_day == 0
+            assert unpublished.units_per_reporting_day is None
+            # A shipment with only a revenue value cannot supply either denominator.
+            db.add(SalesData(account_id=vendor.id, date=end + timedelta(days=1), asin=DAILY_TOTAL_ASIN,
+                             shipped_revenue=30, shipped_units=None, currency="EUR"))
+            await db.flush()
+            missing_units = await get_dashboard_kpis(None, org, db, begin, end + timedelta(days=1), ids, None, None)
+            assert missing_units.average_unit_revenue is None and missing_units.units_per_reporting_day is None
             exports = ExportService(db)
             summary = await exports._sales_summary(ids, begin, end)
             assert (summary["revenue"], summary["units"], summary["reported_account_days"]) == (100, 10, 2)
@@ -108,6 +120,7 @@ async def test_dashboard_conversion_requires_matching_seller_units_and_traffic()
                     partial = (await dashboard(ids, start)).conversion_rate
                     assert not partial.is_available and partial.unavailable_reason == "incomplete_traffic_data"
                 mixed = await dashboard(None)
+                assert mixed.average_unit_revenue is None and mixed.units_per_reporting_day is None
                 assert mixed.total_units.value == 60 and mixed.total_units.change_percent is None
                 assert not mixed.conversion_rate.is_available and mixed.conversion_rate.previous_value is None
                 assert mixed.conversion_rate.unavailable_reason == "mixed_seller_vendor_traffic"
@@ -124,6 +137,7 @@ async def test_dashboard_conversion_requires_matching_seller_units_and_traffic()
             assert recovered.conversion_rate.value == 5 and recovered.conversion_rate.previous_value is None
             assert recovered.conversion_rate.change_percent is None
             gap = await get_dashboard_kpis(None, org, db, today, next_day, [seller.id], None, None)
+            assert gap.units_per_reporting_day == 4
             assert gap.conversion_rate.unavailable_reason == "incomplete_traffic_data"
             for offset, units in [(2, 0), (3, 5)]:
                 db.add(SalesData(account_id=other.id, date=today + timedelta(days=offset), asin=DAILY_TOTAL_ASIN,

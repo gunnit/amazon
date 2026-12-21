@@ -16,12 +16,14 @@ import {
   YAxis,
 } from 'recharts'
 import { useQuery } from '@tanstack/react-query'
-import { ArrowLeft, Loader2 } from 'lucide-react'
+import { ArrowLeft, ExternalLink, Loader2 } from 'lucide-react'
 import { Link, useParams } from 'react-router-dom'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
-import { analyticsApi } from '@/services/api'
+import { accountsApi, analyticsApi } from '@/services/api'
 import { formatCurrency, formatNumber, formatTrendPercent } from '@/lib/utils'
 import { productAdRatio, salesComparison } from '@/lib/adMetrics'
+import { resolveProductCode } from '@/lib/productCode'
+import { useVendorProductCodes } from '@/components/analytics/useVendorProductCodes'
 import { formatPeriodLabel } from '@/lib/granularity'
 import { AREA_FILL, CHART_PRIMARY, CHART_SERIES } from '@/lib/chart-theme'
 import { FilterBar, DateRangeFilter, AccountFilter } from '@/components/filters'
@@ -35,8 +37,48 @@ import { QueryError } from '@/components/QueryError'
 import { ObservedDays, TrendCoverage } from '@/components/analytics/TrendCoverage'
 import ProductTrendBadge from '@/components/analytics/ProductTrendBadge'
 import { SellerReportCoverage } from '@/components/analytics/SellerReportCoverage'
+import { SearchTerms } from '@/components/analytics/SearchTerms'
 import ProductTrendSparkline from '@/components/analytics/ProductTrendSparkline'
 import TrendInsightsCard from '@/components/analytics/TrendInsightsCard'
+
+// Only the supported stores can be used as link destinations.
+const AMAZON_STORES = {
+  IT: 'amazon.it', DE: 'amazon.de', FR: 'amazon.fr', ES: 'amazon.es', UK: 'amazon.co.uk',
+  NL: 'amazon.nl', SE: 'amazon.se', PL: 'amazon.pl', TR: 'amazon.com.tr', BE: 'amazon.com.be',
+  US: 'amazon.com', CA: 'amazon.ca', MX: 'amazon.com.mx', BR: 'amazon.com.br',
+  JP: 'amazon.co.jp', AU: 'amazon.com.au', IN: 'amazon.in', AE: 'amazon.ae', SG: 'amazon.sg',
+}
+
+function AmazonProductLinks({ asin, accountIds }: { asin: string; accountIds: string[] }) {
+  const { t } = useTranslation()
+  const { data: accounts = [] } = useQuery({ queryKey: ['accounts'], queryFn: accountsApi.list })
+  if (!/^[a-z0-9]{10}$/i.test(asin)) return null
+  const countries = new Set(accounts
+    .filter(account => account.is_active && (!accountIds.length || accountIds.includes(account.id)))
+    .map(account => account.marketplace_country?.toUpperCase()))
+  if (countries.has('GB')) countries.add('UK')
+  const stores = Object.entries(AMAZON_STORES).filter(([country]) => countries.has(country))
+  if (!stores.length) return null
+  const label = t('marketTracker.openOnAmazon')
+  return (
+    <div className="flex flex-wrap items-center gap-2 text-sm">
+      {stores.length > 1 && <span className="text-muted-foreground">{label}</span>}
+      {stores.map(([country, domain]) => (
+        <a
+          key={country}
+          href={`https://www.${domain}/dp/${asin.toUpperCase()}`}
+          target="_blank"
+          rel="noopener noreferrer"
+          aria-label={`${label} · ${country}`}
+          className="inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 font-medium text-primary hover:bg-accent"
+        >
+          {stores.length === 1 ? `${label} · ${country}` : country}
+          <ExternalLink aria-hidden="true" className="h-3.5 w-3.5" />
+        </a>
+      ))}
+    </div>
+  )
+}
 
 function getChartAxisMax(values: number[]): number {
   const maxValue = Math.max(...values, 0)
@@ -159,6 +201,8 @@ export default function ProductAnalytics() {
   const currency = adsData?.currency
   const formatAmount = (value: number) => currency ? formatCurrency(value, currency) : '—'
   const kpiRow = kpiData?.items.find(item => item.asin === asin.trim().toUpperCase()) ?? null
+  const { listingCodes, poData } = useVendorProductCodes(accountIds, kpiData)
+  const code = kpiRow && resolveProductCode(kpiRow, listingCodes, poData?.identifiers)
   const productTitle = kpiRow?.title ?? trendProduct?.title ?? asin
   const formatRetailAmount = (value: string | number | null | undefined) =>
     value != null && kpiData?.currency ? formatCurrency(Number(value), kpiData.currency) : '—'
@@ -196,9 +240,10 @@ export default function ProductAnalytics() {
           </Link>
           <h1 className="text-3xl font-bold tracking-tight">{productTitle}</h1>
           <p className="font-mono text-sm text-muted-foreground">
-            {asin}{kpiRow?.sku && ' · SKU ' + kpiRow.sku}
-            {kpiRow?.historical_sku && ' · ' + t('analytics.perProduct.historicalSku')}
+            {asin}{code && ` · ${code.type} ${code.value}`}
+            {code?.source && ' · ' + t(code.source)}
           </p>
+          <AmazonProductLinks asin={asin} accountIds={accountIds} />
         </div>
         <FilterBar onReset={resetDashboard}>
           <DateRangeFilter />
@@ -230,7 +275,7 @@ export default function ProductAnalytics() {
               <CardTitle>{t('analytics.performanceSummary')}</CardTitle>
               <CardDescription>{t('common.selectedPeriod')}</CardDescription>
               <SellerReportCoverage data={kpiData} />
-              {kpiData?.vendor_only && !kpiRow.sku && <p className="text-xs text-muted-foreground">{t('analytics.perProduct.vendorSku')}</p>}
+              {kpiData?.vendor_only && !code && <p className="text-xs text-muted-foreground">{t('analytics.perProduct.vendorSku')}</p>}
               {(kpiRow.ad_sales == null || kpiRow.ad_orders == null) && <p className="text-xs text-muted-foreground">{t('analytics.incompleteAttribution')}</p>}
               {kpiData?.ads_coverage === 'partial' && <p className="text-sm text-muted-foreground">{t('analytics.adsCoverage.partial')}</p>}
               {Boolean(kpiData?.reported_seller_days || kpiData?.exact_seller_accounts) && Boolean(kpiRow.estimated_units) &&
@@ -466,6 +511,8 @@ export default function ProductAnalytics() {
           </>}
         </>
       )}
+
+      <SearchTerms accountIds={accountIds} dateRange={dateRange} asin={asin.trim().toUpperCase()} />
 
       <Card>
         <CardHeader>

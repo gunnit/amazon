@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 from uuid import UUID, uuid4
@@ -460,6 +461,20 @@ def _split_period(start_date: date, end_date: date) -> tuple[date, date, date, d
     return previous_start, previous_end, current_start, current_end
 
 
+@dataclass(slots=True)
+class _MatchedSales:
+    currency: str
+    owners: set[UUID]
+    # Bit i indicates that both day i of the first window and its counterpart
+    # in the second window are confirmed. Keep one integer per ASIN, not two
+    # sets of date objects for every product in a multi-year selection.
+    days: int
+    previous_revenue: float
+    current_revenue: float
+    previous_units: int
+    current_units: int
+
+
 class ProductTrendsService:
     """Compute product trends and deterministic insights."""
 
@@ -479,6 +494,7 @@ class ProductTrendsService:
         limit: Optional[int] = DEFAULT_RANKING_LIMIT,
         brand: Optional[str] = None,
         category: Optional[str] = None,
+        include_charts: bool = True,
     ) -> Dict[str, Any]:
         # The API and AI insight paths are strictly read-only. Only the scheduled
         # evaluator below can change alert state.
@@ -490,91 +506,80 @@ class ProductTrendsService:
         )
         comparison_window_days = (current_end - current_start).days + 1
 
-        sales_timeseries = await self._sales_timeseries(
+        sales_scope = dict(
             account_ids=account_ids,
             start_date=previous_start,
             end_date=current_end,
             brand=brand,
             category=category,
         )
-        asins = set(sales_timeseries.keys())
-        if asin:
-            asins &= {asin.strip().upper()}
-        if not asins:
-            return _empty_response(language, comparison_window_days)
-
         reports = await self._confirmed_report_days(account_ids, previous_start, current_end)
         incomplete_products = mixed_currency_products = 0
-        pairs = {}
-        for product_asin in asins:
-            series = sales_timeseries[product_asin]
-            owners = {owner for point in series.values() for owner in point["account_ids"]}
-            currencies = {currency for point in series.values() for currency in point["currencies"]}
+        any_matched_days = False
+        pairs: dict[str, _MatchedSales] = {}
+        async for product_asin, series in self._sales_by_product(
+            **sales_scope, asins=[asin.strip().upper()] if asin else None
+        ):
+            owners = {owner for row in series for owner in row.account_ids}
+            currencies = {currency for row in series for currency in row.currencies}
             if len(currencies) != 1 or not all(currencies):
                 mixed_currency_products += 1
                 continue
             currency = next(iter(currencies))
             # An absent product is a zero only on a confirmed product-report day.
             # Unsupported dates are dropped on BOTH sides of the comparison.
-            valid_days = set.intersection(*(reports.get((owner, currency), set()) for owner in owners))
-            valid_days.difference_update(
-                day for day, point in series.items() if point["revenue"] is None or point["units"] is None
-            )
-            previous_days = {day for day in valid_days if previous_start <= day <= previous_end
-                             and day + timedelta(days=comparison_window_days) in valid_days}
-            current_days = {day + timedelta(days=comparison_window_days) for day in previous_days}
-            if len(previous_days) < comparison_window_days:
+            valid_days = (1 << (2 * comparison_window_days)) - 1
+            for owner in owners:
+                valid_days &= reports.get((owner, currency), 0)
+            for row in series:
+                if row.revenue is None or row.units is None:
+                    valid_days &= ~(1 << (row.date - previous_start).days)
+            days = valid_days & (valid_days >> comparison_window_days)
+            if days.bit_count() < comparison_window_days:
                 incomplete_products += 1
-            if previous_days:
-                pairs[product_asin] = (previous_days, current_days, currency, owners)
+            if not days:
+                continue
+            any_matched_days = True
+            previous_revenue = current_revenue = 0.0
+            previous_units = current_units = 0
+            for row in series:
+                offset = (row.date - previous_start).days
+                if not days & (1 << (offset % comparison_window_days)):
+                    continue
+                if row.date < current_start:
+                    previous_revenue += float(row.revenue)
+                    previous_units += row.units
+                else:
+                    current_revenue += float(row.revenue)
+                    current_units += row.units
+            if current_units + previous_units >= MIN_COMBINED_UNITS:
+                pairs[product_asin] = _MatchedSales(
+                    currency, owners, days, previous_revenue, current_revenue, previous_units, current_units
+                )
 
-        asins = set(pairs)
-        if not asins:
+        if not any_matched_days:
             result = _empty_response(language, comparison_window_days)
             result["summary"].update(incomplete_products=incomplete_products, mixed_currency_products=mixed_currency_products)
             return result
 
-        metadata = await self._product_metadata(account_ids, list(asins))
+        asins = sorted(pairs)
+        metadata = await self._product_metadata(account_ids, asins)
         bsr_snapshots = await self._bsr_snapshots(
             account_ids=account_ids,
-            asins=list(asins),
+            asins=asins,
             previous_start=previous_start,
             previous_end=previous_end,
             current_start=current_start,
             current_end=current_end,
         )
-        inventory_snapshots = await self._inventory_snapshots(
-            account_ids=account_ids,
-            asins=list(asins),
-            previous_start=previous_start,
-            previous_end=previous_end,
-            current_start=current_start,
-            current_end=current_end,
-        )
-        ad_data = await self._ad_metrics_by_asin(
-            account_ids=account_ids,
-            asins=list(asins),
-            start_date=current_start,
-            end_date=current_end,
-            pairs=pairs,
-        )
-
         all_products: List[Dict[str, Any]] = []
-        for product_asin in sorted(asins):
-            product_series = sales_timeseries.get(product_asin, {})
-            previous_days, current_days, currency, owners = pairs[product_asin]
-            observed_days = len(current_days)
-            current_revenue = self._sum_metric(product_series, current_days, "revenue")
-            previous_revenue = self._sum_metric(product_series, previous_days, "revenue")
-            current_units = int(self._sum_metric(product_series, current_days, "units"))
-            previous_units = int(self._sum_metric(product_series, previous_days, "units"))
-
-            if current_units + previous_units < MIN_COMBINED_UNITS:
-                continue
+        for product_asin in asins:
+            pair = pairs[product_asin]
+            current_revenue, previous_revenue = pair.current_revenue, pair.previous_revenue
+            current_units, previous_units = pair.current_units, pair.previous_units
 
             product_meta = metadata.get(product_asin, {})
             bsr_snapshot = bsr_snapshots.get(product_asin, {})
-            inventory_snapshot = inventory_snapshots.get(product_asin, {})
             current_bsr = bsr_snapshot.get("current_bsr") or product_meta.get("current_bsr")
             previous_bsr = bsr_snapshot.get("previous_bsr")
             bsr_change_percent = _bsr_change_percent(current_bsr, previous_bsr)
@@ -594,6 +599,60 @@ class ProductTrendsService:
                 review_velocity_change_percent=None,
             )
             product_trend_class = _trend_class_from_delta(sales_delta_percent)
+            if trend_class and product_trend_class != trend_class:
+                continue
+            all_products.append({
+                "asin": product_asin,
+                "trend_class": product_trend_class,
+                "trend_score": trend_score,
+                "sales_delta_percent": sales_delta_percent,
+                "units_change_percent": units_change_percent,
+                "current_bsr": current_bsr,
+                "previous_bsr": previous_bsr,
+                "bsr_change_percent": bsr_change_percent,
+                "bsr_position_change": bsr_position_change,
+            })
+
+        summary = self._build_summary(all_products)
+        summary.update(incomplete_products=incomplete_products, mixed_currency_products=mixed_currency_products)
+
+        def rank(item):
+            return item["trend_score"], item["sales_delta_percent"]
+
+        ranked = sorted(all_products, key=rank, reverse=True)
+        products = ranked[:limit]
+        rising_products = [item for item in ranked if item["trend_class"] in {"rising_fast", "rising"}][:limit]
+        declining_products = [
+            item for item in sorted(all_products, key=rank)
+            if item["trend_class"] in {"declining", "declining_fast"}
+        ][:limit]
+        # Summary ties use score alone, so its winners may be outside every
+        # page. Enrich each selected dictionary once, shared by all outputs.
+        visible = {
+            item["asin"]: item
+            for item in (*products, *rising_products, *declining_products,
+                         summary["strongest_riser"], summary["strongest_decliner"])
+            if item is not None
+        }
+        inventory_snapshots = await self._inventory_snapshots(
+            account_ids=account_ids, asins=list(visible), previous_start=previous_start,
+            previous_end=previous_end, current_start=current_start, current_end=current_end,
+        )
+        ad_data = await self._ad_metrics_by_asin(
+            account_ids=account_ids, asins=list(visible), start_date=current_start,
+            end_date=current_end, pairs=pairs,
+        )
+        for product_asin, item in visible.items():
+            pair = pairs[product_asin]
+            current_revenue, previous_revenue = pair.current_revenue, pair.previous_revenue
+            current_units, previous_units = pair.current_units, pair.previous_units
+            observed_days = pair.days.bit_count()
+            current_bsr, previous_bsr = item["current_bsr"], item["previous_bsr"]
+            bsr_change_percent, bsr_position_change = item["bsr_change_percent"], item["bsr_position_change"]
+            sales_delta_percent, units_change_percent = item["sales_delta_percent"], item["units_change_percent"]
+            product_trend_class, trend_score = item["trend_class"], item["trend_score"]
+            product_meta = metadata.get(product_asin, {})
+            inventory_snapshot = inventory_snapshots.get(product_asin, {})
             direction = _direction_from_trend_class(product_trend_class)
             strength = _strength_from_trend_class(product_trend_class, trend_score)
             quality = _data_quality(
@@ -628,29 +687,20 @@ class ProductTrendsService:
             ad_acos = round((ad_spend / ad_sales * 100), 1) if ad_sales and ad_sales > 0 else None
             ad_roas = round((ad_sales / ad_spend), 2) if ad_sales is not None and ad_spend > 0 else None
 
-            all_products.append(
+            item.update(
                 {
-                    "asin": product_asin,
-                    "account_id": self._single_account_id(list(owners)),
-                    "currency": currency,
+                    "account_id": self._single_account_id(list(pair.owners)),
+                    "currency": pair.currency,
                     "observed_window_days": observed_days,
                     "title": product_meta.get("title"),
                     "category": product_meta.get("category"),
-                    "trend_class": product_trend_class,
-                    "trend_score": trend_score,
                     "direction": direction,
                     "strength": strength,
-                    "sales_delta_percent": sales_delta_percent,
                     "current_revenue": round(current_revenue, 2),
                     "previous_revenue": round(previous_revenue, 2),
                     "current_units": current_units,
                     "previous_units": previous_units,
                     "revenue_change_percent": sales_delta_percent,
-                    "units_change_percent": units_change_percent,
-                    "current_bsr": current_bsr,
-                    "previous_bsr": previous_bsr,
-                    "bsr_change_percent": bsr_change_percent,
-                    "bsr_position_change": bsr_position_change,
                     "current_inventory": current_inventory,
                     "previous_inventory": previous_inventory,
                     "inventory_days_of_cover": inventory_days_of_cover,
@@ -660,16 +710,6 @@ class ProductTrendsService:
                     "acos": ad_acos,
                     "roas": ad_roas,
                     "supporting_signals": supporting_signals,
-                    # The graph and the percentages must describe the same
-                    # observations, even for historical and filtered requests.
-                    "recent_sales": [
-                        {
-                            "date": day,
-                            "revenue": product_series.get(day, {}).get("revenue", 0.0),
-                            "units": product_series.get(day, {}).get("units", 0),
-                        }
-                        for day in sorted(previous_days | current_days)
-                    ],
                     "data_quality": quality,
                     "reason_tags": _reason_tags(
                         sales_change_percent=sales_delta_percent,
@@ -680,38 +720,36 @@ class ProductTrendsService:
                 }
             )
 
-        filtered_products = all_products
-        if trend_class:
-            filtered_products = [
-                item for item in filtered_products
-                if item["trend_class"] == trend_class
-            ]
-
-        summary = self._build_summary(filtered_products)
-        summary.update(incomplete_products=incomplete_products, mixed_currency_products=mixed_currency_products)
-        sorted_products = sorted(
-            filtered_products,
-            key=lambda item: (item["trend_score"], item["sales_delta_percent"]),
-            reverse=True,
-        )
-        rising_products = [
-            item for item in sorted_products
-            if item["trend_class"] in {"rising_fast", "rising"}
-        ][:limit]
-        declining_products = [
-            item for item in sorted(
-                filtered_products,
-                key=lambda item: (item["trend_score"], item["sales_delta_percent"]),
-            )
-            if item["trend_class"] in {"declining", "declining_fast"}
-        ][:limit]
+        # The insights prompt uses scores, changes and category concentration.
+        # Its input never needs the daily points rendered by the charts.
+        if include_charts and visible:
+            for item in visible.values():
+                item["recent_sales"] = []
+            calendar = [previous_start + timedelta(days=i) for i in range(2 * comparison_window_days)]
+            async for product_asin, series in self._sales_by_product(
+                **sales_scope, asins=list(visible), include_ownership=False
+            ):
+                days = pairs[product_asin].days
+                points = {row.date: row for row in series}
+                chart = visible[product_asin]["recent_sales"]
+                for i, day in enumerate(calendar):
+                    if not days & (1 << (i % comparison_window_days)):
+                        continue
+                    row = points.get(day)
+                    if row is not None and (row.revenue is None or row.units is None):
+                        # A concurrent import invalidated this match between
+                        # reads. Do not turn an unknown value into a zero.
+                        chart.clear()
+                        break
+                    chart.append({"date": day, "revenue": float(row.revenue) if row is not None else 0.0,
+                                  "units": row.units if row is not None else 0})
 
         return {
             "summary": summary,
             "comparison_window_days": comparison_window_days,
             "rising_products": rising_products,
             "declining_products": declining_products,
-            "products": sorted_products[:limit],
+            "products": products,
             "insights_context": {
                 "summary": summary,
                 "top_rising_products": rising_products[:5],
@@ -737,12 +775,12 @@ class ProductTrendsService:
                 or_(AmazonAccount.account_type == AccountType.VENDOR, current_seller_day(SalesData)),
             )
         )
-        reports = defaultdict(set)
+        reports = defaultdict(int)
         for row in rows.all():
-            reports[row.account_id, row.currency].add(row.date)
+            reports[row.account_id, row.currency] |= 1 << (row.date - start_date).days
         return reports
 
-    async def _sales_timeseries(
+    def _sales_statement(
         self,
         *,
         account_ids: List[UUID],
@@ -750,15 +788,15 @@ class ProductTrendsService:
         end_date: date,
         brand: Optional[str] = None,
         category: Optional[str] = None,
-    ) -> Dict[str, Dict[date, Dict[str, Any]]]:
+        asins: Optional[List[str]] = None,
+        include_ownership: bool = True,
+    ):
         statement = (
             select(
                 SalesData.asin,
                 SalesData.date,
                 complete_sum(display_revenue_expr()).label("revenue"),
                 complete_sum(display_units_expr()).label("units"),
-                func.array_agg(SalesData.account_id).label("account_ids"),
-                func.array_agg(SalesData.currency).label("currencies"),
             )
             .where(
                 SalesData.account_id.in_(account_ids),
@@ -770,12 +808,37 @@ class ProductTrendsService:
             .group_by(SalesData.asin, SalesData.date)
             .order_by(SalesData.asin, SalesData.date.asc())
         )
+        if include_ownership:
+            statement = statement.add_columns(
+                func.array_agg(SalesData.account_id).label("account_ids"),
+                func.array_agg(SalesData.currency).label("currencies"),
+            )
         if has_product_scope(brand, category):
             statement = statement.join(
                 Product,
                 and_(Product.account_id == SalesData.account_id, Product.asin == SalesData.asin),
             ).where(*product_scope_conditions(brand, category))
-        result = await self.db.execute(statement)
+        if asins is not None:
+            statement = statement.where(SalesData.asin.in_(asins))
+        return statement
+
+    async def _sales_by_product(self, **scope):
+        """Consume the ordered query one ASIN at a time, even across cursor batches."""
+        result = await self.db.stream(self._sales_statement(**scope).execution_options(yield_per=512))
+        try:
+            series = []
+            async for row in result:
+                if series and row.asin != series[0].asin:
+                    yield series[0].asin, series
+                    series = []
+                series.append(row)
+            if series:
+                yield series[0].asin, series
+        finally:
+            await result.close()
+
+    async def _sales_timeseries(self, **scope) -> Dict[str, Dict[date, Dict[str, Any]]]:
+        result = await self.db.execute(self._sales_statement(**scope))
 
         series: Dict[str, Dict[date, Dict[str, Any]]] = defaultdict(dict)
         for row in result.all():
@@ -787,14 +850,6 @@ class ProductTrendsService:
             }
         return dict(series)
 
-    def _sum_metric(
-        self,
-        product_series: Dict[date, Dict[str, Any]],
-        days: set[date],
-        key: str,
-    ) -> float:
-        return sum(product_series.get(day, {}).get(key, 0) for day in days)
-
     async def _product_metadata(
         self,
         account_ids: List[UUID],
@@ -805,12 +860,10 @@ class ProductTrendsService:
 
         result = await self.db.execute(
             select(
-                Product.account_id,
                 Product.asin,
                 Product.title,
                 Product.category,
                 Product.current_bsr,
-                Product.review_count,
             )
             .where(
                 Product.account_id.in_(account_ids),
@@ -827,8 +880,6 @@ class ProductTrendsService:
                     "title": None,
                     "category": None,
                     "current_bsr": None,
-                    "review_count": None,
-                    "account_ids": [],
                 },
             )
             if current["title"] is None and row.title:
@@ -837,9 +888,6 @@ class ProductTrendsService:
                 current["category"] = row.category
             if current["current_bsr"] is None and row.current_bsr is not None:
                 current["current_bsr"] = int(row.current_bsr)
-            if current["review_count"] is None and row.review_count is not None:
-                current["review_count"] = int(row.review_count)
-            current["account_ids"].append(row.account_id)
         return metadata
 
     async def _bsr_snapshots(
@@ -855,6 +903,7 @@ class ProductTrendsService:
         if not asins:
             return {}
 
+        current = BSRHistory.date >= current_start
         result = await self.db.execute(
             select(Product.asin, BSRHistory.date, BSRHistory.bsr)
             .select_from(BSRHistory)
@@ -866,7 +915,8 @@ class ProductTrendsService:
                 BSRHistory.date >= previous_start,
                 BSRHistory.date <= current_end,
             )
-            .order_by(Product.asin, BSRHistory.date.desc(), BSRHistory.bsr.asc())
+            .distinct(Product.asin, current)
+            .order_by(Product.asin, current, BSRHistory.date.desc(), BSRHistory.bsr.asc())
         )
 
         snapshots: Dict[str, Dict[str, Optional[int]]] = {
@@ -894,6 +944,7 @@ class ProductTrendsService:
         if not asins:
             return {}
 
+        current = InventoryData.snapshot_date >= current_start
         result = await self.db.execute(
             select(
                 InventoryData.asin,
@@ -908,7 +959,8 @@ class ProductTrendsService:
                 InventoryData.snapshot_date <= current_end,
             )
             .group_by(InventoryData.asin, InventoryData.snapshot_date)
-            .order_by(InventoryData.asin, InventoryData.snapshot_date.desc())
+            .distinct(InventoryData.asin, current)
+            .order_by(InventoryData.asin, current, InventoryData.snapshot_date.desc())
         )
 
         snapshots: Dict[str, Dict[str, Optional[int]]] = {
@@ -935,12 +987,12 @@ class ProductTrendsService:
         asins: List[str],
         start_date: date,
         end_date: date,
-        pairs: dict,
+        pairs: dict[str, _MatchedSales],
     ) -> Dict[str, Dict[str, float]]:
         if not asins:
             return {}
 
-        result = await self.db.execute(
+        result = await self.db.stream(
             select(
                 AdvertisingMetricsByAsin.asin,
                 AdvertisingMetricsByAsin.account_id,
@@ -956,19 +1008,23 @@ class ProductTrendsService:
             )
             .group_by(AdvertisingMetricsByAsin.asin, AdvertisingMetricsByAsin.account_id,
                       AdvertisingMetricsByAsin.date)
+            .execution_options(yield_per=512)
         )
 
         totals = {}
-        for row in result.all():
-            _, days, _, owners = pairs[row.asin]
-            if row.account_id not in owners or row.date not in days:
-                continue
-            metrics = totals.setdefault(row.asin, {"ad_spend": 0.0, "ad_sales": 0.0})
-            metrics["ad_spend"] += float(row.ad_spend or 0)
-            if row.ad_sales is None:
-                metrics["ad_sales"] = None
-            elif metrics["ad_sales"] is not None:
-                metrics["ad_sales"] += float(row.ad_sales)
+        try:
+            async for row in result:
+                pair = pairs[row.asin]
+                if row.account_id not in pair.owners or not pair.days & (1 << (row.date - start_date).days):
+                    continue
+                metrics = totals.setdefault(row.asin, {"ad_spend": 0.0, "ad_sales": 0.0})
+                metrics["ad_spend"] += float(row.ad_spend or 0)
+                if row.ad_sales is None:
+                    metrics["ad_sales"] = None
+                elif metrics["ad_sales"] is not None:
+                    metrics["ad_sales"] += float(row.ad_sales)
+        finally:
+            await result.close()
         return totals
 
     def _build_summary(self, products: List[Dict[str, Any]]) -> Dict[str, Any]:

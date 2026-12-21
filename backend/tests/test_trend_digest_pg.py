@@ -120,6 +120,91 @@ async def test_paired_dates_ignore_provisional_days_and_keep_proven_zero(dataset
     assert "2 matched days" in product["supporting_signals"][0]
 
 
+async def test_annual_cursor_keeps_full_series_for_tied_summary_winner(dataset):
+    db, _, _, seller, _ = dataset
+    start = date(2025, 12, 23)
+    end = start + timedelta(days=363)
+    # The second ASIN spans two cursor fetches. Both scores saturate at
+    # the same value, but the ranking's delta tie-breaker prefers B to A.
+    for i in range(364):
+        day = start + timedelta(days=i)
+        db.add_all([
+            _sale(seller, day, 20 if i < 182 else 50, 20),
+            _sale(seller, day, 10 if i < 182 else 20, 10, asin="A"),
+            _sale(seller, day, 10 if i < 182 else 30, 10, asin="B"),
+        ])
+    await db.flush()
+    result = await ProductTrendsService(db).get_product_trends(
+        account_ids=[seller.id], start_date=start - timedelta(days=1), end_date=end, limit=1,
+    )
+    assert result["summary"]["eligible_products"] == 2
+    top, = result["products"]
+    strongest = result["summary"]["strongest_riser"]
+    assert (top["asin"], strongest["asin"]) == ("B", "A")
+    for item, amount in [(top, 30), (strongest, 20)]:
+        assert item["observed_window_days"] == 182
+        assert len(item["recent_sales"]) == 364
+        assert item["recent_sales"][-1] == {"date": end, "revenue": amount, "units": 10}
+        assert item["current_revenue"] == 182 * amount
+
+
+@pytest_asyncio.fixture
+async def trend_request(dataset):
+    db, _, org, seller, _ = dataset
+    start = date(2026, 8, 1)
+    for i in range(2):
+        day = start + timedelta(days=i)
+        db.add_all([
+            _sale(seller, day, 30, 20),
+            _sale(seller, day, 10 if i == 0 else 20, 10, asin="UP"),
+            _sale(seller, day, 20 if i == 0 else 10, 10, asin="DOWN"),
+        ])
+    await db.flush()
+    return dict(current_user=None, organization=org, db=db, start_date=start, end_date=start + timedelta(days=1),
+                account_id=None, account_ids=[seller.id], asin=None, trend_class=None, language="it", limit=10)
+
+
+async def test_trend_endpoint_reuses_validated_charts_across_rankings(trend_request):
+    from app.api.v1 import analytics
+
+    response = await analytics.get_product_trends(**trend_request, brand=None, category=None)
+    up, down = response.products
+    assert response.rising_products[0] is response.summary.strongest_riser is up
+    assert response.declining_products[0] is response.summary.strongest_decliner is down
+    payload = response.model_dump(mode="json")
+    assert payload["products"][0] == payload["rising_products"][0] == payload["summary"]["strongest_riser"]
+    assert len(payload["declining_products"][0]["recent_sales"]) == 2
+
+
+async def test_trend_endpoint_insights_skip_chart_reads(trend_request, monkeypatch):
+    from app.api.v1 import analytics
+
+    sales_reads = 0
+    original = ProductTrendsService._sales_by_product
+
+    def count_reads(self, **scope):
+        nonlocal sales_reads
+        sales_reads += 1
+        return original(self, **scope)
+
+    captured = {}
+
+    class Analysis:
+        def analyze(self, *, trend_data, language):
+            captured.update(trend_data)
+            return {"summary": "ok", "key_trends": [], "risks": [], "opportunities": [], "recommendations": []}
+
+    monkeypatch.setattr(ProductTrendsService, "_sales_by_product", count_reads)
+    monkeypatch.setattr(analytics.settings, "ANTHROPIC_API_KEY", "test")
+    monkeypatch.setattr(analytics, "ProductTrendInsightsAnalysisService", lambda _: Analysis())
+    response = await analytics.get_product_trend_insights(**trend_request)
+    assert response.generated_with_ai and sales_reads == 1
+    assert captured["summary"]["eligible_products"] == 2
+    assert captured["summary"]["strongest_riser"]["sales_delta_percent"] == 100
+    assert captured["top_declining_products"][0]["sales_delta_percent"] == -50
+    assert "recent_sales" not in captured["top_rising_products"][0]
+
+
 async def test_reads_cannot_create_or_resolve_alerts_and_jobs_hold_through_gaps(dataset, monkeypatch):
     db, sessions, org, seller, _ = dataset
     end = date.today() - timedelta(days=2)
