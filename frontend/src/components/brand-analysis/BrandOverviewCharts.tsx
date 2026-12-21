@@ -97,7 +97,7 @@ export function RevenueYoYChart({
             tick={{ fontSize: 11 }}
             tickLine={false}
             axisLine={false}
-            width={48}
+            width={88}
             tickFormatter={(v: number) => money(v, currency, language, true)}
           />
           <Tooltip
