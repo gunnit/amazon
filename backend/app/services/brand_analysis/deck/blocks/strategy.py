@@ -1,7 +1,6 @@
 """Strategy section: approach, priority actions, roadmap, projection, conclusions."""
 from __future__ import annotations
 
-from app.services.brand_analysis.deck import format as fmt
 from app.services.brand_analysis.deck.block import BaseBlock, BlockResult, Section
 from app.services.brand_analysis.deck.theme import DeckTheme
 
@@ -34,9 +33,9 @@ class ApproachBlock(BaseBlock):
             deck.text(slide, x + 0.28, y + 1.02, col_w - 0.56, card_h - 1.3,
                       pillar.get("body", ""), size=11, color=DeckTheme.WHITE)
         banners = (
-            (ctx.t("approach_visibility"), ctx.t("approach_visibility_sub"), DeckTheme.STEEL_BLUE),
-            (ctx.t("approach_conversion"), ctx.t("approach_conversion_sub"), DeckTheme.ORANGE),
-            (ctx.t("approach_loyalty"), ctx.t("approach_loyalty_sub"), DeckTheme.POSITIVE),
+            (ctx.t("approach_selection"), ctx.t("approach_selection_sub"), DeckTheme.STEEL_BLUE),
+            (ctx.t("approach_change"), ctx.t("approach_change_sub"), DeckTheme.ORANGE),
+            (ctx.t("approach_result"), ctx.t("approach_result_sub"), DeckTheme.POSITIVE),
         )
         by = y + card_h + 0.35
         for idx, (title, sub, color) in enumerate(banners):
@@ -66,10 +65,11 @@ class GrowthProjectionBlock(BaseBlock):
     def is_available(self, ctx) -> bool:
         scenarios = self._scenarios(ctx)
         has_bands = all(
-            (scenarios.get(key) or {}).get("revenue_high") is not None
+            (scenarios.get(key) or {}).get(field) is not None
             for _, key, _ in self._SCENARIOS
+            for field in ("revenue_low", "revenue_high", "growth_low", "growth_high")
         )
-        return has_bands and float(ctx.m("total_revenue_2025") or 0) > 0
+        return has_bands and bool(ctx.fmt.currency_code) and float(ctx.m("total_revenue_2025") or 0) > 0
 
     @staticmethod
     def _signed_pct(value) -> str:
@@ -84,21 +84,24 @@ class GrowthProjectionBlock(BaseBlock):
         deck.heading(slide, ctx.t("projection_title"),
                      ctx.t("projection_subtitle_derived" if derived else "projection_subtitle"))
 
-        # Current-situation strip: where the brand starts from.
+        # The historical sample is the base, even if the report was run years later.
         y = 1.95
         deck.rect(slide, DeckTheme.MARGIN, y, DeckTheme.content_w(), 0.9,
                   DeckTheme.SURFACE, line=DeckTheme.HAIRLINE)
         deck.text(slide, DeckTheme.MARGIN + 0.25, y + 0.32, 2.5, 0.3,
-                  ctx.t("current_situation"), size=12, bold=True, color=DeckTheme.SUBTLE_INK)
+                  ctx.t("projection_base"), size=12, bold=True, color=DeckTheme.SUBTLE_INK)
         deck.text(slide, DeckTheme.MARGIN + 2.85, y + 0.17, 3.2, 0.56,
                   ctx.fmt.currency(ctx.m("total_revenue_2025")), size=26, bold=True,
                   color=DeckTheme.BRAND_PRIMARY)
-        detail = (f"{ctx.fmt.percent_signed(ctx.m('yoy_percent'))} YoY   ·   "
-                  f"{ctx.fmt.integer(ctx.m('active_asins_2025'))} "
-                  f"{ctx.t('projection_active_asins')} "
-                  f"{ctx.fmt.integer(ctx.m('total_asins_2025'))}")
+        details = []
+        total = ctx.m("total_asins_2025")
+        if total:
+            key = "projection_sample_single" if total == 1 else "projection_sample"
+            details.append(ctx.t(key).format(n=ctx.fmt.integer(total)))
+        if derived and ctx.m("yoy_percent") is not None:
+            details.append(f"2024–2025   {ctx.fmt.percent_signed(ctx.m('yoy_percent'))}")
         deck.text(slide, DeckTheme.MARGIN + 6.3, y + 0.32, DeckTheme.content_w() - 6.55, 0.3,
-                  detail, size=12, color=DeckTheme.SUBTLE_INK)
+                  "   ·   ".join(details), size=12, color=DeckTheme.SUBTLE_INK)
 
         gap = 0.3
         col_w = (DeckTheme.content_w() - 2 * gap) / 3
@@ -142,16 +145,17 @@ class PriorityActionsBlock(BaseBlock):
                      ctx.t("projection_actions_subtitle"))
         actions = ctx.priority_actions()[:6]
         y = 1.95
-        row_h = 0.78
+        row_h = min(1.35, 4.8 / len(actions))
+        box_h = row_h - 0.14
         for idx, action in enumerate(actions):
             accent = DeckTheme.accent(idx)
-            deck.rect(slide, DeckTheme.MARGIN, y, DeckTheme.content_w(), 0.66,
+            deck.rect(slide, DeckTheme.MARGIN, y, DeckTheme.content_w(), box_h,
                       DeckTheme.SURFACE, line=DeckTheme.HAIRLINE)
-            deck.rect(slide, DeckTheme.MARGIN, y, 0.5, 0.66, accent)
-            deck.text(slide, DeckTheme.MARGIN, y + 0.18, 0.5, 0.3, str(idx + 1),
-                      size=14, bold=True, color=DeckTheme.WHITE, align="center")
-            deck.text(slide, DeckTheme.MARGIN + 0.7, y + 0.17, DeckTheme.content_w() - 0.9, 0.34,
-                      action, size=12, color=DeckTheme.INK, anchor="middle")
+            deck.rect(slide, DeckTheme.MARGIN, y, 0.66, box_h, accent)
+            deck.text(slide, DeckTheme.MARGIN, y, 0.66, box_h, str(idx + 1),
+                      size=15, bold=True, color=DeckTheme.WHITE, align="center", anchor="middle")
+            deck.text(slide, DeckTheme.MARGIN + 0.9, y, DeckTheme.content_w() - 1.15, box_h,
+                      action, size=14 if len(actions) <= 4 else 12, color=DeckTheme.INK, anchor="middle")
             y += row_h
         return BlockResult(rendered=True)
 

@@ -18,8 +18,11 @@ from pptx.util import Pt
 from app.services.brand_analysis.deck import charts
 from app.services.brand_analysis.deck import format as fmt
 from app.services.brand_analysis.deck.block import BaseBlock, BlockResult, Section
+from app.services.brand_analysis.deck.primitives import fit_size
 from app.services.brand_analysis.deck.theme import DeckTheme
 from app.services.brand_analysis.prospect import (
+    AREA_MAX,
+    AREA_MIN_SHARE,
     CHECK_WEIGHTS,
     IMAGES,
     LIGHT_GREEN,
@@ -70,15 +73,11 @@ STRINGS: dict[str, dict[str, Any]] = {
         "cover_eyebrow": "ANALISI DI SCENARIO · AMAZON.IT",
         "cover_title": "{brand} su Amazon.it",
         "cover_subtitle": "Posizionamento, assortimento e offerta osservata",
-        "cover_meta": "Vendite stimate 2024 e 2025 · fonte: export di prodotto caricati",
-        "cover_meta__h10": "Vendite stimate 2024 e 2025 · fonte: Helium 10 Market Tracker 360",
+        "cover_meta": "Vendite stimate 2024 e 2025 · file di prodotto caricati",
+        "cover_meta__h10": "Vendite stimate 2024 e 2025 · Helium 10 Market Tracker 360",
         "source_snapshot__h10": "Vendite stimate Amazon.it 2025 · prezzo, valutazioni e Buy Box: ultimo rilevamento Helium 10",
         "source_yoy__h10": "Vendite stimate Amazon.it 2024 e 2025 · Helium 10 Market Tracker 360",
-        "method_source_items__h10": [
-            "Vendite e unità: stime annuali 2024 e 2025 di Helium 10 Market Tracker 360 (mercato {market}).",
-            "Buy Box, venditori, prezzo, valutazioni, recensioni e immagini: ultimo rilevamento Helium 10.",
-            "Valori stimati: non sono dati di vendita del marchio.",
-        ],
+        "method_source__h10": "Helium 10 Market Tracker 360 stima le vendite 2024 e 2025 nel mercato «{market}». I valori possono differire dai consuntivi Amazon.",
         "cover_footer": "Inthezon · Libera Brand Building Group",
         "eyebrow_overview": "IL BRAND",
         "eyebrow_sales": "VENDITE",
@@ -92,23 +91,23 @@ STRINGS: dict[str, dict[str, Any]] = {
         "eyebrow_listing": "STATO DEI LISTING",
         "eyebrow_synthesis": "SINTESI",
         "eyebrow_method": "METODOLOGIA",
-        "overview_title": "{brand}: {asins} ASIN con vendite stimate nel 2025, in {areas} aree di prodotto",
+        "overview_title": "{brand} · {asins} ASIN con vendite stimate su {total} ASIN in catalogo nel 2025",
         "kpi_revenue": "Vendite stimate 2025",
         "kpi_yoy": "Variazione sul 2024",
         "kpi_asins": "ASIN con vendite",
-        "kpi_brand_bb": "Vendite con Buy Box del marchio o di Amazon",
+        "kpi_brand_bb": "Buy Box marchio o Amazon",
         "card_who": "Chi produce",
-        "card_where": "Dove si vende",
-        "card_growth": "Come cresce",
+        "card_where": "Buy Box osservata",
+        "card_growth": "Confronto annuale",
         "overview_areas": "Prime aree di prodotto: {areas}.",
         "who_manufacturer": "Produttore indicato nelle schede: {name}.",
         "who_categories": "Categorie Amazon principali: {cats}.",
-        "where_brand": "Il {share} delle vendite stimate passa da schede con Buy Box del marchio o di Amazon.",
-        "where_third": "{sellers} venditori terzi detengono la Buy Box su {asins} ASIN.",
-        "where_missing": "L'export non riporta la Buy Box.",
+        "where_brand": "Le schede con Buy Box del marchio o di Amazon valgono il {share} delle vendite stimate.",
+        "where_third": "Nel catalogo, {sellers} venditori terzi detengono la Buy Box su {asins} ASIN.",
+        "where_missing": "Il file non identifica i titolari della Buy Box.",
         "growth_total": "Vendite stimate da {a} a {b} ({pct}).",
-        "growth_area": "Area più dinamica: {area} ({pct}).",
-        "growth_missing": "Manca l'export 2024 per il confronto.",
+        "growth_area": "La crescita percentuale maggiore riguarda {area} ({pct}).",
+        "growth_missing": "Senza vendite positive nel 2024 non si può calcolare la variazione percentuale.",
         "sales_title": "Circa {rev} di vendite stimate nel 2025, con un valore medio per unità di {vpu}",
         "kpi_units": "Unità stimate 2025",
         "kpi_vpu": "Valore medio per unità",
@@ -116,7 +115,7 @@ STRINGS: dict[str, dict[str, Any]] = {
         "band_open": "€ {low}+",
         "band": "€ {low}–{high}",
         "sales_core": "La fascia {band} per unità concentra il {share} delle vendite stimate ({n} ASIN).",
-        "sales_high": "Il {share} delle vendite viene da prodotti sopra € 20 per unità",
+        "sales_high": "Il {share} delle vendite viene da prodotti da almeno € 20 per unità",
         "sales_high_packed": ", per il {share} cofanetti o confezioni multiple.",
         "sales_units": "Unità stimate: {units} nel 2025 ({pct} sul 2024).",
         "areas_title_two": "{a} e {b} sostengono il {share}% delle vendite stimate",
@@ -153,19 +152,20 @@ STRINGS: dict[str, dict[str, Any]] = {
         "season_title_peak": "Le vendite stimate si concentrano su prodotti con picco a {month}",
         "season_peak": "Mese di picco con più valore: {month}.",
         "season_areas": "Picco estivo per {areas}.",
-        "season_rest": "Il resto del portafoglio ha picchi distribuiti nell'anno, legati a bisogni non stagionali.",
+        "season_coverage": "Il mese di picco è disponibile per il {share} delle vendite stimate.",
         "source_season": "Vendite stimate Amazon.it 2025 · ASIN raggruppati per mese di picco storico (Best sales period)",
-        "bb_title": "Buy Box del marchio o di Amazon su {b} ASIN; altri {k} ASIN fanno capo a {s} venditori terzi",
+        "bb_title": "Buy Box del marchio o di Amazon su {b} ASIN, di terzi su {k} ASIN",
+        "bb_catalog": "{total} ASIN in catalogo, di cui {active} ASIN con vendite stimate nel 2025.",
+        "bb_coverage": "Titolare rilevato per {known} ASIN, {unknown} senza dato.",
+        "bb_basis": "Le quote ripartiscono le vendite stimate 2025 in base all'ultima Buy Box osservata. Il venditore può essere cambiato.",
         "bb_types": {"brand": "Marchio", "pharmacy": "Farmacie e parafarmacie", "other": "Altri rivenditori",
-                     "amazon": "Amazon", "none": "Nessuna Buy Box"},
+                     "amazon": "Amazon", "none": "Dato assente"},
         "bb_col_seller": "Venditore", "bb_col_type": "Tipo", "bb_col_asins": "ASIN", "bb_col_share": "Vendite",
         "bb_type_short": {"pharmacy": "Farmacia", "other": "Rivenditore"},
-        "bb_brand": "Le schede con Buy Box del marchio o di Amazon valgono il {share} delle vendite stimate",
-        "bb_brand_fba_all": ", tutte in FBA.",
-        "bb_brand_fba": "; {n} sono in FBA.",
-        "bb_sellers": "Venditori terzi: {pharm} farmacie e parafarmacie, {other} altri rivenditori.",
+        "bb_brand": "Le schede con Buy Box del marchio o di Amazon valgono il {share} delle vendite stimate.",
+        "bb_sellers": "Tra i {n} venditori terzi si stimano {pharm} farmacie o parafarmacie e {other} altri rivenditori.",
         "bb_range": "Sui quattro ASIN principali sono attivi da {a} a {b} venditori.",
-        "bb_range_same": "Sui quattro ASIN principali è attivo un solo venditore.",
+        "bb_range_same": "Ciascuno dei quattro ASIN principali ha un solo venditore attivo.",
         "bb_range_same_n": "Sui quattro ASIN principali sono attivi {a} venditori ciascuno.",
         "formats_title_mp": "I multipack valgono il {share}% delle vendite stimate; {k} su {n} hanno Buy Box di terzi",
         "formats_title_set": "Cofanetti e kit valgono il {share}% delle vendite stimate",
@@ -176,16 +176,19 @@ STRINGS: dict[str, dict[str, Any]] = {
         "source_formats": "Vendite stimate Amazon.it 2025 · formati riconosciuti dal titolo e dal numero di unità",
         "yoy_title": "Vendite stimate da {a} a {b} ({pct}) tra 2024 e 2025",
         "yoy_col_area": "Area", "yoy_col_change": "Variazione",
-        "yoy_up_down": "Cresce di più {up} ({up_pct}); in calo {down} ({down_pct}).",
-        "yoy_up": "Cresce di più {up} ({up_pct}).",
+        "yoy_up": "Tra le aree confrontabili cresce di più {up} ({up_pct}).",
+        "yoy_down": "Il calo maggiore riguarda {down} ({down_pct}).",
+        "products_title": "Vendite stimate per prodotto nel 2025",
+        "products_missing": "Mancano dati sufficienti per valutare le schede prodotto.",
+        "products_share": "Quota delle vendite",
         "source_yoy": "Vendite stimate Amazon.it 2024 e 2025 dagli export caricati",
         "listing_title": "Stato dei listing: {g} in verde, {y} in giallo e {r} in rosso sui {n} ASIN con vendite",
         "listing_cols": ["Prodotto", "Vendite 2025", "Titolo", "Immagini", "Valutazione", "Recensioni", "Buy Box", "Punteggio"],
-        "listing_more": "Mostrati i primi {shown} ASIN per vendite; l'elenco completo è nel tool.",
+        "listing_more": "La tabella mostra i primi {shown} ASIN per vendite.",
         "listing_criteria": (
             "Criteri: titolo verde da {t1} caratteri, giallo da {t2}; immagini verde da {i1}, giallo da {i2}; "
             "valutazione verde da {r1}, giallo da {r2}; recensioni verde da {v1}, giallo da {v2}; "
-            "Buy Box del marchio o di Amazon verde, di terzi giallo, assente rosso. "
+            "Buy Box del marchio o di Amazon verde, di terzi giallo, titolare non rilevato rosso. "
             "Punteggio pesato su 100 (titolo {wt}, immagini {wi}, valutazione {wr}, recensioni {wv}, Buy Box {wb}): "
             "verde da {s1}, giallo da {s2}. Grigio: dato assente nell'export."
         ),
@@ -207,18 +210,19 @@ STRINGS: dict[str, dict[str, Any]] = {
         "method_title": "Metodologia e fonti",
         "method_sources": "Fonti",
         "method_definitions": "Definizioni",
-        "method_source_items": [
-            "Vendite e unità: stime annuali 2024 e 2025 dagli export di prodotto caricati (ad esempio Helium 10).",
-            "Buy Box, venditori, prezzo, valutazioni, recensioni e immagini: istantanea al momento dell'export.",
-            "Valori stimati: non sono dati di vendita del marchio.",
-        ],
-        "method_definition_items": [
-            "Aree di prodotto: dai segmenti in maiuscolo dei titoli degli ASIN; dove mancano, sottocategoria Amazon.",
-            "Multipack: titoli con più confezioni o numero di unità superiore a uno. Cofanetti e kit: titoli con cofanetto, kit o set regalo.",
-            "Stagionalità: mese di picco storico registrato per ciascun ASIN.",
-            "Venditori farmacia: nomi che contengono farma, sanitaria o pharma.",
-            "Semafori: criteri riportati nella slide sullo stato dei listing.",
-        ],
+        "method_source": "L'analisi tratta i valori dei due file caricati come stime annuali. La fonte dei file non è verificata.",
+        "method_catalog": "Il catalogo 2025 comprende {total} ASIN. Le analisi di vendita considerano i {active} ASIN con vendite positive.",
+        "method_market": "Il perimetro comprende tutti i marchi del mercato selezionato. Le quote si riferiscono solo a questi prodotti.",
+        "method_brand": "Il filtro seleziona gli ASIN attribuiti al marchio nel mercato monitorato. Le quote si riferiscono solo a questa selezione.",
+        "method_area_titles": "Le aree derivano dalle diciture in maiuscolo nei titoli. In assenza di una corrispondenza si usa la sottocategoria.",
+        "method_area_subcategory": "Le aree corrispondono alle sottocategorie dei prodotti indicate nella fonte.",
+        "method_other": "Sono indicate fino a {max} aree con almeno il {min}% delle vendite 2025. «Altro» riunisce le restanti e i prodotti senza categoria.",
+        "method_growth": "Il confronto percentuale considera le aree indicate per nome con vendite positive nel 2024.",
+        "method_season": "Ogni ASIN è associato al suo mese di picco storico. Il grafico ripartisce il valore annuo per mese di picco.",
+        "method_formats": "Titolo e numero di unità permettono di stimare quali prodotti sono multipack o kit.",
+        "method_sellers": "Il tipo di venditore è dedotto dal nome. Un dato mancante non prova che la Buy Box sia assente.",
+        "method_listing": "I semafori valutano le schede con vendite. Il punteggio usa i pesi disponibili. Una Buy Box senza titolare rilevato vale zero punti.",
+        "method_share": "Le quote si basano sulle vendite stimate del 2025. I valori sono arrotondati.",
     },
     "en": {
         "what_emerges": "WHAT EMERGES",
@@ -231,15 +235,10 @@ STRINGS: dict[str, dict[str, Any]] = {
         "cover_eyebrow": "SCENARIO ANALYSIS · AMAZON",
         "cover_title": "{brand} on Amazon",
         "cover_subtitle": "Positioning, assortment and observed offer",
-        "cover_meta": "Estimated sales 2024 and 2025 · source: uploaded product exports",
-        "cover_meta__h10": "Estimated sales 2024 and 2025 · source: Helium 10 Market Tracker 360",
+        "cover_meta": "Estimated sales 2024 and 2025 · uploaded product exports",
+        "cover_meta__h10": "Estimated sales 2024 and 2025 · Helium 10 Market Tracker 360",
         "source_snapshot__h10": "Estimated Amazon sales 2025 · price, ratings and Buy Box: latest Helium 10 reading",
         "source_yoy__h10": "Estimated Amazon sales 2024 and 2025 · Helium 10 Market Tracker 360",
-        "method_source_items__h10": [
-            "Sales and units: 2024 and 2025 yearly estimates from Helium 10 Market Tracker 360 (market {market}).",
-            "Buy Box, sellers, price, ratings, reviews and images: latest Helium 10 reading.",
-            "Estimated values: not the brand's own sales data.",
-        ],
         "cover_footer": "Inthezon · Libera Brand Building Group",
         "eyebrow_overview": "THE BRAND",
         "eyebrow_sales": "SALES",
@@ -253,23 +252,23 @@ STRINGS: dict[str, dict[str, Any]] = {
         "eyebrow_listing": "LISTING STATUS",
         "eyebrow_synthesis": "SYNTHESIS",
         "eyebrow_method": "METHODOLOGY",
-        "overview_title": "{brand}: {asins} ASINs with estimated sales in 2025, across {areas} product areas",
+        "overview_title": "{brand} · {asins} ASINs with estimated sales out of {total} ASINs in the 2025 catalog",
         "kpi_revenue": "Estimated sales 2025",
         "kpi_yoy": "Change vs 2024",
         "kpi_asins": "ASINs with sales",
-        "kpi_brand_bb": "Sales with the brand's or Amazon's Buy Box",
+        "kpi_brand_bb": "Brand or Amazon Buy Box",
         "card_who": "Who makes it",
-        "card_where": "Where it sells",
-        "card_growth": "How it grows",
+        "card_where": "Observed Buy Box",
+        "card_growth": "Annual comparison",
         "overview_areas": "Leading product areas: {areas}.",
         "who_manufacturer": "Manufacturer on the listings: {name}.",
         "who_categories": "Main Amazon categories: {cats}.",
         "where_brand": "{share} of estimated sales comes from listings with the brand's or Amazon's Buy Box.",
-        "where_third": "{sellers} third-party sellers hold the Buy Box on {asins} ASINs.",
-        "where_missing": "The export carries no Buy Box data.",
+        "where_third": "Across the catalog, {sellers} third-party sellers hold the Buy Box on {asins} ASINs.",
+        "where_missing": "The source does not identify Buy Box holders.",
         "growth_total": "Estimated sales moved from {a} to {b} ({pct}).",
-        "growth_area": "Fastest-moving area: {area} ({pct}).",
-        "growth_missing": "No 2024 export to compare against.",
+        "growth_area": "The fastest-growing area was {area} ({pct}).",
+        "growth_missing": "Percentage growth requires positive sales in 2024.",
         "sales_title": "About {rev} of estimated sales in 2025, at an average {vpu} per unit",
         "kpi_units": "Estimated units 2025",
         "kpi_vpu": "Average value per unit",
@@ -277,7 +276,7 @@ STRINGS: dict[str, dict[str, Any]] = {
         "band_open": "€{low}+",
         "band": "€{low}–{high}",
         "sales_core": "The {band} per-unit band carries {share} of estimated sales ({n} ASINs).",
-        "sales_high": "{share} of sales comes from products above €20 per unit",
+        "sales_high": "{share} of sales comes from products at €20 or more per unit",
         "sales_high_packed": ", {share} of it gift sets or multipacks.",
         "sales_units": "Estimated units: {units} in 2025 ({pct} vs 2024).",
         "areas_title_two": "{a} and {b} carry {share}% of estimated sales",
@@ -314,17 +313,14 @@ STRINGS: dict[str, dict[str, Any]] = {
         "season_title_peak": "Estimated sales concentrate on products peaking in {month}",
         "season_peak": "Peak month with the most value: {month}.",
         "season_areas": "Summer peak for {areas}.",
-        "season_rest": "The rest of the portfolio peaks across the year, on non-seasonal needs.",
         "source_season": "Estimated Amazon sales 2025 · ASINs grouped by historical peak month (Best sales period)",
-        "bb_title": "Brand or Amazon holds the Buy Box on {b} ASINs; another {k} ASINs belong to {s} third-party sellers",
+        "bb_title": "The brand or Amazon holds the Buy Box on {b} ASINs and third parties on {k} ASINs",
         "bb_types": {"brand": "Brand", "pharmacy": "Pharmacies", "other": "Other resellers",
-                     "amazon": "Amazon", "none": "No Buy Box"},
+                     "amazon": "Amazon", "none": "Unknown"},
         "bb_col_seller": "Seller", "bb_col_type": "Type", "bb_col_asins": "ASINs", "bb_col_share": "Sales",
         "bb_type_short": {"pharmacy": "Pharmacy", "other": "Reseller"},
-        "bb_brand": "Listings with the brand's or Amazon's Buy Box make {share} of estimated sales",
-        "bb_brand_fba_all": ", all fulfilled by Amazon.",
-        "bb_brand_fba": "; {n} are fulfilled by Amazon.",
-        "bb_sellers": "Third-party sellers: {pharm} pharmacies, {other} other resellers.",
+        "bb_brand": "Listings where the brand or Amazon holds the Buy Box account for {share} of estimated sales.",
+        "bb_sellers": "The {n} third-party sellers include an estimated {pharm} pharmacies and {other} other resellers.",
         "bb_range": "{a} to {b} sellers are active on the four main ASINs.",
         "bb_range_same": "Each of the four main ASINs has a single seller.",
         "bb_range_same_n": "Each of the four main ASINs has {a} active sellers.",
@@ -337,16 +333,15 @@ STRINGS: dict[str, dict[str, Any]] = {
         "source_formats": "Estimated Amazon sales 2025 · formats read from the title and the unit count",
         "yoy_title": "Estimated sales from {a} to {b} ({pct}) between 2024 and 2025",
         "yoy_col_area": "Area", "yoy_col_change": "Change",
-        "yoy_up_down": "Growing most: {up} ({up_pct}); declining: {down} ({down_pct}).",
-        "yoy_up": "Growing most: {up} ({up_pct}).",
+        "yoy_up": "The fastest-growing comparable area was {up} ({up_pct}).",
         "source_yoy": "Estimated Amazon sales 2024 and 2025 from the uploaded exports",
         "listing_title": "Listing status: {g} green, {y} yellow and {r} red across {n} ASINs with sales",
         "listing_cols": ["Product", "Sales 2025", "Title", "Images", "Rating", "Reviews", "Buy Box", "Score"],
-        "listing_more": "Showing the top {shown} ASINs by sales; the full list is in the tool.",
+        "listing_more": "The table shows the top {shown} ASINs by sales.",
         "listing_criteria": (
             "Criteria: title green from {t1} characters, yellow from {t2}; images green from {i1}, yellow from {i2}; "
             "rating green from {r1}, yellow from {r2}; reviews green from {v1}, yellow from {v2}; "
-            "brand or Amazon Buy Box green, third-party yellow, none red. "
+            "brand or Amazon Buy Box green, third-party yellow, unidentified holder red. "
             "Weighted score out of 100 (title {wt}, images {wi}, rating {wr}, reviews {wv}, Buy Box {wb}): "
             "green from {s1}, yellow from {s2}. Grey: not in the export."
         ),
@@ -368,18 +363,28 @@ STRINGS: dict[str, dict[str, Any]] = {
         "method_title": "Methodology and sources",
         "method_sources": "Sources",
         "method_definitions": "Definitions",
-        "method_source_items": [
-            "Sales and units: 2024 and 2025 yearly estimates from the uploaded product exports (e.g. Helium 10).",
-            "Buy Box, sellers, price, ratings, reviews and images: snapshot at export time.",
-            "Estimated values: not the brand's own sales data.",
-        ],
-        "method_definition_items": [
-            "Product areas: from the upper-case segments of ASIN titles; where missing, the Amazon subcategory.",
-            "Multipacks: titles with several packs or a unit count above one. Gift sets and kits: titles with gift box, kit or gift set.",
-            "Seasonality: each ASIN's historical peak month.",
-            "Pharmacy sellers: names containing farma, sanitaria or pharma.",
-            "Traffic lights: criteria on the listing status slide.",
-        ],
+        "season_coverage": "Peak month data covers {share} of estimated sales.",
+        "bb_catalog": "{total} ASINs in the catalog, including {active} ASINs with estimated sales in 2025.",
+        "bb_coverage": "Buy Box holder identified for {known} ASINs, {unknown} unknown.",
+        "bb_basis": "Shares group estimated 2025 sales by the latest observed Buy Box holder. The seller may have changed.",
+        "yoy_down": "The steepest decline was in {down} ({down_pct}).",
+        "products_title": "Estimated sales by product in 2025",
+        "products_missing": "Insufficient data to score the listings.",
+        "products_share": "Share of sales",
+        "method_source__h10": "Helium 10 Market Tracker 360 estimates 2024 and 2025 sales in the “{market}” market. Figures may differ from Amazon's recorded sales.",
+        "method_source": "The analysis treats figures in the two uploaded files as annual estimates. The origin of the files is unverified.",
+        "method_catalog": "The 2025 catalog covers {total} ASINs. Sales analysis covers the {active} ASINs with positive sales.",
+        "method_market": "The analysis includes all brands in the selected market. Shares apply only to those products.",
+        "method_brand": "The filter selects ASINs attributed to the brand in the tracked market. Shares apply only to those products.",
+        "method_area_titles": "Areas come from uppercase labels in product titles. Products without a match use their subcategory.",
+        "method_area_subcategory": "Product areas use the subcategories supplied by the source.",
+        "method_other": "Up to {max} areas with at least {min}% of 2025 sales are named. Other includes remaining and unclassified products.",
+        "method_growth": "Growth rankings compare named areas with positive 2024 sales.",
+        "method_season": "Each ASIN is grouped by its historical peak month. The chart allocates annual sales by that peak month.",
+        "method_formats": "Titles and unit counts help identify multipacks and kits.",
+        "method_sellers": "Seller names indicate the likely seller type. Missing data cannot establish whether a Buy Box was present.",
+        "method_listing": "Traffic lights score listings with sales using available weights. An unidentified Buy Box holder scores zero points.",
+        "method_share": "Sales shares use estimated 2025 sales. Figures are rounded for presentation.",
     },
 }
 
@@ -391,16 +396,16 @@ def _s(ctx, key: str) -> Any:
     source = (ctx.metrics.get("prospect") or {}).get("source") or {}
     if source.get("kind") != "helium10_mt360":
         return table.get(key, STRINGS["en"].get(key, key))
-    market = source.get("market_name") or "Market Tracker 360"
+    market = fmt.truncate(source.get("market_name") or "Market Tracker 360", 80)
     country = source.get("marketplace")
     sites = {"IT": "Amazon.it", "US": "Amazon.com", "DE": "Amazon.de", "FR": "Amazon.fr",
              "ES": "Amazon.es", "GB": "Amazon.co.uk", "UK": "Amazon.co.uk", "JP": "Amazon.co.jp"}
     site = sites.get(country, f"Amazon ({country})" if country else "Amazon")
     value = table.get(f"{key}__h10", table.get(key, key))
     if source.get("scope") == "market" and key == "cover_title":
-        value = "Mercato {brand} · tutti i marchi" if ctx.language == "it" else "{brand} market · all brands"
+        value = "Mercato {brand}" if ctx.language == "it" else "{brand} market"
     if source.get("scope") == "market" and key == "cover_subtitle":
-        value = (f"Stime di mercato per {site}" if ctx.language == "it" else f"Market estimates for {site}")
+        value = ("Stime per Amazon.it · tutti i marchi" if ctx.language == "it" else "Estimates for Amazon.it · all brands")
     def localized(line):
         if not isinstance(line, str):
             return line
@@ -490,6 +495,8 @@ def _frame(ctx, deck, page: int, eyebrow_key: str, headline: str, source: str = 
 
 def _emerges(ctx, deck, slide, bullets: list[str], *, x: float = PANEL_X, y: float = BODY_Y,
              w: float = PANEL_W, h: float = BODY_BOTTOM - BODY_Y) -> None:
+    if not any(bullets):
+        return
     deck.rect(slide, x, y, w, h, DeckTheme.SURFACE, line=DeckTheme.HAIRLINE)
     deck.rect(slide, x, y, 0.07, h, DeckTheme.BRAND_PRIMARY)
     deck.text(slide, x + 0.3, y + 0.22, w - 0.5, 0.3, _s(ctx, "what_emerges"), size=11, bold=True,
@@ -542,12 +549,14 @@ class ProspectCoverBlock(ProspectBlock):
         deck.rect(slide, 0, 0, DeckTheme.SLIDE_W, DeckTheme.SLIDE_H, DeckTheme.BRAND_PRIMARY)
         deck.text(slide, 1.0, 1.55, DeckTheme.SLIDE_W - 2.0, 0.4, _s(ctx, "cover_eyebrow"),
                   size=14, bold=True, color=DeckTheme.WHITE)
-        deck.text(slide, 1.0, 2.05, DeckTheme.SLIDE_W - 2.0, 1.5,
-                  _s(ctx, "cover_title").format(brand=_brand(ctx)),
-                  size=54, bold=True, color=DeckTheme.WHITE)
-        deck.text(slide, 1.0, 3.65, DeckTheme.SLIDE_W - 2.0, 0.5, _s(ctx, "cover_subtitle"),
+        title = _s(ctx, "cover_title").format(brand=fmt.truncate(_brand(ctx), 76))
+        width = DeckTheme.SLIDE_W - 2.0
+        size = fit_size(title, width, 54, minimum=26)
+        deck.text(slide, 1.0, 2.05, width, 1.42, title,
+                  size=size, bold=True, color=DeckTheme.WHITE)
+        deck.text(slide, 1.0, 3.85, width, 0.5, _s(ctx, "cover_subtitle"),
                   size=20, color=DeckTheme.WHITE)
-        deck.text(slide, 1.0, 4.45, DeckTheme.SLIDE_W - 2.0, 0.4, _s(ctx, "cover_meta"),
+        deck.text(slide, 1.0, 4.65, width, 0.4, _s(ctx, "cover_meta"),
                   size=13, color=DeckTheme.WHITE)
         deck.text(slide, 1.0, 6.45, DeckTheme.SLIDE_W - 2.0, 0.35, _s(ctx, "cover_footer"),
                   size=12, bold=True, color=DeckTheme.WHITE)
@@ -566,7 +575,8 @@ class ProspectOverviewBlock(ProspectBlock):
         p = _p(ctx)
         areas = [a for a in p.get("areas") or [] if a["name"] != OTHER_AREA]
         headline = _s(ctx, "overview_title").format(
-            brand=_brand(ctx), asins=ctx.fmt.integer(p.get("asins_with_sales_2025")), areas=len(areas))
+            brand=fmt.truncate(_brand(ctx), 45), asins=ctx.fmt.integer(p["asins_with_sales_2025"]),
+            total=ctx.fmt.integer(p["asins_total_2025"]))
         slide = _frame(ctx, deck, page, "eyebrow_overview", headline, _s(ctx, "source_snapshot"))
         buy_box = p.get("buy_box") or {}
         brand_share = _first_party_share(buy_box) if buy_box.get("available") else None
@@ -581,8 +591,8 @@ class ProspectOverviewBlock(ProspectBlock):
 
         who = []
         if p.get("manufacturer"):
-            who.append(_s(ctx, "who_manufacturer").format(name=p["manufacturer"]))
-        cats = [f"{c['name']} ({ctx.fmt.share(c['share'])})" for c in p.get("top_categories") or []]
+            who.append(_s(ctx, "who_manufacturer").format(name=fmt.truncate(p["manufacturer"], 55)))
+        cats = [f"{fmt.truncate(c['name'], 34)} ({ctx.fmt.share(c['share'])})" for c in p.get("top_categories") or []]
         if cats:
             who.append(_s(ctx, "who_categories").format(cats=", ".join(cats)))
         if buy_box.get("available"):
@@ -604,22 +614,25 @@ class ProspectOverviewBlock(ProspectBlock):
                                                             pct=ctx.fmt.percent_signed(fastest["yoy_pct"])))
         else:
             growth.append(_s(ctx, "growth_missing"))
-        card_w = (CW - 0.4) / 3
-        for index, (title, body) in enumerate((
-            (_s(ctx, "card_who"), who), (_s(ctx, "card_where"), where), (_s(ctx, "card_growth"), growth),
-        )):
+        cards = [(_s(ctx, "card_where"), where), (_s(ctx, "card_growth"), growth)]
+        if who:
+            cards.insert(0, (_s(ctx, "card_who"), who))
+        card_w = (CW - 0.2 * (len(cards) - 1)) / len(cards)
+        for index, (title, body) in enumerate(cards):
             deck.callout(slide, M + index * (card_w + 0.2), 3.6, card_w, 2.3, title, body,
                          accent=DeckTheme.accent(index))
         if areas:
-            leading = ", ".join(f"{a['name']} {ctx.fmt.share(a['share'])}" for a in areas[:4])
+            leading = ", ".join(f"{fmt.truncate(a['name'], 28)} {ctx.fmt.share(a['share'])}" for a in areas[:3])
             deck.rect(slide, M, 6.12, CW, 0.5, DeckTheme.SURFACE, line=DeckTheme.HAIRLINE)
-            deck.text(slide, M + 0.18, 6.25, CW - 0.36, 0.3, _s(ctx, "overview_areas").format(areas=leading),
-                      size=11, color=DeckTheme.INK)
+            line = _s(ctx, "overview_areas").format(areas=leading)
+            deck.text(slide, M + 0.18, 6.25, CW - 0.36, 0.3, line,
+                      size=fit_size(line, CW - 0.36, 11, minimum=9), color=DeckTheme.INK)
         return BlockResult(rendered=True)
 
 
 def _fastest_area(areas: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
-    candidates = [a for a in areas if a.get("yoy_pct") is not None and a["share"] >= 3]
+    # Use every named area in the YoY table, including shares rounded up to 3%.
+    candidates = [a for a in areas if a["name"] != OTHER_AREA and (a.get("yoy_pct") or 0) > 0]
     return max(candidates, key=lambda a: a["yoy_pct"]) if candidates else None
 
 
@@ -738,14 +751,15 @@ class ProspectTopProductsBlock(ProspectBlock):
 
         brand = _brand(ctx)
         labels = [_short(item["name"], brand, 40) for item in top]
-        colors = [DeckTheme.BRAND_PRIMARY if item["buy_box_type"] in ("brand", "amazon") else THIRD_PARTY
-                  for item in top]
+        colors = [DeckTheme.BRAND_PRIMARY if item["buy_box_type"] in ("brand", "amazon")
+                  else TYPE_COLORS["none"] if item["buy_box_type"] == "none" else THIRD_PARTY for item in top]
         png = charts.hbar(labels, [item["revenue"] for item in top], value_fmt=lambda v: ctx.fmt.currency(v),
                           colors=colors, w_in=LEFT_W, h_in=4.2)
         _picture(deck, slide, png, M, BODY_Y, LEFT_W, 4.3)
         if (p.get("buy_box") or {}).get("available"):
-            _legend(deck, slide, M, 6.45, [(_s(ctx, "legend_brand"), DeckTheme.BRAND_PRIMARY),
-                                          (_s(ctx, "legend_third"), THIRD_PARTY)])
+            legend = [(_s(ctx, "legend_brand"), DeckTheme.BRAND_PRIMARY),
+                      (_s(ctx, "legend_third"), THIRD_PARTY), (_s(ctx, "bb_types")["none"], TYPE_COLORS["none"])]
+            _legend(deck, slide, M, 6.45, [(label, color) for label, color in legend if color in colors])
 
         first = top[0]
         lead = _s(ctx, "top_first").format(name=_short(first["name"], brand, 34),
@@ -760,7 +774,7 @@ class ProspectTopProductsBlock(ProspectBlock):
             if len(exceptions) == 1 and exceptions[0].get("buy_box_owner"):
                 bullets.append(_s(ctx, "top_exception").format(
                     name=_short(exceptions[0]["name"], brand, 34), owner=exceptions[0]["buy_box_owner"]))
-        growing = [item for item in top if item.get("yoy_pct") is not None]
+        growing = [item for item in top if (item.get("yoy_pct") or 0) > 0]
         if growing:
             best = max(growing, key=lambda item: item["yoy_pct"])
             bullets.append(_s(ctx, "top_growth").format(name=_short(best["name"], brand, 34),
@@ -830,8 +844,8 @@ class ProspectSeasonalityBlock(ProspectBlock):
         bullets = [_s(ctx, "season_peak").format(month=peak)]
         if season.get("summer_areas"):
             bullets.append(_s(ctx, "season_areas").format(areas=", ".join(season["summer_areas"])))
-        if season["summer_share"] < 60:
-            bullets.append(_s(ctx, "season_rest"))
+        if season.get("coverage") is not None:
+            bullets.append(_s(ctx, "season_coverage").format(share=ctx.fmt.share(season["coverage"])))
         _emerges(ctx, deck, slide, bullets)
         return BlockResult(rendered=True)
 
@@ -841,23 +855,24 @@ class ProspectBuyBoxBlock(ProspectBlock):
     section = Section.CHANNEL
 
     def has_data(self, p) -> bool:
-        return bool((p.get("buy_box") or {}).get("available"))
+        return bool((p.get("buy_box") or {}).get("available") and p.get("asins_with_sales_2025"))
 
     def render(self, ctx, deck, page: int) -> BlockResult:
         p = _p(ctx)
         bb = p["buy_box"]
-        headline = _s(ctx, "bb_title").format(b=bb["brand_asins"] + bb.get("amazon_asins", 0),
-                                              k=bb["third_party_asins"],
-                                              s=bb["third_party_sellers"])
-        slide = _frame(ctx, deck, page, "eyebrow_buy_box", headline, _s(ctx, "source_snapshot"))
+        direct = bb["brand_asins"] + bb.get("amazon_asins", 0)
+        known = direct + bb["third_party_asins"]
+        total = p["asins_total_2025"]
+        headline = _s(ctx, "bb_title").format(b=direct, k=bb["third_party_asins"])
+        slide = _frame(ctx, deck, page, "eyebrow_buy_box", headline, _s(ctx, "bb_basis"))
         types = _s(ctx, "bb_types")
         shares = bb.get("revenue_share_by_type") or {}
         segments = [(types[key], shares.get(key, 0), TYPE_COLORS[key])
-                    for key in ("brand", "pharmacy", "other", "amazon", "none") if shares.get(key, 0) >= 0.5]
+                    for key in ("brand", "pharmacy", "other", "amazon", "none") if shares.get(key, 0) > 0]
         png = charts.donut(segments, center=ctx.fmt.share(_first_party_share(bb)), w_in=3.6, h_in=3.6)
-        _picture(deck, slide, png, M, BODY_Y + 0.2, 3.7, 4.4)
-
         sellers = bb.get("top_sellers") or []
+        _picture(deck, slide, png, M if sellers else M + (LEFT_W - 4.3) / 2, BODY_Y + 0.2,
+                 3.7 if sellers else 4.3, 4.4)
         if sellers:
             short = _s(ctx, "bb_type_short")
             rows = [[fmt.truncate(s["name"], 24), short.get(s["type"], s["type"]), str(s["asins"]),
@@ -866,15 +881,16 @@ class ProspectBuyBoxBlock(ProspectBlock):
                        [_s(ctx, "bb_col_seller"), _s(ctx, "bb_col_type"), _s(ctx, "bb_col_asins"), _s(ctx, "bb_col_share")],
                        rows, [2.0, 1.1, 0.55, 0.85], max_rows=7)
 
-        lead = _s(ctx, "bb_brand").format(share=ctx.fmt.share(_first_party_share(bb)))
-        if not bb["brand_asins"]:
-            lead += "."  # Amazon-held listings are fulfilled by Amazon by definition
-        elif bb["brand_asins_fba"] == bb["brand_asins"]:
-            lead += _s(ctx, "bb_brand_fba_all")
-        else:
-            lead += _s(ctx, "bb_brand_fba").format(n=bb["brand_asins_fba"])
-        bullets = [lead, _s(ctx, "bb_sellers").format(pharm=bb["pharmacy_sellers"], other=bb["other_sellers"])]
-        if bb.get("top4_sellers_range"):
+        bullets = [
+            _s(ctx, "bb_catalog").format(total=total, active=p["asins_with_sales_2025"]),
+            _s(ctx, "bb_coverage").format(known=known, unknown=total - known),
+            _s(ctx, "bb_brand").format(share=ctx.fmt.share(_first_party_share(bb))),
+        ]
+        if sellers:
+            bullets.append(_s(ctx, "bb_sellers").format(
+                n=bb["third_party_sellers"], pharm=bb["pharmacy_sellers"], other=bb["other_sellers"]))
+        top = (p.get("top_products") or [])[:4]
+        if bb.get("top4_sellers_range") and len(top) == 4 and all(item.get("sellers") is not None for item in top):
             low, high = bb["top4_sellers_range"]
             if low != high:
                 bullets.append(_s(ctx, "bb_range").format(a=low, b=high))
@@ -895,7 +911,11 @@ class ProspectFormatsBlock(ProspectBlock):
     def render(self, ctx, deck, page: int) -> BlockResult:
         p = _p(ctx)
         f = p["formats"]
-        if f["multipack_asins"]:
+        has_owners = (p.get("buy_box") or {}).get("available")
+        if f["multipack_asins"] and not has_owners:
+            headline = (f'I multipack valgono il {_pct0(f["multipack_share"])}% delle vendite stimate'
+                        if ctx.language == "it" else f'Multipacks account for {_pct0(f["multipack_share"])}% of estimated sales')
+        elif f["multipack_asins"]:
             headline = _s(ctx, "formats_title_mp").format(share=_pct0(f["multipack_share"]),
                                                          k=f["multipack_third_party_buy_box"], n=f["multipack_asins"])
         else:
@@ -907,11 +927,11 @@ class ProspectFormatsBlock(ProspectBlock):
                              w_in=LEFT_W, h_in=4.4)
         _picture(deck, slide, png, M, BODY_Y, LEFT_W, BODY_BOTTOM - BODY_Y)
         bullets = [_s(ctx, "formats_single").format(share=ctx.fmt.share(f["single_share"]), n=f["single_asins"])]
-        if f["set_asins"]:
+        if f["set_asins"] and has_owners:
             bullets.append(_s(ctx, "formats_sets").format(n=f["set_asins"], share=ctx.fmt.share(f["set_share"]),
                                                          brand=ctx.fmt.share(f["set_brand_buy_box_share"])))
         mostly_third = f["multipack_asins"] and f["multipack_third_party_buy_box"] / f["multipack_asins"] >= 0.7
-        if mostly_third or (f["set_asins"] and f["set_brand_buy_box_share"] < 50):
+        if has_owners and mostly_third:
             bullets.append(_s(ctx, "formats_gap"))
         _emerges(ctx, deck, slide, bullets)
         return BlockResult(rendered=True)
@@ -934,24 +954,37 @@ class ProspectYoYBlock(ProspectBlock):
                                value_fmt=lambda v: _money_compact(ctx, v), w_in=5.4, h_in=3.9)
         _picture(deck, slide, png, M, BODY_Y, 5.5, 4.1)
 
-        areas = [a for a in p.get("areas") or [] if a["name"] != OTHER_AREA][:8]
+        areas = [a for a in p.get("areas") or [] if a["name"] != OTHER_AREA]
         if areas:
             rows = [[fmt.truncate(a["name"], 28), ctx.fmt.currency(a["revenue_2024"]), ctx.fmt.currency(a["revenue"]),
                      ctx.fmt.percent_signed(a.get("yoy_pct"))] for a in areas]
             deck.table(slide, 6.3, BODY_Y, [_s(ctx, "yoy_col_area"), "2024", "2025", _s(ctx, "yoy_col_change")],
-                       rows, [2.75, 1.35, 1.35, 1.22], accent_columns={3}, max_rows=8)
-        moving = [a for a in areas if a.get("yoy_pct") is not None and a["share"] >= 3]
-        if moving:
-            up = max(moving, key=lambda a: a["yoy_pct"])
-            down = min(moving, key=lambda a: a["yoy_pct"])
-            if down["yoy_pct"] < 0:
-                line = _s(ctx, "yoy_up_down").format(up=up["name"], up_pct=ctx.fmt.percent_signed(up["yoy_pct"]),
-                                                    down=down["name"], down_pct=ctx.fmt.percent_signed(down["yoy_pct"]))
-            else:
-                line = _s(ctx, "yoy_up").format(up=up["name"], up_pct=ctx.fmt.percent_signed(up["yoy_pct"]))
+                       rows, [2.75, 1.35, 1.35, 1.22], accent_columns={3}, max_rows=AREA_MAX)
+        up = _fastest_area(areas)
+        down = min((a for a in areas if (a.get("yoy_pct") or 0) < 0), key=lambda a: a["yoy_pct"], default=None)
+        observations = []
+        if up:
+            observations.append(_s(ctx, "yoy_up").format(
+                up=fmt.truncate(up["name"], 28), up_pct=ctx.fmt.percent_signed(up["yoy_pct"])))
+        if down:
+            observations.append(_s(ctx, "yoy_down").format(
+                down=fmt.truncate(down["name"], 28), down_pct=ctx.fmt.percent_signed(down["yoy_pct"])))
+        if observations:
+            line = " ".join(observations)
             deck.rect(slide, M, 6.25, CW, 0.5, DeckTheme.SURFACE, line=DeckTheme.HAIRLINE)
-            deck.text(slide, M + 0.18, 6.38, CW - 0.36, 0.3, line, size=11, color=DeckTheme.INK)
+            deck.text(slide, M + 0.18, 6.28, CW - 0.36, 0.44, line, anchor="middle",
+                      size=fit_size(line, CW - 0.36, 11, minimum=9), color=DeckTheme.INK)
         return BlockResult(rendered=True)
+
+
+def _has_listing_evidence(health):
+    # Some exports only provide ASIN and sales. The legacy score then
+    # contains one red Buy Box check with no actual seller observation.
+    return any(
+        item["checks"]["buy_box"] in (LIGHT_GREEN, LIGHT_YELLOW)
+        or any(item["checks"][key] != LIGHT_NA for key in ("title", "images", "rating", "reviews"))
+        for item in health.get("items", [])
+    )
 
 
 class ProspectListingHealthBlock(ProspectBlock):
@@ -967,6 +1000,15 @@ class ProspectListingHealthBlock(ProspectBlock):
         health = p["listing_health"]
         counts = health["counts"]
         items = health["items"]
+        if not _has_listing_evidence(health):
+            slide = _frame(ctx, deck, page, "eyebrow_top", _s(ctx, "products_title"), _s(ctx, "source_yoy"))
+            cols = ["ASIN", _s(ctx, "kpi_revenue"), _s(ctx, "products_share")]
+            rows = [[item["asin"], ctx.fmt.currency(item["revenue"]),
+                     ctx.fmt.share(100 * item["revenue"] / p["revenue_2025"])]
+                    for item in items[:10]]
+            deck.table(slide, M, BODY_Y, cols, rows, [2.7, 2.9, 2.6])
+            _emerges(ctx, deck, slide, [_s(ctx, "products_missing")])
+            return BlockResult(rendered=True)
         headline = _s(ctx, "listing_title").format(g=counts[LIGHT_GREEN], y=counts[LIGHT_YELLOW],
                                                    r=counts[LIGHT_RED], n=len(items))
         slide = _frame(ctx, deck, page, "eyebrow_listing", headline)
@@ -1062,7 +1104,7 @@ class ProspectSynthesisBlock(ProspectBlock):
                 _s(ctx, "synth_bb_work"),
             ))
         health = p.get("listing_health") or {}
-        if health.get("items"):
+        if _has_listing_evidence(health):
             counts = health["counts"]
             cards.append((
                 str(counts[LIGHT_RED]),
@@ -1102,7 +1144,29 @@ class ProspectMethodologyBlock(ProspectBlock):
                   color=DeckTheme.BRAND_PRIMARY)
         deck.text(slide, M, 0.88, CW, 0.7, _s(ctx, "method_title"), size=26, bold=True, color=DeckTheme.INK)
         half = (CW - 0.3) / 2
-        deck.callout(slide, M, BODY_Y, half, 2.9, _s(ctx, "method_sources"), _s(ctx, "method_source_items"))
-        deck.callout(slide, M + half + 0.3, BODY_Y, half, 2.9, _s(ctx, "method_definitions"),
-                     _s(ctx, "method_definition_items"), accent=DeckTheme.NAVY)
+        p = _p(ctx)
+        source = p.get("source") or {}
+        sources = [_s(ctx, "method_source")]
+        if source.get("kind") == "helium10_mt360":
+            sources.append(_s(ctx, "method_market" if source.get("scope") == "market" else "method_brand"))
+        sources.append(_s(ctx, "method_catalog").format(
+            total=p["asins_total_2025"], active=p["asins_with_sales_2025"]))
+        definitions = [_s(ctx, "method_share")]
+        if any(area["name"] != OTHER_AREA for area in p["areas"]):
+            definitions.append(_s(ctx, "method_area_titles" if p["area_source"] == "titles" else "method_area_subcategory"))
+            definitions.append(_s(ctx, "method_other").format(max=AREA_MAX, min=f"{AREA_MIN_SHARE:g}"))
+            if ProspectYoYBlock().is_available(ctx):
+                definitions.append(_s(ctx, "method_growth"))
+        if ProspectSeasonalityBlock().is_available(ctx):
+            definitions.append(_s(ctx, "method_season"))
+        if ProspectFormatsBlock().is_available(ctx):
+            definitions.append(_s(ctx, "method_formats"))
+        if ProspectBuyBoxBlock().is_available(ctx):
+            sources.extend([_s(ctx, "bb_basis"), _s(ctx, "method_sellers")])
+        if ProspectListingHealthBlock().is_available(ctx) and _has_listing_evidence(p["listing_health"]):
+            definitions.append(_s(ctx, "method_listing"))
+        height = 4.45 if max(len(sources), len(definitions)) > 4 else 3.15
+        deck.callout(slide, M, BODY_Y, half, height, _s(ctx, "method_sources"), sources)
+        deck.callout(slide, M + half + 0.3, BODY_Y, half, height, _s(ctx, "method_definitions"),
+                     definitions, accent=DeckTheme.NAVY)
         return BlockResult(rendered=True)

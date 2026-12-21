@@ -1,8 +1,8 @@
 """Cover and executive summary — the always-on front matter."""
 from __future__ import annotations
 
-from app.services.brand_analysis.deck import format as fmt
 from app.services.brand_analysis.deck.block import BaseBlock, BlockResult, Section
+from app.services.brand_analysis.deck.primitives import fit_size
 from app.services.brand_analysis.deck.theme import DeckTheme
 
 
@@ -17,12 +17,31 @@ class CoverBlock(BaseBlock):
     def render(self, ctx, deck, page: int) -> BlockResult:
         slide = deck.blank_slide()
         deck.rect(slide, 0, 0, DeckTheme.SLIDE_W, DeckTheme.SLIDE_H, DeckTheme.BRAND_PRIMARY)
-        deck.text(slide, 1.0, 1.7, DeckTheme.SLIDE_W - 2.0, 2.2,
-                  f"{ctx.brand} {ctx.t('cover_on_amazon')}".upper(),
-                  size=DeckTheme.TYPE["cover_title"], bold=True, color=DeckTheme.WHITE,
+        scope = ctx.m("report_scope") or {}
+        it = ctx.language == "it"
+        source = {"vendor": "Amazon Vendor", "seller": "Amazon Seller"}.get(scope.get("account_type"), "Amazon")
+        if scope.get("marketplace"):
+            source += f" {scope['marketplace']}"
+        title = f"{ctx.brand} {ctx.t('cover_on_amazon')}".upper()
+        width = DeckTheme.SLIDE_W - 2.0
+        deck.text(slide, 1.0, 1.48, width, 0.42, f"{source}   /   2024–2025",
+                  size=18, color=DeckTheme.WHITE, align="center")
+        deck.text(slide, 1.0, 2.0, width, 1.84, title,
+                  size=fit_size(title, width, DeckTheme.TYPE["cover_title"], minimum=22),
+                  bold=True, color=DeckTheme.WHITE,
                   align="center", anchor="middle")
-        deck.text(slide, 1.0, 4.05, DeckTheme.SLIDE_W - 2.0, 0.5, ctx.t("cover_subtitle"),
+        deck.text(slide, 1.0, 4.05, width, 0.5, ctx.t("cover_subtitle"),
                   size=DeckTheme.TYPE["cover_subtitle"], color=DeckTheme.WHITE, align="center")
+        if scope and ctx.m("total_asins_2025") is not None:
+            count = ctx.fmt.integer(ctx.m("total_asins_2025"))
+            if scope.get("selection") == "asin_list":
+                detail = f"Selezione di {count} ASIN" if it else f"Selection of {count} ASINs"
+            else:
+                detail = f"{count} ASIN del marchio" if it else f"{count} brand ASINs"
+            if scope.get("account_type") == "vendor":
+                detail += "   /   Ricavi spediti" if it else "   /   Shipped revenue"
+            deck.text(slide, 1.0, 5.15, width, 0.5, detail, size=18, bold=True,
+                      color=DeckTheme.WHITE, align="center")
         deck.footer_strip(slide)
         return BlockResult(rendered=True)
 
@@ -72,6 +91,6 @@ class ExecSummaryBlock(BaseBlock):
     def _fallback_headline(ctx) -> str:
         rev = ctx.fmt.currency(ctx.m("total_revenue_2025"))
         yoy = ctx.fmt.percent_signed(ctx.m("yoy_percent"))
-        inactive = ctx.fmt.share(ctx.m("percentage_inactive_asins"))
-        return (f"{ctx.brand} generated {rev} in 2025 ({yoy} YoY) with {inactive} of the "
-                f"catalog inactive.")
+        if ctx.language == "it":
+            return f"Nel 2025 il fatturato di {ctx.brand} è stato di {rev} ({yoy} sul 2024)."
+        return f"{ctx.brand} generated {rev} in 2025 ({yoy} YoY)."

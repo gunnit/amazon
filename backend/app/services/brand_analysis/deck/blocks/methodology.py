@@ -49,7 +49,18 @@ class MethodologyAppendixBlock(BaseBlock):
         deck.callout(slide, DeckTheme.MARGIN, 1.7, 6.15, 2.3, ctx.t("method_what_we_show"),
                      shown or [ctx.t("no_sections")], accent=DeckTheme.POSITIVE)
 
-        skipped = [f"{name}: {_first_sentence(reason)}" for name, reason in ctx.skipped_blocks]
+        # Avoid repeating a long list of identical explanations on sparse
+        # accounts. Keep the source-specific reasons and group shared gaps.
+        by_reason: dict[str, list[str]] = {}
+        for name, reason in ctx.skipped_blocks:
+            by_reason.setdefault(_first_sentence(reason), []).append(name)
+        skipped = []
+        for reason, names in by_reason.items():
+            if len(names) > 3:
+                label = f"{len(names)} sezioni" if ctx.language == "it" else f"{len(names)} sections"
+            else:
+                label = ", ".join(names)
+            skipped.append(f"{label} — {reason}")
         deck.callout(slide, DeckTheme.MARGIN + 6.45, 1.7, 6.15, 2.3, ctx.t("method_skipped"),
                      skipped or [ctx.t("value_none")],
                      accent=DeckTheme.MUTED)

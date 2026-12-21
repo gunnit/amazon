@@ -109,6 +109,13 @@ export function ReportResults({ job: selectedJob, account: selectedAccountObj }:
     : '—'
   const hasResults = ['completed', 'completed_with_limitations'].includes(selectedJob.status)
   const dataSource = reportSource(selectedJob)
+  const fieldLabel = (name: string) => {
+    const key = `brandAnalysis.field.${name}`
+    const label = t(key)
+    return label === key ? name.replace(/_/g, ' ') : label
+  }
+  const share = metric(selectedJob, 'market_share_2025')
+  const units = metric(selectedJob, 'total_units_sold_2025')
   const prospect = selectedJob?.metrics?.prospect as { source?: { scope?: string; currency?: string; marketplace?: string } } | undefined
   const displayCurrency = dataSource === 'helium10' ? prospect?.source?.currency ?? null : 'EUR'
   const readiness = objectMetric<ReadinessReport>(selectedJob, 'data_readiness')
@@ -268,6 +275,9 @@ export function ReportResults({ job: selectedJob, account: selectedAccountObj }:
         {prospect?.source?.scope === 'market' && (
           <p>{t('brandAnalysis.helium10.allBrands')} {prospect.source.marketplace}</p>
         )}
+        {dataSource === 'internal' && selectedJob.asin_list?.length ? (
+          <p>{t('brandAnalysis.label.selection', { count: new Set(selectedJob.asin_list).size })}</p>
+        ) : null}
         {selectedJob.metrics && hasResults ? (
           <section className="grid grid-cols-2 gap-px overflow-hidden rounded-lg border bg-border md:grid-cols-3 2xl:grid-cols-6 [&>div]:bg-card">
             <KpiTile
@@ -283,10 +293,14 @@ export function ReportResults({ job: selectedJob, account: selectedAccountObj }:
               value={formatPercent(metric(selectedJob, 'yoy_percent'), true)}
               valueTone={signTone(metric(selectedJob, 'yoy_percent'))}
             />
-            <KpiTile
-              label={t('brandAnalysis.label.marketShare')}
-              value={formatPercent(metric(selectedJob, 'market_share_2025'))}
-            />
+            {typeof share !== 'number' && typeof units === 'number' ? (
+              <KpiTile
+                label={t(dataSource === 'internal' ? 'brandAnalysis.label.units2025' : 'brandAnalysis.label.estimatedUnits2025')}
+                value={formatNumber(units)}
+              />
+            ) : (
+              <KpiTile label={t('brandAnalysis.label.marketShare')} value={formatPercent(share)} />
+            )}
             <KpiTile
               label={t('brandAnalysis.label.activeAsins')}
               value={formatNumber(metric(selectedJob, 'active_asins_2025'))}
@@ -383,10 +397,7 @@ export function ReportResults({ job: selectedJob, account: selectedAccountObj }:
                         available ? 'text-foreground' : 'text-muted-foreground',
                       )}
                     >
-                      {key
-                        .replace(/_available$/, '')
-                        .replace(/_or_inferred$/, '')
-                        .replace(/_/g, ' ')}
+                      {fieldLabel(key)}
                     </span>
                   </div>
                 )
@@ -419,7 +430,7 @@ export function ReportResults({ job: selectedJob, account: selectedAccountObj }:
                 <div key={`${item.area}-${index}`} className="border-l-2 border-amber-500 pl-4">
                   {item.area ? (
                     <p className="font-mono text-[10px] font-semibold uppercase tracking-[0.18em] text-amber-700 dark:text-amber-400">
-                      {item.area.replace(/_/g, ' ')}
+                      {fieldLabel(item.area)}
                     </p>
                   ) : null}
                   <p className="mt-1 text-sm leading-6 text-foreground/90">{item.message}</p>
@@ -435,7 +446,7 @@ export function ReportResults({ job: selectedJob, account: selectedAccountObj }:
             <div className="mt-2.5 flex flex-wrap gap-1.5">
               {missingOptional.map((field) => (
                 <span key={field} className={monoTag}>
-                  {field}
+                  {fieldLabel(field)}
                 </span>
               ))}
             </div>
