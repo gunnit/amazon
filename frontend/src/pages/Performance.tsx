@@ -766,7 +766,7 @@ function PanoramicaTab({
             <Loader2 className="h-8 w-8 animate-spin text-primary" />
             <div className="space-y-1">
               <p className="text-sm font-medium">{t('analytics.title')}</p>
-              <p className="text-xs text-muted-foreground">{Math.round(loadingProgress)}% loaded</p>
+              <p className="text-xs text-muted-foreground">{t('common.loading')} {Math.round(loadingProgress)}%</p>
             </div>
           </div>
           <Progress value={loadingProgress} className="mt-4 h-2" />

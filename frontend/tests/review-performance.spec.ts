@@ -330,12 +330,13 @@ test('missing conversions stay unknown in campaign rows, format totals and ASINs
 test('Per ASIN separates reported rows from ASINs with sales and keeps zero-unit rows', async ({ page }) => {
   await setup(page)
   await page.route('**/analytics/per-product-performance?*', route => route.fulfill({ json: {
-    currency: 'EUR', total: 53, sold_asin_count: 49, catalog_total: 92,
-    items: [{ asin, total_units: 0, total_revenue: 0, total_orders: 0 }],
+    currency: 'EUR', total: 53, sold_asin_count: 49, catalog_total: 92, reported_seller_days: 2,
+    items: [{ asin, total_units: 0, total_revenue: 0, total_orders: 0, estimated_units: 1 }],
   } }))
   await page.goto('/performance?tab=per-asin')
   await expect(page.getByText(/53 ASIN nel report del periodo/)).toContainText('49 con almeno un’unità venduta')
   await expect(page.getByText(/53 ASIN nel report del periodo/)).toContainText('92 ASIN a catalogo')
+  await expect(page.getByText('Stima 1', { exact: true })).toBeVisible()
   await expect(page.getByRole('columnheader', { name: 'Righe d’ordine' })).toBeVisible()
   await expect(page.getByRole('row', { name: new RegExp(asin) })).toContainText('0,00 €')
 })

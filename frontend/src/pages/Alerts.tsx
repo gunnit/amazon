@@ -667,7 +667,7 @@ function RulesTab() {
                       {rule.last_triggered_at ? formatDate(rule.last_triggered_at) : t('alerts.never')}
                     </p>
                     <p className="mt-1 text-xs text-muted-foreground">
-                      {formatNumber(rule.alert_count)} {t('alerts.triggeredLabel')}
+                      {formatNumber(rule.alert_count)} {t(rule.alert_count === 1 ? 'alerts.triggeredOnce' : 'alerts.triggeredLabel')}
                     </p>
                   </div>
                 </div>

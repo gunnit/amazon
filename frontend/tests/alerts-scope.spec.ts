@@ -105,6 +105,7 @@ for (const [width, height] of [[390, 844], [1440, 900], [720, 450]]) {
     const { messages, changes } = await fixture(page)
     await page.getByRole('tab', { name: /Regole/ }).click()
     await expect(page.getByText(/Automatica .* Sola lettura/)).toHaveCount(4)
+    await expect(page.getByText('1 attivazione', { exact: true })).toHaveCount(5)
     await expect(page.getByRole('button', { name: 'Modifica Regola' })).toHaveCount(1)
     await expect(page.getByText(/alerts\.typeHelp/)).toHaveCount(0)
     await page.getByRole('button', { name: 'Aggiungi Regola' }).click()
