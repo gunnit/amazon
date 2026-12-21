@@ -5,7 +5,7 @@ import { Loader2 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { useTranslation } from '@/i18n'
-import { inkButton } from '@/lib/editorial'
+import { inkButton } from './reportState'
 import api from '@/services/api'
 import { marketError } from './Helium10MarketSnapshot'
 

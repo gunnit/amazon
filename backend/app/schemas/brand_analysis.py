@@ -152,6 +152,7 @@ class BrandAnalysisListItem(BaseModel):
     mode: str
     market_type: str
     status: str
+    progress_step: Optional[str] = None
     progress_pct: int = 0
     error_message: Optional[str] = None
     error_code: Optional[str] = None

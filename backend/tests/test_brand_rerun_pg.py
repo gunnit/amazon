@@ -2,6 +2,7 @@
 import asyncio
 import os
 import threading
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from io import BytesIO
 from uuid import UUID, uuid4
@@ -13,6 +14,7 @@ from sqlalchemy import delete, inspect
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.api.v1 import brand_analysis as routes
+from app.models.amazon_account import AccountType, AmazonAccount
 from app.models.brand_analysis import BrandAnalysisJob
 from app.models.user import Organization, User
 from app.services import brand_analysis_service as service
@@ -93,8 +95,8 @@ async def test_list_identifies_downloads_without_loading_deck_or_export_bytes(fi
         assert "artifact_data" in inspect(jobs[0]).unloaded
 
 
-async def test_failed_rerun_keeps_original_download_and_queues_only_once(finished_report, monkeypatch):
-    sessions, user, org, old_id = finished_report
+@contextmanager
+def _capture_dispatch(monkeypatch):
     dispatched = []
     start = threading.Thread.start
 
@@ -106,6 +108,12 @@ async def test_failed_rerun_keeps_original_download_and_queues_only_once(finishe
 
     with monkeypatch.context() as patch:
         patch.setattr(threading.Thread, "start", capture)
+        yield dispatched
+
+
+async def test_failed_rerun_keeps_original_download_and_queues_only_once(finished_report, monkeypatch):
+    sessions, user, org, old_id = finished_report
+    with _capture_dispatch(monkeypatch) as dispatched:
         async with sessions() as db:
             new = await routes.start_brand_analysis_processing(old_id, user, org, db)
             new_id = UUID(new.id)
@@ -146,6 +154,80 @@ async def test_replacing_one_export_preserves_original_and_other_year(finished_r
         await _check_original(db, user, org, old_id)
 
 
+async def test_market_tracker_rejects_ignored_uploads(finished_report):
+    sessions, user, org, old_id = finished_report
+    async with sessions() as db:
+        job = await routes.create_brand_analysis_job(
+            routes.BrandAnalysisCreate(brand_name="Market", mode="helium10_mt360", helium10_market_id=7),
+            user, org, db,
+        )
+        with BytesIO(REPLACEMENT) as data, pytest.raises(HTTPException) as exc:
+            await routes.upload_brand_analysis_export(
+                UUID(job.id), 2025, user, org, db, UploadFile(data, filename="updated.csv"),
+            )
+        assert exc.value.status_code == 422
+    async with sessions() as db:
+        unchanged = await routes.get_brand_analysis_job(UUID(job.id), user, org, db)
+        assert unchanged.source_files == []
+        await _check_original(db, user, org, old_id)
+
+
+async def test_internal_fallback_requires_both_uploads_then_works_without_account(finished_report, monkeypatch):
+    from app.db import session
+
+    sessions, user, org, _ = finished_report
+    monkeypatch.setattr(session, "db_url", os.environ["TEST_DATABASE_URL"])
+    monkeypatch.setattr(service.settings, "ANTHROPIC_API_KEY", "")
+
+    async def no_alert(**kwargs):
+        pass
+
+    monkeypatch.setattr(service, "_emit_terminal_notification_factory", lambda sessions: no_alert)
+    with _capture_dispatch(monkeypatch) as dispatched:
+        async with sessions() as db:
+            account = AmazonAccount(organization_id=org.id, account_type=AccountType.SELLER,
+                                    account_name="Test", marketplace_id="IT", marketplace_country="IT")
+            db.add(account)
+            await db.flush()
+            job = await routes.create_brand_analysis_job(
+                routes.BrandAnalysisCreate(brand_name="Example", account_id=str(account.id)), user, org, db,
+            )
+            job_id = UUID(job.id)
+            with BytesIO(b"ASIN,Revenue,Brand\nB000000001,100,Example\nB000000002,400,Other\n") as data:
+                await routes.upload_brand_analysis_export(
+                    job_id, 2024, user, org, db, UploadFile(data, filename="2024.csv"),
+                )
+            with pytest.raises(HTTPException) as exc:
+                await routes.start_brand_analysis_processing(job_id, user, org, db)
+            assert exc.value.status_code == 422
+            assert not dispatched
+            await db.delete(account)
+            await db.commit()
+            with BytesIO(b"ASIN,Revenue,Brand\nB000000001,200,Example\nB000000002,600,Other\n") as data:
+                draft = await routes.upload_brand_analysis_export(
+                    job_id, 2025, user, org, db, UploadFile(data, filename="2025.csv"),
+                )
+            assert draft.account_id is None
+            listed = await routes.list_brand_analysis_jobs(user, org, db)
+            assert next(item for item in listed if item.id == job.id).progress_step == "Waiting for processing"
+            await routes.start_brand_analysis_processing(job_id, user, org, db)
+            listed = await routes.list_brand_analysis_jobs(user, org, db)
+            assert next(item for item in listed if item.id == job.id).progress_step == "Queued"
+        assert dispatched == [job.id]
+    await asyncio.to_thread(service.process_brand_analysis_job, job.id)
+    async with sessions() as db:
+        ready = await routes.get_brand_analysis_job(job_id, user, org, db)
+        assert ready.download_ready, ready.error_message
+        assert ready.data_source_name == "manual_upload"
+        for year, revenue in [(2024, 100), (2025, 200)]:
+            assert ready.metrics[f"total_revenue_{year}"] == revenue
+            assert ready.metrics["prospect"][f"revenue_{year}"] == revenue
+        assert ready.metrics["market_share_2025"] == 25
+        response = await routes.download_brand_analysis_pptx(job_id, user, org, db)
+        deck = b"".join([chunk async for chunk in response.body_iterator])
+        assert service.validate_pptx_bytes(deck)["slide_count"] >= 4
+
+
 async def test_rerun_hidden_from_other_organizations(finished_report):
     sessions, user, org, old_id = finished_report
     other_org = Organization(id=uuid4())
@@ -161,12 +243,17 @@ async def test_rerun_hidden_from_other_organizations(finished_report):
         await _check_original(db, user, org, old_id)
 
 
-async def test_invalid_export_rolls_back_copy(finished_report):
+@pytest.mark.parametrize("filename,content", [
+    ("invalid.csv", b"ASIN,Price\nB000000001,12\n"),
+    ("missing.csv", b"ASIN,Revenue\nB000000001,N/A\n"),
+    ("broken.xlsx", b"PK\x03\x04truncated"),
+])
+async def test_invalid_export_rolls_back_copy(finished_report, filename, content):
     sessions, user, org, old_id = finished_report
     async with sessions() as db:
-        with BytesIO(b"ASIN,Price\nB000000001,12\n") as data, pytest.raises(HTTPException) as exc:
+        with BytesIO(content) as data, pytest.raises(HTTPException) as exc:
             await routes.upload_brand_analysis_export(
-                old_id, 2025, user, org, db, UploadFile(data, filename="invalid.csv"),
+                old_id, 2025, user, org, db, UploadFile(data, filename=filename),
             )
         assert exc.value.status_code == 422
     async with sessions() as db:

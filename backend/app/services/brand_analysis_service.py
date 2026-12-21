@@ -21,10 +21,12 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from sqlalchemy.orm import defer, selectinload
 
 from app.config import settings
-from app.models.amazon_account import AmazonAccount
+from app.models.amazon_account import AccountType, AmazonAccount
 from app.models.brand_analysis import BrandAnalysisJob, BrandAnalysisSourceFile
 from app.models.sales_data import SalesData
 from app.services.data_extraction import DAILY_TOTAL_ASIN
+from app.services.sales_metrics import has_display_sale
+from app.services.seller_product_reports import exact_seller_periods
 
 logger = logging.getLogger(__name__)
 
@@ -283,7 +285,7 @@ COLUMN_ALIASES = {
         "item name",
         "name",
     ],
-    "brand": ["brand", "brand name"],
+    "brand": ["brand", "brand name", "marchio", "marca"],
     "category": [
         "category",
         "product category",
@@ -306,6 +308,11 @@ COLUMN_ALIASES = {
         "sales revenue",
         "gross revenue",
         "estimated revenue",
+        "fatturato",
+        "fatturato totale",
+        "ricavi",
+        "ricavi totali",
+        "vendite di prodotti ordinati",
     ],
     "units": [
         "units",
@@ -570,6 +577,29 @@ def brand_rows(rows: pd.DataFrame, brand_name: str, *, exact: bool = False) -> p
     return rows[mask].copy()
 
 
+def _manual_brand_scope(
+    before: pd.DataFrame, after: pd.DataFrame, brand_name: str,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Use the same ASINs for page metrics and prospect slides.
+
+    A year with no brand labels is a single-brand export. A labelled market
+    instead needs a match in at least one of the supplied years.
+    """
+    scoped = []
+    has_labels = matched = False
+    for rows in (before, after):
+        if not any(isinstance(value, str) and value.strip() for value in rows.get("brand", [])):
+            scoped.append(rows.copy())
+            continue
+        has_labels = True
+        selected = brand_rows(rows, brand_name, exact=True)
+        matched = matched or not selected.empty
+        scoped.append(selected)
+    if has_labels and not matched:
+        raise BrandAnalysisDataError("No products in the uploaded exports match the requested brand.")
+    return scoped[0], scoped[1]
+
+
 def mt360_brand_scope(before, after, brand_name, market_name):
     matched_before = brand_rows(before.rows, brand_name, exact=True)
     matched_after = brand_rows(after.rows, brand_name, exact=True)
@@ -730,7 +760,14 @@ def _read_export_dataframe(file_bytes: bytes, filename: str) -> pd.DataFrame:
     suffix = Path(filename).suffix.lower()
     data = io.BytesIO(file_bytes)
     if suffix in {".xlsx", ".xlsm", ".xls"}:
-        return pd.read_excel(data)
+        try:
+            return pd.read_excel(data)
+        except Exception as exc:
+            # Workbook readers can raise format, archive or XML errors before
+            # the normal column checks. Return an input error for all of them.
+            raise BrandAnalysisDataError(
+                "Could not read the workbook. Save it as an unprotected XLSX or CSV file and upload it again."
+            ) from exc
 
     encodings = ["utf-8-sig", "utf-8", "latin1"]
     last_exc: Optional[Exception] = None
@@ -804,6 +841,12 @@ def parse_brand_export(
     normalized = normalized[normalized["asin"] != DAILY_TOTAL_ASIN]
     if normalized.empty:
         raise BrandAnalysisDataError("Source file does not contain any valid ASIN rows")
+    invalid = normalized["revenue"].map(lambda value: pd.isna(value) or not math.isfinite(value))
+    if invalid.any():
+        asin = normalized.loc[invalid, "asin"].iloc[0]
+        raise BrandAnalysisDataError(
+            f"Missing or invalid revenue for ASIN {asin}. Enter a numeric amount, including 0 for no sales."
+        )
 
     rows = []
     for asin, group in normalized.groupby("asin", sort=False):
@@ -814,7 +857,7 @@ def parse_brand_export(
                 "brand": _first_present(group["brand"]),
                 "category": _first_present(group["category"]),
                 "subcategory": _first_present(group["subcategory"]) or "Uncategorized",
-                "revenue": float(group["revenue"].fillna(0).sum()),
+                "revenue": float(group["revenue"].sum()),
                 "units": float(group["units"].fillna(0).sum()) if mapping.get("units") else None,
                 "price": _mean_present(group["price"]) if mapping.get("price") else None,
                 "rating": _mean_present(group["rating"]) if mapping.get("rating") else None,
@@ -1431,6 +1474,19 @@ def classify_sales_year_coverage(
     }
 
 
+async def seller_year_report(db: AsyncSession, account_id: UUID, year: int) -> Optional[dict]:
+    """Read the same current, exact CHILD receipt as the period export.
+
+    Multi-day Seller syncs store product totals separately from daily rows.
+    An empty receipt also replaces provisional rows for that year.
+    """
+    seller = select(AmazonAccount.id).where(
+        AmazonAccount.id == account_id, AmazonAccount.account_type == AccountType.SELLER
+    )
+    period = exact_seller_periods(seller, date(year, 1, 1), date(year, 12, 31))
+    return (await db.execute(select(period.c.metrics))).scalar_one_or_none()
+
+
 async def inspect_internal_sales_data_coverage(
     db: AsyncSession,
     account: AmazonAccount,
@@ -1443,7 +1499,7 @@ async def inspect_internal_sales_data_coverage(
     recovery = get_recoverable_sales_window(
         account,
         account.marketplace_id,
-        SALES_AND_TRAFFIC_REPORT_TYPE,
+        "GET_VENDOR_SALES_REPORT" if account.account_type == AccountType.VENDOR else SALES_AND_TRAFFIC_REPORT_TYPE,
         current,
     )
     recoverable_start = date.fromisoformat(recovery["start_date"])
@@ -1453,11 +1509,21 @@ async def inspect_internal_sales_data_coverage(
     for year in years:
         start = date(year, 1, 1)
         end = date(year, 12, 31)
+        report = await seller_year_report(db, account.id, year)
+        if report is not None:
+            years_report[str(year)] = {
+                "year": year, "classification": "complete", "annual_aggregate_only": True,
+                "row_count": len(report), "asin_count": len(report),
+                "first_date": None, "last_date": None, "recoverable_window": None,
+                "missing_months": [], "missing_quarters": [], "missing_periods": [], "limitations": [],
+            }
+            continue
         filters = and_(
             SalesData.account_id == account.id,
             SalesData.date >= start,
             SalesData.date <= end,
             SalesData.asin != DAILY_TOTAL_ASIN,
+            has_display_sale(),
         )
         summary = await db.execute(
             select(
@@ -1586,17 +1652,15 @@ def calculate_brand_metrics(
     # plus competitors. In that case brand metrics are calculated on the
     # target-brand rows and market size/share on the full export. Internal
     # Inthezon source rows are already scoped to the job's brand/ASIN set.
-    filtered24 = brand_rows(market_df24, brand_name, exact=export_2024.source_name == HELIUM10_MODE)
-    filtered25 = brand_rows(market_df25, brand_name, exact=export_2025.source_name == HELIUM10_MODE)
-    can_filter_external_market = (
-        (
-            export_2024.source_name in EXTERNAL_ESTIMATE_SOURCES
-            or export_2025.source_name in EXTERNAL_ESTIMATE_SOURCES
-        )
-        and (not filtered24.empty or not filtered25.empty)
-    )
-    df24 = filtered24 if can_filter_external_market else market_df24.copy()
-    df25 = filtered25 if can_filter_external_market else market_df25.copy()
+    if export_2024.source_name == export_2025.source_name == "manual_upload":
+        df24, df25 = _manual_brand_scope(market_df24, market_df25, brand_name)
+    elif export_2025.source_name == HELIUM10_MODE:
+        df24 = brand_rows(market_df24, brand_name, exact=True)
+        df25 = brand_rows(market_df25, brand_name, exact=True)
+        if df24.empty and df25.empty:
+            df24, df25 = market_df24.copy(), market_df25.copy()
+    else:
+        df24, df25 = market_df24.copy(), market_df25.copy()
 
     previous_by_asin = {
         row.asin: float(row.revenue or 0)
@@ -1885,19 +1949,16 @@ def calculate_brand_metrics(
             "Le commissioni FBA richiedono report di liquidazione/finance, report commissioni FBA o le stime della Product Fees API.",
         )
 
-    market_has_brand_column = _text_present_any(market_df25, "brand")
-    market_brand_values = (
-        {normalize_brand_text(value) for value in market_df25["brand"] if _has_text(value)}
-        if market_has_brand_column else set()
-    )
-    broad_market_available = (
-        can_filter_external_market
-        and market_has_brand_column
-        and bool(market_brand_values)
-        and (len(market_brand_values) > 1 or len(market_df25) > len(df25))
-    )
-    market_size_2024 = float(market_df24["revenue"].fillna(0).sum()) if broad_market_available else None
-    market_size_2025 = float(market_df25["revenue"].fillna(0).sum()) if broad_market_available else None
+    def _market_size(market: pd.DataFrame, selected: pd.DataFrame) -> Optional[float]:
+        # Each year needs its own evidence of a larger market. A brand-only
+        # export is not evidence that this brand holds 100% of the market.
+        if len(market) <= len(selected) or not _text_present_any(market, "brand"):
+            return None
+        return float(market["revenue"].fillna(0).sum())
+
+    market_size_2024 = _market_size(market_df24, df24)
+    market_size_2025 = _market_size(market_df25, df25)
+    broad_market_available = market_size_2025 is not None
     market_share_2024 = _pct(total_revenue_2024, market_size_2024) if market_size_2024 else None
     market_share_2025 = _pct(total_revenue_2025, market_size_2025) if market_size_2025 else None
     market_share_status = "calculated_from_external_market_export" if broad_market_available else "not_available"
@@ -2900,28 +2961,30 @@ class BrandAnalysisService:
             if not result.scalar_one_or_none():
                 raise ValueError("Account not found or does not belong to organization")
 
-        market_query = (data.market_query or data.brand_name).strip()
+        brand_name = data.brand_name.strip()
+        if not brand_name:
+            raise ValueError("brand_name is required")
+        market_query = (data.market_query or "").strip() or brand_name
+        asin_list = [asin.strip().upper() for asin in (data.asin_list or []) if asin.strip()]
         if mode == HELIUM10_MODE:
             if not getattr(data, "helium10_market_id", None):
                 raise ValueError("helium10_market_id is required for a Helium 10 analysis")
             # The job keeps the Market Tracker 360 market id in market_query.
             market_query = str(int(data.helium10_market_id))
             account_id = None
-        elif data.market_type == "asin" and not data.asin_list:
+        elif data.market_type == "asin" and not asin_list:
             raise ValueError("asin_list is required when market_type is asin")
-        if data.market_type == "brand" and not (data.market_query or data.brand_name):
-            raise ValueError("market_query or brand_name is required when market_type is brand")
 
         job = BrandAnalysisJob(
             organization_id=org_id,
             created_by_id=user_id,
             account_id=account_id,
-            brand_name=data.brand_name.strip(),
+            brand_name=brand_name,
             language=data.language,
             mode=mode,
             market_type="brand" if mode == HELIUM10_MODE else data.market_type,
             market_query=market_query,
-            asin_list=None if mode == HELIUM10_MODE else (data.asin_list or None),
+            asin_list=None if mode == HELIUM10_MODE else (asin_list or None),
             status="pending",
             progress_step="Waiting for source data",
             progress_pct=0,
@@ -3409,6 +3472,17 @@ def _process_brand_analysis_job(job_id: str) -> None:
             return True
         return False
 
+    class _CollectionStopped(Exception):
+        """Job was cancelled or removed between catalog requests."""
+
+    async def _catalog_checkpoint(year: int, completed: int, total: int) -> None:
+        # Catalog lookups can outlast the stalled-job window. Update the
+        # heartbeat on real progress and check cancellation between requests.
+        if await _cancel_or_deleted():
+            raise _CollectionStopped
+        pct = (35 if year == 2024 else 45) + 10 * completed // total
+        await _set_status("collecting_source_data", f"Catalog {year} ({completed}/{total} ASIN)", pct)
+
     def _resolve_adapter(job: BrandAnalysisJob, source_by_year: dict) -> Any:
         """Pick the right adapter for the job.
 
@@ -3442,12 +3516,16 @@ def _process_brand_analysis_job(job_id: str) -> None:
                     "Internal data mode requires a connected Amazon account. "
                     "Pick an account or switch to upload of external yearly exports."
                 )
+            brand_filter = (job.market_query or "").strip() or job.brand_name.strip()
+            if (job.market_type == "brand" and not brand_filter) or (job.market_type == "asin" and not job.asin_list):
+                raise BrandAnalysisDataError("Provide a brand name or an explicit ASIN list.")
             return AmazonAccountDataSource(
                 db=None,  # set per request, see fetch loop
                 account_id=job.account_id,
                 organization_id=job.organization_id,
-                brand_filter=(job.market_query or job.brand_name) if job.market_type == "brand" else None,
+                brand_filter=brand_filter if job.market_type == "brand" else None,
                 asin_list=job.asin_list,
+                catalog_checkpoint=_catalog_checkpoint,
             )
 
         # Legacy / unknown modes route through manual upload, the only
@@ -3480,7 +3558,13 @@ def _process_brand_analysis_job(job_id: str) -> None:
                 capability_matrix: dict[str, Any] = job.capability_matrix or {}
                 data_coverage: dict[str, Any] = job.data_coverage or {}
 
-                if _canonical_mode(job.mode) == "internal":
+                # Resolve complete replacement uploads before probing or syncing
+                # Amazon. The old account may even have been disconnected.
+                adapter = _resolve_adapter(job, source_by_year)
+                if isinstance(adapter, ManualUploadDataSource):
+                    capability_matrix = {}
+                    data_coverage = {}
+                if isinstance(adapter, AmazonAccountDataSource):
                     account_result = await db.execute(
                         select(AmazonAccount).where(
                             AmazonAccount.id == job.account_id,
@@ -3518,9 +3602,7 @@ def _process_brand_analysis_job(job_id: str) -> None:
                             job.updated_at = datetime.utcnow()
                             await db.commit()
 
-                            await _set_status("syncing_internal_data", "Syncing recoverable Amazon sales windows", 28)
                             try:
-                                from app.models.amazon_account import AccountType
                                 from app.services.data_extraction import DataExtractionService
 
                                 extraction = DataExtractionService(db)
@@ -3530,6 +3612,9 @@ def _process_brand_analysis_job(job_id: str) -> None:
                                 for year, window in sync_windows.items():
                                     if not window:
                                         continue
+                                    if await _cancel_or_deleted():
+                                        return
+                                    await _set_status("syncing_internal_data", f"Syncing Amazon sales for {year}", 28)
                                     start_date = date.fromisoformat(window["start_date"])
                                     end_date = date.fromisoformat(window["end_date"])
                                     window_timeout = settings.BRAND_ANALYSIS_SYNC_WINDOW_TIMEOUT_SECONDS
@@ -3606,7 +3691,6 @@ def _process_brand_analysis_job(job_id: str) -> None:
                 if await _cancel_or_deleted():
                     return
 
-                adapter = _resolve_adapter(job, source_by_year)
                 if isinstance(adapter, AmazonAccountDataSource):
                     adapter.db = db
                     adapter.brand_analytics_available = bool(
@@ -3614,11 +3698,13 @@ def _process_brand_analysis_job(job_id: str) -> None:
                     )
                 source_name = getattr(adapter, "source_name", "unknown")
 
-                await _set_status("collecting_source_data", "Resolving ASINs and loading 2024 performance", 25)
+                await _set_status("collecting_source_data", "Resolving ASINs and loading 2024 performance", 35)
                 try:
                     parsed_2024 = await adapter.fetch_year(2024)
-                    await _set_status("collecting_source_data", "Loading 2025 yearly performance", 40)
+                    await _set_status("collecting_source_data", "Loading 2025 yearly performance", 45)
                     parsed_2025 = await adapter.fetch_year(2025)
+                except _CollectionStopped:
+                    return
                 except InsufficientDataError as recovery_error:
                     logger.info(
                         "Brand analysis job %s needs manual fallback data: %s",
@@ -3693,6 +3779,8 @@ def _process_brand_analysis_job(job_id: str) -> None:
                                 parsed_2024, parsed_2025, job.brand_name, details.get("market_name")
                             )
                             source.update(details, scope=scope)
+                        else:
+                            rows_2024, rows_2025 = _manual_brand_scope(rows_2024, rows_2025, job.brand_name)
                         metrics["prospect"] = build_prospect_metrics(
                             rows_2024, rows_2025, brand_name=job.brand_name
                         )

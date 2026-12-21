@@ -8,11 +8,13 @@ from unittest.mock import Mock
 from uuid import uuid4
 
 import pandas as pd
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from app.services.brand_analysis_service import (  # noqa: E402
+    BrandAnalysisDataError,
     BrandAnalysisNarrativeService,
     MissingColumnError,
     _canonical_mode,
@@ -150,6 +152,44 @@ def test_parse_brand_export_csv_and_xlsx_like_inputs():
     assert list(parsed_csv.rows["asin"]) == ["B001", "B002", "B003"]
     assert parsed_csv.rows.loc[0, "revenue"] == 1500
     assert parsed_xlsx.rows.loc[2, "product_name"] == "Pot Set"
+
+
+def test_export_preserves_localized_revenue_and_explicit_zeroes():
+    raw = "ASIN;Fatturato\nB001;€ 1.234,56\n;\nB002;0,00 €\nB003;(€ 2,50)\n".encode()
+    parsed = parse_brand_export(raw, "prodotti.csv")
+    assert parsed.rows["revenue"].tolist() == [1234.56, 0.0, -2.5]
+
+
+@pytest.mark.parametrize("amount", ["", "N/A", "invalid", "inf"])
+def test_invalid_export_amount_does_not_count_as_zero(amount):
+    data = f"ASIN,Revenue\nB001,20\nB002,{amount}\n".encode()
+    with pytest.raises(BrandAnalysisDataError, match="revenue.*B002"):
+        parse_brand_export(data, "2025.csv")
+
+
+def test_damaged_workbook_returns_an_actionable_input_error():
+    broken = _xlsx_bytes(_source_rows_2025())[:100]
+    with pytest.raises(BrandAnalysisDataError, match="XLSX.*CSV"):
+        parse_brand_export(broken, "broken.xlsx")
+
+
+def test_manual_export_never_attributes_unrelated_brands_to_the_selected_brand():
+    rows = [{"ASIN": "B001", "Brand": "Other", "Revenue": 250}]
+    parsed = parse_brand_export(_csv_bytes(rows), "products.csv")
+    with pytest.raises(BrandAnalysisDataError, match="brand"):
+        calculate_brand_metrics(parsed, parsed, brand_name="Acme")
+
+
+def test_unlabelled_year_does_not_inherit_other_years_market_coverage():
+    before = parse_brand_export(b"ASIN,Revenue\nB001,125\n", "2024.csv")
+    after = parse_brand_export(
+        b"ASIN,Marchio,Revenue\nB001, ACME  Home ,200\nB002,Acme Home Plus,600\n", "2025.csv"
+    )
+    metrics = calculate_brand_metrics(before, after, brand_name="Acme Home")
+    assert metrics["total_revenue_2024"] == 125
+    assert metrics["market_share_2024"] is None
+    assert metrics["total_revenue_2025"] == 200
+    assert metrics["market_share_2025"] == 25
 
 
 def test_brand_metric_calculations_and_inactive_asin_logic():

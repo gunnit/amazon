@@ -27,7 +27,8 @@ import logging
 import math
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
-from typing import Any, Optional, Protocol
+from time import monotonic
+from typing import Any, Awaitable, Callable, Optional, Protocol
 from uuid import UUID
 
 import pandas as pd
@@ -42,12 +43,14 @@ from app.models.sales_data import SalesData
 from app.services.data_extraction import DAILY_TOTAL_ASIN
 from app.services.sales_metrics import display_revenue_expr, display_units_expr, has_display_sale
 from app.services.brand_analysis_service import (
+    BRAND_ANALYSIS_YEARS,
     BrandAnalysisDataError,
     InsufficientDataError,
     ParsedBrandExport,
     brand_matches,
     normalize_brand_text,
     parse_brand_export,
+    seller_year_report,
 )
 logger = logging.getLogger(__name__)
 
@@ -115,12 +118,11 @@ class AmazonAccountDataSource:
     _brand_analytics_cache: Optional[dict] = None
     _brand_analytics_attempted: bool = False
     brand_analytics_error: Optional[str] = None
+    catalog_checkpoint: Optional[Callable[[int, int, int], Awaitable[None]]] = None
 
-    async def fetch_year(self, year: int) -> ParsedBrandExport:
+    async def _daily_sales(self, year: int, scope_asins: set[str]):
         start = date(year, 1, 1)
         end = date(year, 12, 31)
-        scope_asins = await self._resolve_scope_asins()
-        account_summary = await self._year_sales_summary(year)
 
         # Amazon Business orders are already included in the report's totals.
         units_expr = func.sum(display_units_expr())
@@ -146,7 +148,22 @@ class AmazonAccountDataSource:
             stmt = stmt.where(SalesData.asin.in_(sorted(scope_asins)))
 
         result = await self.db.execute(stmt)
-        rows = result.all()
+        return result.all()
+
+    async def fetch_year(self, year: int) -> ParsedBrandExport:
+        scope_asins = await self._resolve_scope_asins()
+        period = await seller_year_report(self.db, self.account_id, year)
+        if period is not None:
+            rows = [(asin, values["units"], values["revenue"]) for asin, values in period.items()]
+            account_summary = {
+                "year": year, "has_sales": bool(rows), "complete_year": True,
+                "account_sales_rows": len(rows), "account_sales_asins": len(rows),
+                "first_sales_date": None, "last_sales_date": None, "missing_periods": [],
+                "annual_aggregate_only": True,
+            }
+        else:
+            account_summary = await self._year_sales_summary(year)
+            rows = await self._daily_sales(year, scope_asins)
         if scope_asins:
             rows = [row for row in rows if str(row[0] or "").upper() in scope_asins]
         sales_by_asin = {
@@ -158,14 +175,9 @@ class AmazonAccountDataSource:
             if asin
         }
 
-        if not rows and not scope_asins and not account_summary["has_sales"]:
-            raise InsufficientDataError(
-                year=year,
-                source_name=self.source_name,
-                detail=self._year_gap_detail(year, account_summary),
-            )
-
-        if scope_asins and not account_summary["has_sales"]:
+        # A validated empty full-year receipt proves zero sales, unlike an
+        # absent report. Still require evidence for the scope in another year.
+        if period is None and not account_summary["has_sales"]:
             raise InsufficientDataError(
                 year=year,
                 source_name=self.source_name,
@@ -183,34 +195,33 @@ class AmazonAccountDataSource:
                 error_code="brand_not_sold_by_account",
             )
 
-        candidate_asins = sorted(scope_asins | set(sales_by_asin)) if scope_asins else sorted(sales_by_asin)
+        candidate_asins = sorted(scope_asins or sales_by_asin)
         if not candidate_asins:
-            # The account has other sales in this year, but none for the scoped
-            # brand/ASIN set. Return discovered ASINs as zero-revenue rows when
-            # possible; otherwise surface a recovery path.
-            if scope_asins:
-                candidate_asins = sorted(scope_asins)
-            else:
-                raise InsufficientDataError(
-                    year=year,
-                    source_name=self.source_name,
-                    detail=(
-                        f"No ASIN could be resolved for '{self.brand_filter or 'the requested scope'}'. "
-                        "Provide an explicit ASIN list, sync the catalog, or upload external yearly exports."
-                    ),
-                )
+            raise InsufficientDataError(
+                year=year,
+                source_name=self.source_name,
+                error_code="insufficient_yearly_data",
+                detail=(
+                    f"No ASIN could be resolved for '{self.brand_filter or 'the requested scope'}'. "
+                    "Provide an explicit ASIN list, sync the catalog, or upload external yearly exports."
+                ),
+            )
 
         enriched_rows: list[dict[str, Any]] = []
         matched_sales_count = 0
-        for asin in candidate_asins:
+        next_checkpoint = 0.0
+        for index, asin in enumerate(candidate_asins):
+            if self.catalog_checkpoint and (now := monotonic()) >= next_checkpoint:
+                await self.catalog_checkpoint(year, index, len(candidate_asins))
+                next_checkpoint = now + 15
             sales = sales_by_asin.get(asin, {"units": 0, "revenue": 0})
             units = sales.get("units")
             revenue = float(sales.get("revenue") or 0)
-            if asin in sales_by_asin:
-                matched_sales_count += 1
             catalog = await self._get_catalog(asin)
             if not self._catalog_matches_scope(catalog, explicit_asin=bool(self.asin_list)):
                 continue
+            if asin in sales_by_asin:
+                matched_sales_count += 1
             title = catalog.get("title") or asin
             category = catalog.get("category")
             subcategory = catalog.get("subcategory") or category or "Uncategorized"
@@ -284,6 +295,7 @@ class AmazonAccountDataSource:
                     f"with sales in {year}. Try providing an ASIN list "
                     "explicitly, or upload an external yearly export."
                 ),
+                error_code="insufficient_yearly_data",
             )
 
         brand_analytics = await self._fetch_brand_analytics()
@@ -366,6 +378,8 @@ class AmazonAccountDataSource:
         if explicit:
             self._scope_asins_cache = explicit
             return set(explicit)
+        if self.asin_list:
+            raise BrandAnalysisDataError("Provide at least one non-empty ASIN.")
 
         scope: set[str] = set()
         scope.update(await self._discover_asins_from_local_products())
@@ -384,13 +398,14 @@ class AmazonAccountDataSource:
         )
         products = list(result.scalars().all())
         discovered: set[str] = set()
+        target_norm = normalize_brand_text(self.brand_filter)
         for product in products:
             asin = str(getattr(product, "asin", "") or "").upper()
             if not asin:
                 continue
             title = getattr(product, "title", None)
             brand = getattr(product, "brand", None)
-            title_matches = normalize_brand_text(self.brand_filter) in normalize_brand_text(title)
+            title_matches = bool(target_norm and target_norm in normalize_brand_text(title))
             if brand_matches(brand, self.brand_filter) or title_matches:
                 discovered.add(asin)
                 self._catalog_cache.setdefault(
@@ -505,6 +520,15 @@ class AmazonAccountDataSource:
     async def _scope_ever_sold(self, scope_asins: set[str]) -> bool:
         """Whether the account has a reported sale or shipment observation for this scope."""
         if self._scope_ever_sold_cache is None:
+            covered_years = []
+            for year in BRAND_ANALYSIS_YEARS:
+                period = await seller_year_report(self.db, self.account_id, year)
+                if period is None:
+                    continue
+                if not scope_asins.isdisjoint(period):
+                    self._scope_ever_sold_cache = True
+                    return True
+                covered_years.append(year)
             result = await self.db.execute(
                 select(SalesData.asin)
                 .where(
@@ -512,6 +536,7 @@ class AmazonAccountDataSource:
                         SalesData.account_id == self.account_id,
                         SalesData.asin.in_(sorted(scope_asins)),
                         has_display_sale(),
+                        *(~SalesData.date.between(date(y, 1, 1), date(y, 12, 31)) for y in covered_years),
                     )
                 )
                 .limit(1)
@@ -543,12 +568,12 @@ class AmazonAccountDataSource:
         title = catalog.get("title")
         if brand and brand_matches(brand, self.brand_filter):
             return True
-        if title and normalize_brand_text(self.brand_filter) in normalize_brand_text(title):
+        target = normalize_brand_text(self.brand_filter)
+        if title and target and target in normalize_brand_text(title):
             return True
-        # If discovery gave us the ASIN but SP-API does not expose brand/title
-        # on enrichment, keep it and mark catalog enrichment as partial rather
-        # than silently dropping a potentially valid zero-revenue ASIN.
-        return not (brand or title)
+        # If discovery found no products, we inspect all account sales for
+        # matches. A failed catalog lookup is not evidence for the brand.
+        return bool(catalog.get("_discovery_snapshot")) and not (brand or title)
 
     async def _get_catalog(self, asin: str) -> dict:
         cached = self._catalog_cache.get(asin)

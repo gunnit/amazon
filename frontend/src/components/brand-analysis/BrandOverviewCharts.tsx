@@ -12,7 +12,7 @@ import {
 } from 'recharts'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import {
-  BAR_H_FILL,
+  CHART_PRIMARY,
   BAR_V_FILL,
   CHART_NEUTRAL,
   CHART_POSITIVE,
@@ -43,7 +43,7 @@ function money(value: number, currency: string | null, compact = false): string 
 // Shared chart shell so every card reads the same (title + framed plot area).
 function ChartCard({ title, children }: { title: string; children: ReactNode }) {
   return (
-    <Card>
+    <Card className="min-w-0 shadow-none">
       <CardHeader className="pb-2">
         <CardTitle className="text-sm font-medium">{title}</CardTitle>
       </CardHeader>
@@ -140,29 +140,31 @@ export function AsinStatusDonut({
 
   return (
     <ChartCard title={title}>
-      <div className="flex items-center gap-4">
-        <ResponsiveContainer width="55%" height={200}>
-          <PieChart>
-            <Pie
-              data={segments}
-              dataKey="value"
-              nameKey="label"
-              innerRadius={52}
-              outerRadius={78}
-              paddingAngle={2}
-              stroke="none"
-            >
-              {segments.map((segment) => (
-                <Cell key={segment.key} fill={segment.color} />
-              ))}
-            </Pie>
-            <Tooltip
-              contentStyle={tooltipStyle}
-              formatter={(value: number, name: string) => [value.toLocaleString(), name]}
-            />
-          </PieChart>
-        </ResponsiveContainer>
-        <ul className="flex-1 space-y-2.5">
+      <div className="flex flex-wrap items-center justify-center gap-4">
+        <div className="min-w-0 flex-[1_0_150px]">
+          <ResponsiveContainer width="100%" height={200}>
+            <PieChart>
+              <Pie
+                data={segments}
+                dataKey="value"
+                nameKey="label"
+                innerRadius="56%"
+                outerRadius="84%"
+                paddingAngle={segments.every(segment => segment.value > 0) ? 2 : 0}
+                stroke="none"
+              >
+                {segments.map((segment) => (
+                  <Cell key={segment.key} fill={segment.color} />
+                ))}
+              </Pie>
+              <Tooltip
+                contentStyle={tooltipStyle}
+                formatter={(value: number, name: string) => [value.toLocaleString(), name]}
+              />
+            </PieChart>
+          </ResponsiveContainer>
+        </div>
+        <ul className="min-w-0 flex-[1_0_145px] space-y-2.5">
           {segments.map((segment) => (
             <li key={segment.key} className="flex items-center gap-2.5">
               <span
@@ -211,50 +213,30 @@ export function TopAsinsChart({ topAsins, currency = 'EUR' }: { topAsins: unknow
     )
     .slice(0, 5)
 
-  if (!currency || data.length < 2) {
+  if (!currency || !data.length) {
     return <EmptyChartCard title={title} note={t('brandAnalysis.chart.empty.topAsins')} />
   }
 
-  // Truncate long product names so the Y axis stays legible.
-  const labelled = data.map((item) => ({
-    ...item,
-    label: item.name.length > 28 ? `${item.name.slice(0, 28)}…` : item.name,
-  }))
-
+  // Keep both the amount and the ASIN visible without hovering, even on a phone.
+  const maximum = Math.max(...data.map(item => item.revenue))
   return (
     <ChartCard title={title}>
-      <ResponsiveContainer width="100%" height={Math.max(200, labelled.length * 44)}>
-        <BarChart
-          data={labelled}
-          layout="vertical"
-          margin={{ top: 4, right: 16, left: 4, bottom: 4 }}
-        >
-          <XAxis
-            type="number"
-            tick={{ fontSize: 11 }}
-            tickLine={false}
-            axisLine={false}
-            tickFormatter={(v: number) => money(v, currency, true)}
-          />
-          <YAxis
-            type="category"
-            dataKey="label"
-            tick={{ fontSize: 11 }}
-            tickLine={false}
-            axisLine={false}
-            width={180}
-          />
-          <Tooltip
-            cursor={{ fill: 'hsl(var(--muted) / 0.4)' }}
-            contentStyle={tooltipStyle}
-            formatter={(value: number, _name, entry) => [
-              money(value, currency),
-              (entry?.payload as { asin?: string })?.asin || t('brandAnalysis.label.revenue2025'),
-            ]}
-          />
-          <Bar dataKey="revenue" radius={[0, 4, 4, 0]} maxBarSize={26} fill={BAR_H_FILL} />
-        </BarChart>
-      </ResponsiveContainer>
+      <ol className="mt-3 space-y-4">
+        {data.map(item => (
+          <li key={item.asin} className="space-y-2">
+            <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1 text-sm">
+              <div className="min-w-0 flex-1">
+                <p className="truncate font-medium" title={item.name}>{item.name}</p>
+                {item.asin !== item.name && <p className="font-mono text-xs text-muted-foreground">{item.asin}</p>}
+              </div>
+              <span className="font-semibold tabular-nums">{money(item.revenue, currency)}</span>
+            </div>
+            <div aria-hidden className="h-2 overflow-hidden rounded-full bg-muted">
+              <div className="h-full rounded-full" style={{ width: `${item.revenue / maximum * 100}%`, background: CHART_PRIMARY }} />
+            </div>
+          </li>
+        ))}
+      </ol>
     </ChartCard>
   )
 }
