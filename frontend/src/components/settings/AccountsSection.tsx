@@ -115,9 +115,10 @@ function translateCode(
   t: (key: string) => string,
   prefix: string,
   code: string | null | undefined,
+  fallback = 'generic',
 ): string {
   const key = code ? `${prefix}.${code}` : ''
-  return key && t(key) !== key ? t(key) : t(`${prefix}.generic`)
+  return key && t(key) !== key ? t(key) : t(`${prefix}.${fallback}`)
 }
 
 function connectionState(account: AmazonAccount): StatusFilter {
@@ -1097,7 +1098,8 @@ export function AccountsSection({ embedded = false }: { embedded?: boolean }) {
                     {detailsAccount.sync_error_kind === 'warning' ? <AlertTriangle className="h-4 w-4" /> : <AlertCircle className="h-4 w-4" />}
                     <AlertTitle>{detailsAccount.sync_error_kind === 'warning' ? t('alerts.severity.warning') : t('accounts.lastError')}</AlertTitle>
                     <AlertDescription>
-                      {translateCode(t, 'accounts.syncError', detailsAccount.sync_error_code)}{' '}
+                      {translateCode(t, 'accounts.syncError', detailsAccount.sync_error_code,
+                        detailsAccount.sync_error_kind === 'warning' ? 'SYNC_WARNING' : 'generic')}{' '}
                       <Link
                         to={docHref('account-errors', language, detailsAccount.sync_error_code)}
                         className="whitespace-nowrap underline underline-offset-2"

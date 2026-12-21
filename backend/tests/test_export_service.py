@@ -564,3 +564,17 @@ async def test_csv_bundle_preserves_every_summary_once():
             for section in set(selection):
                 prefix = section + "/" if len(set(selection)) > 1 else ""
                 assert archive.read(prefix + "00_summary.csv").decode() == section
+
+
+def test_displayed_shares_reconcile_rounding_ties_and_credits():
+    from app.services.export_service import _allocate_revenue_shares
+
+    rows = [{"currency": currency, "revenue": value}
+            for currency, amounts in [("EUR", [1, 1, 1]), ("GBP", [1, -1]), ("USD", [-1, 2, 2]),
+                                      ("CAD", [-1, -1, -1]), ("JPY", [0, 6])]
+            for value in amounts]
+    _allocate_revenue_shares(rows)
+    assert [row["revenue_share"] for row in rows] == [
+        33.34, 33.33, 33.33, 0, 0, -33.33, 66.67, 66.66, 33.34, 33.33, 33.33, 0, 100,
+    ]
+    _allocate_revenue_shares([])

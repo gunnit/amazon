@@ -97,6 +97,15 @@ def _resolve_ads_connection_state(
     return AdsConnectionState.OK, None
 
 
+def _sync_error_code(account: AmazonAccount) -> str | None:
+    """Older completed imports can have a warning message without a code."""
+    if not account.sync_error_code and account.sync_error_kind == "warning" and account.sync_error_message:
+        from app.services.data_extraction import catalog_warning_code
+
+        return catalog_warning_code(account.sync_error_message) or "SYNC_WARNING"
+    return account.sync_error_code
+
+
 def _account_to_response(account: AmazonAccount, organization=None) -> AmazonAccountResponse:
     """Convert ORM account to response with computed fields."""
     ads_state, ads_detail = _resolve_ads_connection_state(account, organization)
@@ -117,7 +126,7 @@ def _account_to_response(account: AmazonAccount, organization=None) -> AmazonAcc
         last_sync_failed_at=account.last_sync_failed_at,
         last_sync_attempt_at=account.last_sync_attempt_at,
         last_sync_heartbeat_at=account.last_sync_heartbeat_at,
-        sync_error_code=account.sync_error_code,
+        sync_error_code=_sync_error_code(account),
         sync_error_kind=account.sync_error_kind,
         last_backfill_status=account.last_backfill_status,
         last_backfill_started_at=account.last_backfill_started_at,
@@ -151,7 +160,7 @@ def _account_to_status_response(account: AmazonAccount) -> AccountStatusResponse
         last_sync_failed_at=account.last_sync_failed_at,
         last_sync_attempt_at=account.last_sync_attempt_at,
         last_sync_heartbeat_at=account.last_sync_heartbeat_at,
-        sync_error_code=account.sync_error_code,
+        sync_error_code=_sync_error_code(account),
         sync_error_kind=account.sync_error_kind,
         last_backfill_status=account.last_backfill_status,
         last_backfill_started_at=account.last_backfill_started_at,

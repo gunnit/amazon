@@ -92,3 +92,23 @@ def test_recovered_returns_keep_separate_ad_warning(refresh):
     a.sync_error_message = "Returns sync warning for QA: Seller returns pending at Amazon"
     _clear_recovered_returns_warning(a)
     assert a.sync_error_message is a.sync_error_code is a.sync_error_kind is None
+
+
+def test_legacy_ads_warning_without_code_promotes_remaining_catalog_warning(refresh):
+    account, rows = refresh
+    account.sync_error_code = None
+    account.sync_error_message += " | Catalog details unavailable for 1 ASIN(s)."
+    assert reconcile(account, summarize(account, rows, []))
+    assert account.sync_error_code == "CATALOG_INCOMPLETE"
+
+
+def test_only_legacy_warnings_get_a_warning_fallback():
+    from app.api.v1.accounts import _sync_error_code
+
+    account = Obj(sync_error_kind="warning", sync_error_code=None,
+                  sync_error_message="Catalog details unavailable for 1 ASIN(s).")
+    assert _sync_error_code(account) == "CATALOG_INCOMPLETE"
+    account.sync_error_message = "Other warning"
+    assert _sync_error_code(account) == "SYNC_WARNING"
+    account.sync_error_kind = "error"
+    assert _sync_error_code(account) is None
