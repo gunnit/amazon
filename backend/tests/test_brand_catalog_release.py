@@ -52,6 +52,23 @@ def test_catalog_labels_cover_all_fields_and_deduplicate_limits(language, field,
         assert not any(word in text for word in ("price", "reviews", "rating", "sellers", "offer count"))
 
 
+@pytest.mark.parametrize("language,account,units,label", [
+    ("it", "vendor", "14.733", "Unità spedite nel 2025"),
+    ("en", "vendor", "14,733", "Units shipped in 2025"),
+    ("it", "seller", "14.733", "Unità nel 2025"),
+    ("en", "seller", "14,733", "Units in 2025"),
+])
+def test_fixed_selection_shows_units_instead_of_inferring_launches(language, account, units, label):
+    metrics = {"total_asins_2025": 12, "total_units_sold_2025": 14733, "new_asins_yoy": 0}
+    _, text = _render(CatalogHealthBlock(), {
+        **metrics, "report_scope": {"selection": "asin_list", "account_type": account},
+    }, language)
+    assert units in text and label in text
+    assert "Nuovi rispetto" not in text and "New since" not in text
+    _, catalog = _render(CatalogHealthBlock(), metrics, language)
+    assert ("Nuovi rispetto" if language == "it" else "New since") in catalog
+
+
 @pytest.mark.parametrize("language,summary", [
     ("it", "tutti gli ASIN analizzati hanno generato fatturato (12 su 12)"),
     ("en", "Every ASIN analyzed generated revenue in 2025 (12 of 12)"),
