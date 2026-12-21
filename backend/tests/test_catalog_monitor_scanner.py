@@ -444,6 +444,54 @@ async def test_scan_resolves_only_current_unambiguous_listing_skus_for_scoring()
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stored_sku", [False, True])
+async def test_unchecked_vendor_resolves_one_read_only_party_for_quality(monkeypatch, stored_sku):
+    first, second = "B0TEST0001", "B0TEST0002"
+    listing = _fixture("listing_seller")
+    sku = listing["sku"]
+    repo = FakeRepo([_product(first, sku if stored_sku else None), _product(second)])
+    client = FakeClient({a: _child(a) for a in (first, second)}, listings={sku: listing})
+    monkeypatch.setattr(scanner, "CATALOG_BATCH_SIZE", 1)
+
+    def resolve():
+        client._check("party", "")
+        return "VENDOR"
+
+    def search(party, asins):
+        assert party == "VENDOR"
+        # The second SKU does not match its claimed ASIN on the individual read.
+        return [{"sku": sku, "summaries": [{"asin": asins[0], "marketplaceId": MKT}]}]
+
+    client.resolve_vendor_code = resolve
+    client.search_listings_by_asins = search
+    result = await _service(repo, client).scan_account(_account(AccountType.VENDOR, seller_id=None))
+    assert client.count("party") == 1 and result.listings_read == 1
+    assert repo.rules(first)["backend_keywords"]["state"] != "grey"
+    assert repo.rules(second)["backend_keywords"]["state"] == "grey"
+    assert repo.cap is None and not repo.versions_by_asin[first][0].content.get("backend_keywords")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure,reason", [(False, "missing_identity"), (True, "access_denied")])
+async def test_unavailable_vendor_party_keeps_other_checks_running(failure, reason):
+    ids = ["B0TEST0001", "B0TEST0002"]
+    client = FakeClient({a: _child(a) for a in ids})
+
+    def resolve():
+        client._check("party", "")
+        if failure:
+            raise AmazonAPIError("private message", error_code="Forbidden")
+        return None
+
+    client.resolve_vendor_code = resolve
+    repo = FakeRepo([_product(a) for a in ids])
+    result = await _service(repo, client).scan_account(_account(AccountType.VENDOR, seller_id=None))
+    assert client.count("party") == 1 and not client.count("listing")
+    assert result.listings_reasons == {reason: 2}
+    assert result.aplus_read == 2 and result.failed == 0
+
+
+@pytest.mark.asyncio
 async def test_scan_vendor_without_listing_access_uses_catalog_only():
     account = _account(AccountType.VENDOR, seller_id=None)
     repo = FakeRepo(
