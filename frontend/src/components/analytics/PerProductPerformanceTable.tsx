@@ -23,7 +23,7 @@ import {
 } from '@/components/ui/table'
 import { analyticsApi } from '@/services/api'
 import { SellerReportCoverage } from './SellerReportCoverage'
-import { formatCurrency } from '@/lib/utils'
+import { formatCurrency, formatNumber } from '@/lib/utils'
 import { resolveProductCode } from '@/lib/productCode'
 import { useVendorProductCodes } from './useVendorProductCodes'
 import { productAdRatio } from '@/lib/adMetrics'
@@ -91,6 +91,7 @@ export function PerProductPerformanceTable({ dateRange, accountIds, enabled }: P
     value != null && currency ? formatCurrency(Number(value), currency) : '—'
   const total = query.data?.total ?? 0
   const catalogTotal = query.data?.catalog_total ?? 0
+  const soldCount = query.data?.sold_asin_count
   const showEstimates = Boolean(query.data?.exact_seller_accounts || query.data?.reported_seller_days)
   const showOrders = items.some((item) => item.total_orders != null)
   const showBsr = items.some((item) => item.current_bsr != null)
@@ -173,9 +174,11 @@ export function PerProductPerformanceTable({ dateRange, accountIds, enabled }: P
         {items.length > 0 && !currency && (
           <p className="text-xs text-muted-foreground">{t('comparison.unavailable.mixed_currency')}</p>
         )}
-        {!search && catalogTotal > 0 && (
+        {query.isSuccess && (
           <p className="text-xs text-muted-foreground">
-            {t('analytics.perProduct.periodScope', { sold: total, catalog: catalogTotal })}
+            {t('analytics.perProduct.periodScope', { total: formatNumber(total) })}
+            {soldCount != null && ' ' + t('analytics.perProduct.soldCount', { sold: formatNumber(soldCount) })}
+            {!search && catalogTotal > 0 && ' ' + t('analytics.perProduct.catalogCount', { catalog: formatNumber(catalogTotal) })}
           </p>
         )}
       </CardHeader>

@@ -105,7 +105,7 @@ class AnalyticsService:
     ) -> Dict[str, Any]:
         """Get metrics for a specific period.
 
-        Totals (revenue/units/orders) come from the DAILY_TOTAL_ASIN sentinel
+        Totals (revenue/units/order lines) come from the DAILY_TOTAL_ASIN sentinel
         rows so they match what salesAndTrafficByDate reports. Active ASIN
         counts come from real per-ASIN rows, otherwise the sentinel itself
         would be counted as a product.
@@ -133,6 +133,7 @@ class AnalyticsService:
                 SalesData.account_id.in_(account_ids),
                 has_display_sale(),
                 SalesData.asin != DAILY_TOTAL_ASIN,
+                display_units_expr() > 0,
                 SalesData.date >= start_date,
                 SalesData.date <= end_date,
             )

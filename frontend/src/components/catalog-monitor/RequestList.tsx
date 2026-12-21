@@ -9,6 +9,7 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table'
+import { getProductCodeType } from '@/lib/productCode'
 import type { ChangeRequest } from '@/types'
 import type { TabProps } from '@/components/catalog/types'
 import { fieldLabel, isError, kindLabel, requestFields, requestIssues } from './changeLabels'
@@ -21,6 +22,7 @@ interface Props {
   t: T
   /** With both, each row gets a checkbox. */
   selected?: Set<string>
+  vendorHints?: Record<string, string>
   onToggle?: (id: string, on: boolean) => void
 }
 
@@ -50,7 +52,7 @@ function AmazonCell({ request, t }: { request: ChangeRequest; t: T }) {
 }
 
 /** Change requests, one row each; a row opens to show the before/after of every field. */
-export function RequestList({ requests, t, selected, onToggle }: Props) {
+export function RequestList({ requests, t, selected, onToggle, vendorHints }: Props) {
   const [open, setOpen] = useState<Set<string>>(new Set())
   const selectable = !!selected && !!onToggle
   const columns = selectable ? 6 : 5
@@ -77,6 +79,7 @@ export function RequestList({ requests, t, selected, onToggle }: Props) {
       </TableHeader>
       <TableBody>
         {requests.map((request) => {
+          const hint = vendorHints?.[request.id]
           const expanded = open.has(request.id)
           const fields = requestFields(request).map((f) => fieldLabel(t, f.field))
           const Icon = expanded ? ChevronDown : ChevronRight
@@ -105,7 +108,7 @@ export function RequestList({ requests, t, selected, onToggle }: Props) {
                 )}
                 <TableCell className="whitespace-nowrap">
                   <div className="font-mono text-xs">{request.asin ?? '—'}</div>
-                  <div className="font-mono text-xs text-muted-foreground">{request.sku ?? '—'}</div>
+                  <div className="font-mono text-xs text-muted-foreground">{request.sku ? getProductCodeType(request.sku) + ' ' + request.sku : '—'}</div>
                 </TableCell>
                 <TableCell>
                   <div className="text-sm">{kindLabel(t, request.kind)}</div>
@@ -127,7 +130,8 @@ export function RequestList({ requests, t, selected, onToggle }: Props) {
                 <TableCell>
                   <div className="flex flex-wrap gap-1">
                     <RequestStatusBadge request={request} t={t} />
-                    <RequestFlags request={request} t={t} />
+                    <RequestFlags request={request} t={t} vendorCheck={!!hint} />
+                    {hint && <p aria-live="polite" className="w-full break-words text-xs">{hint}</p>}
                   </div>
                 </TableCell>
                 <TableCell>
@@ -140,7 +144,7 @@ export function RequestList({ requests, t, selected, onToggle }: Props) {
               {expanded && (
                 <TableRow className="hover:bg-transparent">
                   <TableCell colSpan={columns} className="bg-muted/20 p-4">
-                    <ChangePreview request={request} t={t} />
+                    <ChangePreview request={request} t={t} vendorCheck={!!hint} />
                   </TableCell>
                 </TableRow>
               )}

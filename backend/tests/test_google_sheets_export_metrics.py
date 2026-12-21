@@ -41,6 +41,8 @@ async def test_sales_rows_and_number_formats_preserve_the_currency(currency_scop
     assert {(r["Currency"], r["Revenue"]) for r in sheet["rows"]} == {("GBP", 29), ("EUR", 17)}
     formats = service._sheet_number_formats("sales", sheet["headers"])
     assert formats[sheet["headers"].index("Revenue")]["type"] == "NUMBER"
+    assert all(r["Order lines"] == 1 and r["Average value per order line"] == r["Revenue"] for r in sheet["rows"])
+    assert "Orders" not in sheet["headers"] and "AOV" not in sheet["headers"]
 
 
 @pytest.mark.asyncio
@@ -49,6 +51,8 @@ async def test_analytics_summary_labels_amounts_and_percentage_points(currency_s
     sheet = await service._collect_analytics_sheet(scope, day, day)
     rows = {(r["Metric"], r["Currency"]): r for r in sheet["rows"]}
     assert rows[("Revenue", "GBP")]["Current Value"] == 29
+    assert rows[("Average value per order line", "GBP")]["Current Value"] == 29
+    assert rows[("Order lines", "")]["Current Value"] == 2
     assert rows[("Revenue", "EUR")]["Current Value"] == 17
     for currency, spend in [("GBP", 0.4), ("EUR", 1.2)]:
         assert rows[("Ad Spend", currency)]["Current Value"] == spend
@@ -74,7 +78,7 @@ async def test_sales_sheet_identifies_provisional_days_and_omits_unsupported_ven
     assert rows["Vendor shipped"]["Revenue"] == 0
     assert rows["Vendor customer orders"]["Revenue"] == 20
     for source in ["Vendor shipped", "Vendor customer orders"]:
-        assert rows[source]["Orders"] is None and rows[source]["AOV"] is None
+        assert rows[source]["Order lines"] is None and rows[source]["Average value per order line"] is None
 
 
 @pytest.mark.asyncio
@@ -82,6 +86,6 @@ async def test_analytics_sheet_labels_partial_retail_account_days(currency_scope
     service, scope, day, _ = currency_scope
     result = await service._collect_analytics_sheet(scope, day, day + timedelta(days=1))
     for row in result["rows"]:
-        if row["Metric"] in {"Units", "Orders", "Revenue", "Average Order Value"}:
+        if row["Metric"] in {"Units", "Order lines", "Revenue", "Average value per order line"}:
             assert row["Coverage"] == "2/4 account-days"
             assert row["Change %"] == ""

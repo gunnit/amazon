@@ -19,6 +19,7 @@ from app.services.brand_analysis_service import (  # noqa: E402
     MissingColumnError,
     _canonical_mode,
     assess_data_completeness,
+    brand_deck_for_download,
     build_brand_analysis_pptx,
     build_brand_analysis_section_manifest,
     build_fallback_narrative,
@@ -259,6 +260,34 @@ def test_pptx_generation_is_dynamic_and_placeholder_free():
     assert len(deck.slides) >= 5
     # The validator is the real contract: it raises on empty placeholders.
     validate_pptx_bytes(pptx_bytes)
+
+
+@pytest.mark.parametrize("language,heading", [("it", "Salute del catalogo"), ("en", "Catalog Health")])
+def test_brand_download_refreshes_only_decks_with_retired_section(language, heading):
+    from pptx import Presentation
+    from app.services.brand_analysis.deck.blocks.performance import CatalogHealthBlock
+    from app.services.brand_analysis.deck.composer import DeckComposer
+    from app.services.brand_analysis.deck.context import DeckContext
+    from app.services.brand_analysis.deck.registry import default_blocks
+
+    metrics = _metrics()
+    narrative = build_fallback_narrative(metrics)
+    blocks = default_blocks()
+    blocks.insert(3, CatalogHealthBlock())
+    legacy = DeckComposer(DeckContext(metrics, narrative, language), blocks).build()
+    old = validate_pptx_bytes(legacy)
+    assert heading in old["slide_texts"][3]
+    current = build_brand_analysis_pptx(metrics, narrative, language)
+    refreshed = brand_deck_for_download(legacy, metrics, narrative, language)
+    new = validate_pptx_bytes(refreshed)
+    assert new == validate_pptx_bytes(current)
+    assert new["slide_count"] == old["slide_count"] - 1
+    assert heading not in "\n".join(new["slide_texts"])
+    for n, slide in enumerate(list(Presentation(BytesIO(refreshed)).slides)[1:], 2):
+        assert [s.text for s in slide.shapes if s.has_text_frame and s.text][1] == str(n)
+    assert brand_deck_for_download(current, metrics, narrative, language) is current
+    assert brand_deck_for_download(legacy, {"prospect": True}, narrative, language) is legacy
+    assert brand_deck_for_download(legacy, None, None, language) is legacy
 
 
 def test_pptx_section_manifest_tracks_data_presence():

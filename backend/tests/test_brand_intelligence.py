@@ -157,8 +157,8 @@ def test_fallback_generate_produces_all_sections_with_provenance():
     assert {c["label"] for c in exec_summary["kpis"]} == {
         "Fatturato",
         "Unità",
-        "Ordini",
-        "Valore medio ordine",
+        "Righe d’ordine",
+        "Valore medio per riga d’ordine",
     }
 
     # The decliner B002 surfaces as a risk; the gainer B001 as an opportunity/trend.

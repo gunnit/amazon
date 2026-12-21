@@ -75,7 +75,7 @@ export interface CatalogChangeLogEntry {
 
 export interface TabProps {
   accountId: string
-  accounts: Array<{ id: string; account_name: string }>
+  accounts: Array<{ id: string; account_name: string; account_type?: string; marketplace_country?: string }>
   onAccountChange: (id: string) => void
   toast: (props: {
     title?: string

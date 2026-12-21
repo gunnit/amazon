@@ -9,8 +9,10 @@ import type { TabProps } from '@/components/catalog/types'
 import { AdminButton } from './AdminButton'
 import { awaitsManualUpload, inFeedFile, kindLabel } from './changeLabels'
 import { RequestList } from './RequestList'
+import { VendorFileTools } from './VendorFileTools'
 
 interface Props {
+  account?: TabProps['accounts'][number]
   batchId: string
   /** The batch's requests that pass the filters. */
   requests: ChangeRequest[]
@@ -32,6 +34,7 @@ interface Props {
 
 /** One upload or restore: its requests, the Vendor Central file and the feed status. */
 export function ApprovalBatch({
+  account,
   batchId,
   requests,
   allInBatch,
@@ -55,14 +58,22 @@ export function ApprovalBatch({
   )
   const kinds = [...new Set(allInBatch.map((r) => kindLabel(t, r.kind)))].join(', ')
   const [confirmMark, setConfirmMark] = useState(false)
-  // Only records with the required feed identifiers can be downloaded or marked as uploaded.
-  const fileReady = allInBatch.some(inFeedFile)
-  const toMark = allInBatch.filter(awaitsManualUpload).map((r) => r.id)
+  const [downloaded, setDownloaded] = useState<string[]>([])
+  const vendorRows = account?.account_type === 'vendor' ? allInBatch.filter(r =>
+    r.file_only && r.kind !== 'new_item' && (r.status === 'approved' || r.status === 'file_only')) : []
+  const fileReady = !vendorRows.length && allInBatch.some(inFeedFile)
+  // A temporary match must never enable recording a manual upload on an incomplete request.
+  const toMark = allInBatch.filter(r => awaitsManualUpload(r) &&
+    (!vendorRows.length || downloaded.includes(r.id))).map(r => r.id)
   const feedIds = [
     ...new Set(
       allInBatch.filter((r) => r.status === 'submitted' && r.feed_id).map((r) => r.feed_id as string),
     ),
   ]
+
+  const table = (hints?: Record<string, string>) => (
+    <RequestList requests={requests} t={t} selected={selected} onToggle={onToggle} vendorHints={hints} />
+  )
 
   return (
     <section
@@ -138,7 +149,11 @@ export function ApprovalBatch({
           )}
         </div>
       </header>
-      <RequestList requests={requests} t={t} selected={selected} onToggle={onToggle} />
+      {account && vendorRows.length > 0 ? (
+        <VendorFileTools account={account} rows={vendorRows} onDownloaded={setDownloaded}>
+          {table}
+        </VendorFileTools>
+      ) : table()}
       <ConfirmDialog
         open={confirmMark}
         onOpenChange={setConfirmMark}

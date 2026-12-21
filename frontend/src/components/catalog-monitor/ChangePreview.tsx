@@ -40,14 +40,14 @@ const FLAG_WARN = 'border-amber-300 bg-amber-50 text-amber-900 dark:border-amber
 const FLAG_ERROR = 'border-red-300 bg-red-50 text-red-800 dark:border-red-800 dark:bg-red-950/40 dark:text-red-200'
 
 /** What the operator must know before acting: file only, manual steps, missing validation. */
-export function RequestFlags({ request, t }: { request: ChangeRequest; t: T }) {
+export function RequestFlags({ request, t, vendorCheck }: { request: ChangeRequest; t: T; vendorCheck?: boolean }) {
   const flags: Array<{ key: string; text: string; className: string }> = []
-  if (request.file_only && !hasFeedIdentifiers(request) && !parentSkuMissing(request)) {
+  if (!vendorCheck && request.file_only && !hasFeedIdentifiers(request) && !parentSkuMissing(request)) {
     flags.push({ key: 'missing', text: t('cm.skip.not_in_file'), className: FLAG_ERROR })
   } else if (request.file_only && request.status !== 'file_only') {
     flags.push({ key: 'file', text: t('cm.badge.fileOnly'), className: FLAG_WARN })
   }
-  if (parentSkuMissing(request)) {
+  if (!vendorCheck && parentSkuMissing(request)) {
     flags.push({ key: 'parent', text: t('cm.badge.parentSkuMissing'), className: FLAG_ERROR })
   }
   if (manualImageRemoval(request).length > 0) {
@@ -114,7 +114,7 @@ function AmazonIssues({ request, t }: { request: ChangeRequest; t: T }) {
 }
 
 /** Everything one change request would do on Amazon, and what Amazon said about it. */
-export function ChangePreview({ request, t }: { request: ChangeRequest; t: T }) {
+export function ChangePreview({ request, t, vendorCheck }: { request: ChangeRequest; t: T; vendorCheck?: boolean }) {
   const fields = requestFields(request)
   const removal = manualImageRemoval(request)
   const summary = request.summary ?? {}
@@ -131,12 +131,12 @@ export function ChangePreview({ request, t }: { request: ChangeRequest; t: T }) 
           })}
         </p>
       )}
-      {parentSkuMissing(request) && (
+      {!vendorCheck && parentSkuMissing(request) && (
         <Alert variant="warning">
           <AlertDescription>{t('cm.badge.parentSkuMissing')}</AlertDescription>
         </Alert>
       )}
-      {request.file_only && !parentSkuMissing(request) && !isManualUpload(request) && (
+      {!vendorCheck && request.file_only && !parentSkuMissing(request) && !isManualUpload(request) && (
         <p className="rounded-md bg-muted px-3 py-2 text-sm">
           {t(hasFeedIdentifiers(request) ? 'cm.preview.fileOnlyHint' : 'cm.skip.not_in_file')}
         </p>

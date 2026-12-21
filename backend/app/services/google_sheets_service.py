@@ -749,8 +749,8 @@ class GoogleSheetsService:
             "sales": {
                 "Units": "integer",
                 "Revenue": "decimal",
-                "Orders": "integer",
-                "AOV": "decimal",
+                "Order lines": "integer",
+                "Average value per order line": "decimal",
             },
             "inventory": {
                 "FBA Qty": "integer",
@@ -1092,7 +1092,7 @@ class GoogleSheetsService:
             else_="Seller orders (provisional)",
         ).label("source")
         # Vendor Retail Analytics has no order-item count. Historical rows may
-        # contain units in that column, which must not be used to calculate AOV.
+        # contain units in that column, which must not be used to calculate revenue per order line.
         orders = case((~vendor, SalesData.total_order_items))
         result = await self.db.execute(
             select(
@@ -1143,13 +1143,13 @@ class GoogleSheetsService:
                     "Title": row.title or "",
                     "Units": row.units,
                     "Revenue": revenue,
-                    "Orders": row.orders,
-                    "AOV": revenue / row.orders if revenue is not None and row.orders else None,
+                    "Order lines": row.orders,
+                    "Average value per order line": revenue / row.orders if revenue is not None and row.orders else None,
                     "Currency": row.currency,
                     "Source": row.source,
                 }
             )
-        headers = ["Date", "ASIN", "SKU", "Title", "Units", "Revenue", "Orders", "AOV", "Currency", "Source"]
+        headers = ["Date", "ASIN", "SKU", "Title", "Units", "Revenue", "Order lines", "Average value per order line", "Currency", "Source"]
         return {"sheet_title": SHEET_TITLES["sales"], "headers": headers, "rows": rows}
 
     async def _collect_inventory_sheet(
@@ -1380,12 +1380,12 @@ class GoogleSheetsService:
         prior_sales = await service._sales_summary(account_ids, prev_start, prev_end)
         retail_coverage = f"{sales['reported_account_days']}/{sales['expected_account_days']} account-days"
         comparable = all(period["reported_account_days"] == period["expected_account_days"] for period in (sales, prior_sales))
-        for label, key in (("Units", "units"), ("Orders", "orders")):
+        for label, key in (("Units", "units"), ("Order lines", "orders")):
             append(label, sales[key], prior_sales[key], coverage=retail_coverage, comparable=comparable)
         for currency in sorted(sales["by_currency"].keys() | prior_sales["by_currency"].keys()):
             current = sales["by_currency"].get(currency, {})
             previous = prior_sales["by_currency"].get(currency, {})
-            for label, key in (("Revenue", "revenue"), ("Average Order Value", "average_order_value")):
+            for label, key in (("Revenue", "revenue"), ("Average value per order line", "average_order_value")):
                 append(label, current.get(key), previous.get(key), currency, coverage=retail_coverage, comparable=comparable)
 
         currency_accounts = {}

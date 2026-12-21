@@ -31,7 +31,7 @@ from app.api.deps import (
     get_admin_organization,
 )
 from app.config import settings
-from app.models.amazon_account import AmazonAccount
+from app.models.amazon_account import AccountType, AmazonAccount
 from app.models.catalog_monitor import (
     CatalogAnomaly,
     CatalogApiCapability,
@@ -108,6 +108,7 @@ from app.services.catalog_monitor.changes import (
 )
 from app.services.catalog_monitor.content import content_from_dict
 from app.services.catalog_monitor.diff import diff_content
+from app.services.catalog_monitor.file_preflight import vendor_file_preflight
 from app.services.catalog_monitor.listing_health import health_needs_attention
 from app.services.catalog_monitor.new_items import ListingDefinition, discover_types, fetch_listing_definition
 from app.services.catalog_monitor.repository import CatalogMonitorRepository
@@ -1422,6 +1423,24 @@ async def list_changes(
     return [request_out(r) for r in rows]
 
 
+@router.get("/changes/file-preflight")
+async def check_vendor_file(
+    current_user: CurrentUser,
+    organization: CurrentOrganization,
+    db: DbSession,
+    account_id: UUID,
+    batch_id: UUID,
+):
+    """Check this account's existing file-only listings without modifying their approval or identifiers."""
+    account = await _account_or_404(db, organization.id, account_id)
+    rows = await _batch_requests(db, organization.id, batch_id)
+    if (account.account_type != AccountType.VENDOR or not rows
+            or any(r.account_id != account_id for r in rows)):
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Vendor batch not found")
+    result = await vendor_file_preflight(db, organization, account, rows)
+    return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+
 @router.get("/changes/feed-file")
 async def download_feed_file(
     current_user: CurrentUser,
@@ -1438,7 +1457,21 @@ async def download_feed_file(
     if not rows:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "No approved file-only requests in batch")
     account = await _account_or_404(db, organization.id, rows[0].account_id)
-    seller_id = listing_seller_id(account, await _stored_capability(db, account.id)) or ""
+    if any(r.account_id != account.id for r in rows):
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Batch not found")
+    if account.account_type == AccountType.VENDOR and any(r.kind != "new_item" for r in rows):
+        result = await vendor_file_preflight(db, organization, account, rows)
+        if not result["feed"]:
+            raise HTTPException(status.HTTP_409_CONFLICT, "No verified Vendor listings in this batch")
+        included = {c["id"] for c in result["checks"] if c["reason"] is None}
+        return JSONResponse(result["feed"], headers={
+            "Cache-Control": "no-store",
+            "Content-Disposition": f'attachment; filename="listings-feed-{batch_id}.json"',
+            "X-Skipped-Requests": ",".join(str(r.id) for r in rows if str(r.id) not in included),
+        })
+    seller_id = listing_seller_id(account, await _stored_capability(db, account.id))
+    if not seller_id:
+        raise HTTPException(status.HTTP_409_CONFLICT, "No verified identity for this feed")
     # A request whose parent SKU is unknown would upload an invalid parent SKU: never in the file.
     unusable = {r.id for r in rows if parent_sku_missing(r)}
     feed = build_listings_feed(
@@ -1446,6 +1479,8 @@ async def download_feed_file(
         seller_id,
         account.marketplace_id,
     )
+    if not feed.message_ids:
+        raise HTTPException(status.HTTP_409_CONFLICT, "No eligible requests for this feed")
     return JSONResponse(
         feed.document,
         headers={

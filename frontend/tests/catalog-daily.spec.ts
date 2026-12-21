@@ -183,3 +183,59 @@ test('approvals hold file-only updates out of submissions and count only success
   await expect(alert).toContainText('Non riuscite: 1')
   expect(requests).toEqual([{ ids: ['api'] }])
 })
+
+
+test('Vendor approval check downloads only approved weights and gives a separate manual variation checklist', async ({ page }) => {
+  const requests: string[] = []
+  const base = { account_id: account, batch_id: 'vendor-batch', kind: 'content_restore',
+    status: 'file_only', operation: 'PATCH', sku: null, product_type: 'NOODLE', file_only: true,
+    created_at: '2026-12-15T05:10:00Z' }
+  const cuisine = { ...base, id: 'cuisine', asin, summary: { changes: [
+    { field: 'attribute:cuisine', from: [], to: [{ value: 'Italian' }] },
+  ] } }
+  const weight = { ...base, id: 'weight', asin: 'B0TEST0002', product_type: 'PACKAGED_SOUP_AND_STEW', status: 'approved',
+    summary: { changes: [{ field: 'attribute:item_package_weight', from: [], to: [{ value: 400, unit: 'grams' }] }] } }
+  const family = { ...base, id: 'variant', asin: 'B0TEST0003', kind: 'variation_restore',
+    summary: { parent_sku_missing: true, parent_asin: 'B0TEST0004', variation_theme: 'SIZE_NAME' } }
+  const rows = [cuisine, weight, family]
+  const messages = [{ messageId: 1, sku: 'SKU-weight', operationType: 'PATCH', productType: weight.product_type,
+    patches: [{ op: 'replace', path: '/attributes/item_package_weight', value: [{ value: 400, unit: 'grams' }] }] }]
+  await page.route('**/api/v1/accounts', route => route.fulfill({ json: [
+    { id: account, account_name: 'Sample', account_type: 'vendor', marketplace_country: 'IT', is_active: true },
+  ] }))
+  await page.route('**/catalog-monitor/changes**', route => {
+    const url = new URL(route.request().url())
+    requests.push(route.request().method() + ' ' + url.pathname.split('/').pop())
+    if (url.pathname.endsWith('/changes')) return route.fulfill({ json: rows })
+    expect(url.searchParams.get('batch_id')).toBe('vendor-batch')
+    expect(url.searchParams.get('account_id')).toBe(account)
+    return route.fulfill({ json: {
+      checks: rows.map((r, i) => ({ id: r.id, sku: 'SKU-' + r.id, product_type: r.product_type, reason: ['approval', null, 'parent'][i] })),
+      feed: { header: { sellerId: 'TEST', version: '2.0' }, messages },
+    } })
+  })
+  await page.goto('/catalog')
+  await page.getByRole('tab', { name: /Approvazioni/ }).click()
+  const file = page.getByRole('button', { name: /Scarica file per Vendor Central/ })
+  const checklist = page.getByRole('button', { name: 'Scarica lista di verifica' })
+  const check = page.getByRole('button', { name: 'Verifica SKU su Amazon' })
+  await expect(check).toBeVisible()
+  await expect(file).toHaveCount(0)
+  const offline = page.waitForEvent('download')
+  await checklist.click()
+  const text = await readFile(await (await offline).path(), 'utf8')
+  for (const token of ['NON caricare', 'cuisine', 'item_package_weight', '400', 'grams', 'B0TEST0004', 'SIZE_NAME', 'BOZZA']) {
+    expect(text).toContain(token)
+  }
+  expect(requests.filter(v => v !== 'GET changes')).toEqual([])
+  await check.click()
+  await expect(page.getByRole('row').filter({ hasText: cuisine.asin })).toContainText('approvazione di un amministratore')
+  await expect(page.getByRole('row').filter({ hasText: weight.asin })).toContainText('Inclusa nel file')
+  await expect(page.getByRole('row').filter({ hasText: family.asin })).toContainText('Verifica il parent')
+  await expect(page.getByText(/esclusa dal file/)).toHaveCount(0)
+  const download = page.waitForEvent('download')
+  await file.click()
+  expect(JSON.parse(await readFile(await (await download).path(), 'utf8')).messages).toEqual(messages)
+  await expect(page.getByRole('button', { name: /Segna come caricato/ })).toHaveCount(0)
+  expect(requests.filter(v => v !== 'GET changes')).toEqual(['GET file-preflight'])
+})

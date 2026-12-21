@@ -22,8 +22,8 @@ class DashboardKPIs(BaseModel):
     """Dashboard KPI overview."""
     total_revenue: MetricValue
     total_units: MetricValue
-    total_orders: MetricValue
-    average_order_value: MetricValue
+    total_orders: MetricValue = Field(description="Seller order lines (totalOrderItems), not distinct orders.")
+    average_order_value: MetricValue = Field(description="Revenue per Seller order line.")
     average_unit_revenue: float | None = None
     units_per_reporting_day: float | None = None
     return_rate: MetricValue
@@ -251,7 +251,7 @@ class ProductPerformance(BaseModel):
     estimated_units: int = 0
     estimated_revenue: Decimal | None = None
     total_revenue: Decimal | None
-    total_orders: Optional[int]
+    total_orders: Optional[int] = Field(description="Seller order lines (totalOrderItems).")
     avg_price: Optional[Decimal]
     current_bsr: Optional[int]
     bsr_change: Optional[int]
@@ -320,6 +320,7 @@ class PaginatedProductPerformance(BaseModel):
     limit: int
     ads_coverage: Literal["full", "partial", "none"] = "none"
     catalog_total: int = 0
+    sold_asin_count: int | None = Field(None, description="ASINs with positive total units across all matching pages.")
     vendor_only: bool = False
     vendor_po_available: bool = False
     vendor_listings_available: bool = False

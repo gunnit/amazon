@@ -3150,6 +3150,34 @@ def build_brand_analysis_section_manifest(
     return section_manifest(metrics, narrative, language)
 
 
+def brand_deck_for_download(
+    artifact: bytes, metrics: dict | None, narrative: dict | None, language: str,
+) -> bytes:
+    """Refresh retired managed-brand slides from the frozen report only.
+
+    Never re-run discovery, narrative generation or storage on a download.
+    Leave prospect reports and other archived files byte-for-byte intact.
+    """
+    if not metrics or metrics.get("prospect") or not metrics.get("brand_name"):
+        return artifact
+    if (metrics.get("pptx_fingerprint") or {}).get("layout_version") == 2:
+        return artifact
+
+    from pptx import Presentation
+
+    deck = Presentation(io.BytesIO(artifact))
+    for slide in deck.slides:
+        # Our managed slides have brand, page number, then the section title.
+        # Ignore matching phrases inside customer content and tables.
+        labels = [s.text.strip() for s in slide.shapes if s.has_text_frame and s.text.strip()]
+        if (len(labels) >= 3 and labels[1].isdigit()
+                and labels[2] in {"Catalog Health", "Salute del catalogo"}):
+            refreshed = build_brand_analysis_pptx(metrics, narrative or {}, language=language)
+            validate_pptx_bytes(refreshed)
+            return refreshed
+    return artifact
+
+
 def validate_pptx_bytes(pptx_bytes: bytes) -> dict[str, Any]:
     """Open a generated PPTX and return a structural fingerprint for tests.
 
@@ -3820,7 +3848,7 @@ def _process_brand_analysis_job(job_id: str) -> None:
                 await _set_status("generating_pptx", "Generating PowerPoint deck")
                 pptx_bytes = build_brand_analysis_pptx(metrics, narrative, language=job.language)
                 # Open the deck back up to confirm the file is structurally
-                # valid (16 slides, correct OOXML). If it isn't, surface as a
+                # valid (data-dependent slide count, correct OOXML). If it isn't, surface as a
                 # job failure rather than letting the user download a broken
                 # artifact.
                 try:
@@ -3830,6 +3858,7 @@ def _process_brand_analysis_job(job_id: str) -> None:
                         f"Generated Brand Analysis deck failed validation: {pptx_exc}"
                     ) from pptx_exc
                 metrics["pptx_fingerprint"] = {
+                    "layout_version": 2,
                     "slide_count": pptx_fingerprint.get("slide_count"),
                 }
                 filename = f"brand_analysis_{_safe_filename_part(job.brand_name)}_{datetime.utcnow().date().isoformat()}.pptx"

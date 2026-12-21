@@ -132,7 +132,8 @@ export function ApprovalsPanel(props: Props) {
         <div className="space-y-4">
           {batches.map(([batchId, list]) => (
             <ApprovalBatch
-              key={batchId}
+              key={[accountId, batchId, ...(batchMembers.get(batchId) ?? list).map(r => r.id + r.status)].join(':')}
+              account={props.accounts.find(account => account.id === accountId)}
               batchId={batchId}
               requests={list}
               allInBatch={batchMembers.get(batchId) ?? list}

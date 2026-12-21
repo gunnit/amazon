@@ -81,10 +81,10 @@ async def test_vendor_order_fields_and_real_export_formats():
             legacy = load_workbook(io.BytesIO(b"".join([part async for part in response.body_iterator])), read_only=True)
             assert legacy.sheetnames == ["Summary", "Sales Data"]
             legacy_summary = list(legacy["Summary"].values)
-            assert next(row[1] for row in legacy_summary if row[0] == "Orders") is None
+            assert next(row[1] for row in legacy_summary if row[0] == "Order lines") is None
             assert next(row[1] for row in legacy_summary if row[0] == "Report coverage (account-days)") == "2/4"
             detail = list(legacy["Sales Data"].values)
-            assert list(detail[0]) == ["Date", "ASIN", "SKU", "Units Ordered", "Revenue", "Orders", "Currency", "Source"]
+            assert list(detail[0]) == ["Date", "ASIN", "SKU", "Units Ordered", "Revenue", "Order lines", "Currency", "Source"]
             assert any(row[1] == "B0ORDONLY1" and row[3:6] == (1, 99, None)
                        and row[-1] == "Vendor customer orders" for row in detail[1:])
             assert any(row[5] == 1 and row[-1] == "Seller orders (provisional)" for row in detail[1:])
@@ -92,7 +92,7 @@ async def test_vendor_order_fields_and_real_export_formats():
             zipped, _ = await service.generate_csv_package(org.id, "sales", day, day, ids)
             with zipfile.ZipFile(io.BytesIO(zipped)) as archive:
                 trend_row, = csv.DictReader(archive.read("01_daily_trend.csv").decode("utf-8-sig").splitlines())
-                assert trend_row["Orders"] == trend_row["Average Order Value"] == trend_row["Units per Order"] == ""
+                assert trend_row["Order lines"] == trend_row["Average value per order line"] == trend_row["Units per order line"] == ""
                 assert trend_row["Currency"] == "GBP"
             artifacts = ScheduledReportArtifactService(db)
             schedule = SimpleNamespace(organization_id=org.id, name="Synthetic report", report_types=["sales"],
@@ -101,8 +101,8 @@ async def test_vendor_order_fields_and_real_export_formats():
             workbook, _, _ = await artifacts.build_artifact(schedule, run)
             wb = load_workbook(io.BytesIO(workbook), read_only=True)
             data = [row for ws in wb.worksheets for row in ws.values]
-            order_row = next(row for row in data if "Orders" in row and "Performance" in row)
-            assert order_row[order_row.index("Orders") + 1] is None
+            order_row = next(row for row in data if "Order lines" in row and "Performance" in row)
+            assert order_row[order_row.index("Order lines") + 1] is None
             schedule.format = "pdf"
             pdf, _, mime = await artifacts.build_artifact(schedule, run)
             assert mime == "application/pdf" and pdf.startswith(b"%PDF-") and b"%%EOF" in pdf

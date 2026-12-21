@@ -19,7 +19,6 @@ from app.services.brand_analysis.deck.blocks.market import MarketShareBlock, Sea
 from app.services.brand_analysis.deck.blocks.methodology import MethodologyAppendixBlock
 from app.services.brand_analysis.deck.blocks.performance import (
     ActiveInactiveBlock,
-    CatalogHealthBlock,
     RevenueYoYBlock,
     TopPerformersBlock,
 )
@@ -46,7 +45,6 @@ def default_blocks() -> list[Block]:
         CoverBlock(),
         ExecSummaryBlock(),
         RevenueYoYBlock(),
-        CatalogHealthBlock(),
         ActiveInactiveBlock(),
         TopPerformersBlock(),
         ContentAuditBlock(),

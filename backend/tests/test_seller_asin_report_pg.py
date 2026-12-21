@@ -76,6 +76,14 @@ async def test_daily_report_replaces_estimates_and_survives_order_refresh():
             assert (page.items[0].total_units, page.items[0].estimated_units) == (43, 0)
             assert page.items[0].avg_price == Decimal("25.58")
             assert page.items[1].avg_price is None
+            assert (page.total, page.sold_asin_count) == (2, 1)
+            assert page.items[0].total_orders == 23
+            last = await get_per_product_performance(None, org, db, day, next_day, [account.id],
+                                                     1, 1, "revenue", "desc", None, None)
+            assert (last.total, last.sold_asin_count, last.items[0].asin) == (2, 1, "B0UNSOLD01")
+            zero = await get_per_product_performance(None, org, db, day, next_day, [account.id],
+                                                     0, 1, "revenue", "desc", "UNSOLD", None)
+            assert (zero.total, zero.sold_asin_count, zero.items[0].total_units) == (1, 0, 0)
             assert page.exact_seller_accounts == 1
             from app.services.export_service import ExportService
             exports = ExportService(db)

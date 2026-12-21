@@ -4,9 +4,9 @@ Il menu a sinistra è diviso in tre gruppi: **Analytics** (i numeri), **Intellig
 
 ## Analytics
 
-**Dashboard** — La fotografia d'insieme: fatturato, ordini, andamento del periodo scelto. È la schermata da aprire per capire in trenta secondi come sta andando il cliente.
+La **Dashboard** mostra il fatturato, le unità e le righe d’ordine Seller del periodo selezionato. Un ordine può avere più righe e ogni riga può comprendere più unità.
 
-**Performance** — Il dettaglio prodotto per prodotto. Risponde a: quali articoli stanno tirando, quali sono in calo, dove si concentra il fatturato.
+**Performance** mostra il contributo di ogni prodotto alle vendite. Il valore medio per riga d’ordine si ottiene dividendo il fatturato per il numero di righe. Il grafico orario conta una sola volta ciascun ordine Seller registrato ed esclude gli ordini annullati. La tabella per ASIN include anche le righe a zero e indica separatamente quanti ASIN hanno venduto almeno un’unità.
 
 **Pubblicità** — Le campagne Amazon: spesa, vendite generate, rendimento. Risponde a: quanto sto spendendo, cosa sta rendendo e cosa sta bruciando budget.
 

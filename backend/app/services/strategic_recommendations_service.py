@@ -29,7 +29,7 @@ from app.services.ai_analysis_service import build_lang_instruction
 from app.services.ads_attribution import complete_sum, console_sales
 from app.services.data_extraction import DAILY_TOTAL_ASIN, vendor_inventory_week
 from app.services.inventory_metrics import available_inventory_expr, latest_inventory_dates
-from app.services.sales_metrics import display_revenue_expr, display_units_expr, has_display_sale
+from app.services.sales_metrics import display_revenue_expr, display_units_expr, has_display_sale, total_order_items_expr
 from app.services.granularity import Granularity, resolve_granularity
 
 logger = logging.getLogger(__name__)
@@ -315,6 +315,7 @@ Return a JSON object with exactly this structure:
 
 Rules:
 - Produce 3-6 recommendations ordered by priority.
+- The sales field "orders" counts Seller order lines (righe d’ordine). Never infer distinct order counts or average basket value from it.
 - Use exactly one of the four categories above per recommendation.
 - Ground every recommendation in the numbers from the snapshot; do not invent data.
 - The snapshot already covers a window appropriate to each account's reporting cadence (`accounts[].cadence`: vendor accounts report monthly, so their data trails by weeks). NEVER infer a stock-out, dead listing, or "0 units sold" problem from an empty or low window: the snapshot's sales totals are the authoritative figures for the window shown. If `data_sufficiency.status` is "insufficient" for an account, do NOT emit any negative/alarm recommendation for it — at most note that more data is needed (confidence "low").
@@ -703,7 +704,7 @@ class StrategicRecommendationsService:
                 SalesData.account_id,
                 func.sum(display_revenue_expr()).label("revenue"),
                 func.sum(display_units_expr()).label("units"),
-                func.sum(SalesData.total_order_items).label("orders"),
+                total_order_items_expr().label("orders"),
             )
             .where(
                 SalesData.account_id.in_(account_ids),
@@ -721,7 +722,7 @@ class StrategicRecommendationsService:
             row.account_id: {
                 "revenue": float(row.revenue or 0),
                 "units": int(row.units or 0),
-                "orders": int(row.orders or 0),
+                "orders": int(row.orders) if row.orders is not None else None,
             }
             for row in sales_rows
         }

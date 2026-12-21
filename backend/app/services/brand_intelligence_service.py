@@ -446,8 +446,8 @@ def build_exec_summary(brand_label: str, diff: Dict[str, Any]) -> Dict[str, Any]
     labels = {
         "revenue": "Fatturato",
         "units": "Unità",
-        "orders": "Ordini",
-        "average_order_value": "Valore medio ordine",
+        "orders": "Righe d’ordine",
+        "average_order_value": "Valore medio per riga d’ordine",
     }
     for key, label in labels.items():
         block = kpis_diff.get(key) or {}
@@ -519,7 +519,7 @@ def build_fallback_sections(brand_label: str, diff: Dict[str, Any]) -> List[Dict
         "narrative": (
             f"Il fatturato è {_fmt_pct(rev.get('delta_percent'))} a "
             f"{_fmt_eur(rev.get('current'))}; unità {_fmt_pct(units.get('delta_percent'))} e "
-            f"valore medio ordine {_fmt_pct(aov.get('delta_percent'))}."
+            f"valore medio per riga d’ordine {_fmt_pct(aov.get('delta_percent'))}."
         ),
         "items": [
             item(
@@ -531,12 +531,12 @@ def build_fallback_sections(brand_label: str, diff: Dict[str, Any]) -> List[Dict
                 f"revenue attuale={rev.get('current')}, precedente={rev.get('previous')}",
             ),
             item(
-                "Economia dell'ordine",
-                f"Valore medio ordine {_fmt_eur(aov.get('current'))} "
+                "Valore della riga d’ordine",
+                f"Valore medio per riga d’ordine {_fmt_eur(aov.get('current'))} "
                 f"({_fmt_pct(aov.get('delta_percent'))} settimana su settimana).",
                 SOURCE_INTERNAL_SALES,
                 "high",
-                f"average_order_value attuale={aov.get('current')}, precedente={aov.get('previous')}",
+                f"Valore per riga attuale={aov.get('current')}, precedente={aov.get('previous')}",
             ),
         ],
     }
@@ -739,6 +739,8 @@ def _llm_sections(brand_label: str, diff: Dict[str, Any], api_key: str) -> Optio
 Write ALL prose (titles, narratives, item titles, details, sources) in ITALIAN. Use Italian number formatting (comma as decimal separator) and the euro sign after the amount.
 
 All numbers are already computed. Do NOT calculate, infer, invent, round or change any number.
+In kpis, "orders" means Seller order lines ("righe d’ordine") and "average_order_value" is
+revenue per line ("valore medio per riga d’ordine"). Never describe them as distinct orders or average basket value.
 Use ONLY these week-over-week deltas (JSON):
 {json.dumps(diff, ensure_ascii=False, indent=2)}
 
