@@ -197,3 +197,15 @@ def test_daily_digest_scheduler_surfaces_failed_delivery(monkeypatch, status, is
     })
     with pytest.raises(RuntimeError, match=issue):
         digests.run_daily_digest()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("permissions,issue", [(["user.credits.read"], "access_denied"), (["mail.send"], None)])
+async def test_mail_permission_even_when_sender_verified(monkeypatch, permissions, issue):
+    mock = provider(monkeypatch, {"results": []}, [{"domain": "example.test", "valid": True}], {"remain": 1})
+    mock.client.scopes = SimpleNamespace(get=Mock(return_value=SimpleNamespace(
+        status_code=200, body=json.dumps({"scopes": permissions}).encode(),
+    )))
+    check = await NotificationService("dummy").delivery_readiness("sender@example.test")
+    assert check.sender_verified and check.email_issue == issue
+    mock.send.assert_not_called()

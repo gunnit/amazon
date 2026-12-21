@@ -200,7 +200,13 @@ if __name__ == "__main__":
     for directory in OUT:
         directory.mkdir(parents=True, exist_ok=True)
         for name, body in pages.items():
-            (directory / name).write_text(body)
+            if directory.name == "it":
+                headings = {
+                    "tech-scheduler.md": "Attività pianificate", "tech-api.md": "Interfacce API",
+                    "tech-data-model.md": "Modello dati", "tech-config.md": "Configurazione",
+                }
+                body = f"# {headings[name]}\n" + body.partition("\n")[2]
+            (directory / name).write_text(body, encoding="utf-8")
     counts = {n: b.count("\n") for n, b in pages.items()}
     print("written to", ", ".join(str(d) for d in OUT))
     for name, lines in counts.items():

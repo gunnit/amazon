@@ -74,6 +74,8 @@ class SellerReturnReportDays(BaseModel):
     fba: int
     mfn: int
     both: int
+    last_fba: date | None = None
+    last_mfn: date | None = None
 
 
 class ReturnsSummary(BaseModel):
@@ -277,6 +279,7 @@ class ProductPerformance(BaseModel):
 
 class ProductSearchTerm(BaseModel):
     account_id: UUID
+    is_active: bool
     marketplace_country: str
     week_start: date
     week_end: date

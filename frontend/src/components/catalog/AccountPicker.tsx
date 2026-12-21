@@ -13,13 +13,13 @@ export function AccountPicker({ accountId, accounts, onAccountChange, t }: TabPr
     <div className="space-y-1">
       <Label>{t('catalog.products.account')}</Label>
       <Select value={accountId} onValueChange={onAccountChange}>
-        <SelectTrigger>
+        <SelectTrigger aria-label={t('catalog.products.account')}>
           <SelectValue placeholder={t('catalog.products.selectAccount')} />
         </SelectTrigger>
         <SelectContent>
           {accounts.map((acc) => (
             <SelectItem key={acc.id} value={acc.id}>
-              {acc.account_name}
+              {acc.account_name} · {acc.marketplace_country}
             </SelectItem>
           ))}
         </SelectContent>

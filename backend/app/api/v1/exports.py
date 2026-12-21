@@ -1,6 +1,6 @@
 """Export endpoints for Excel, PowerPoint, CSV, and PDF packages."""
 from typing import Annotated, Dict, List, Literal, Optional
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from uuid import UUID
 import asyncio
 import io
@@ -18,13 +18,14 @@ from app.models.forecast_export_job import ForecastExportJob
 from app.models.sales_data import SalesData
 from app.schemas.exports import ForecastExportCreate, ForecastExportJobResponse
 from app.services.data_extraction import DAILY_TOTAL_ASIN
-from app.services.ads_attribution import console_sales
+from app.services.ads_attribution import console_orders, console_sales, console_units
 from app.services.export_service import ExportService, TRANSLATIONS
 from app.services.forecast_export_service import (
     ForecastExportService,
     build_forecast_excel_filename,
     build_forecast_workbook_bytes,
     process_forecast_export_job,
+    remaining_forecast,
 )
 from app.services.job_dispatch import dispatch_job
 from app.models.advertising import AdvertisingCampaign, AdvertisingMetrics
@@ -85,39 +86,17 @@ async def _latest_forecasts(db, account_ids: List[UUID]) -> List[Forecast]:
     return list(latest.values())
 
 
-def _prediction_end_date(predictions: list) -> Optional[date]:
-    """Last date covered by a stored prediction series, if the series carries one."""
-    dates = []
-    for point in predictions:
-        raw = point.get("date") if isinstance(point, dict) else None
-        if isinstance(raw, str):
-            try:
-                dates.append(date.fromisoformat(raw[:10]))
-            except ValueError:
-                continue
-        elif isinstance(raw, date):
-            dates.append(raw)
-    return max(dates) if dates else None
-
-
 def _forecast_summary_lines(forecasts: List[Forecast], L, money, format_int) -> List[str]:
-    """Summarize stored forecast predictions into one bullet per account.
-
-    Forecasts whose window already ended are dropped — a deck must not label a
-    past window as "the next 90 days".
-    """
-    today = date.today()
+    """Only summarize the remaining dates, never elapsed days in saved forecasts."""
+    today = datetime.now(timezone.utc).date()
     lines: List[str] = []
     for fc in forecasts:
-        predictions = fc.predictions or []
-        values = [float(p.get("value") or 0) for p in predictions if isinstance(p, dict)]
-        if not values:
+        _, points, monthly = remaining_forecast(fc, today)
+        if not points:
             continue
-        last_date = _prediction_end_date(predictions)
-        if last_date and last_date < today:
-            continue
-        total = sum(values)
-        horizon = fc.forecast_horizon_days or len(values)
+        total = sum(float(point["value"]) for point in points)
+        size = 7 if monthly else 10
+        horizon = f"{str(points[0]['date'])[:size]} – {str(points[-1]['date'])[:size]}"
         ftype = (fc.forecast_type or "sales").lower()
         total_label = money(total) if ftype in ("sales", "revenue") else format_int(total)
         scope_en = f"ASIN {fc.asin}" if fc.asin else "account"
@@ -125,9 +104,9 @@ def _forecast_summary_lines(forecasts: List[Forecast], L, money, format_int) -> 
         generated = fc.generated_at.date().isoformat() if fc.generated_at else "—"
         lines.append(
             L(
-                f"{horizon}-day {ftype} forecast ({scope_en}): {total_label} total "
+                f"{ftype} forecast {horizon} ({scope_en}): {total_label} total "
                 f"({fc.model_used or 'model'}, generated {generated}).",
-                f"Previsione {ftype} a {horizon} giorni ({scope_it}): {total_label} totale "
+                f"Previsione {ftype} {horizon} ({scope_it}): {total_label} totale "
                 f"({fc.model_used or 'modello'}, generata il {generated}).",
             )
         )
@@ -684,7 +663,9 @@ async def export_to_excel(
         )
         ads_query = (
             select(AdvertisingMetrics, AdvertisingCampaign.campaign_name, AmazonAccount.marketplace_country,
-                   console_sales(AdvertisingMetrics).label("native_sales"))
+                   console_sales(AdvertisingMetrics).label("native_sales"),
+                   console_orders(AdvertisingMetrics).label("native_orders"),
+                   console_units(AdvertisingMetrics).label("native_units"))
             .join(AdvertisingCampaign, AdvertisingCampaign.id == AdvertisingMetrics.campaign_id)
             .join(AmazonAccount, AmazonAccount.id == AdvertisingCampaign.account_id)
             .where(
@@ -695,7 +676,7 @@ async def export_to_excel(
             .order_by(AdvertisingMetrics.date.desc())
         )
         result = await db.execute(ads_query)
-        for metric, campaign_name, country, native_sales in result.all():
+        for metric, campaign_name, country, native_sales, native_orders, native_units in result.all():
             ads_rows.append({
                 "date": metric.date.isoformat(),
                 "campaign": campaign_name or "",
@@ -704,6 +685,8 @@ async def export_to_excel(
                 "clicks": metric.clicks,
                 "cost": float(metric.cost),
                 "sales": float(native_sales) if native_sales is not None else None,
+                "attributed_orders": native_orders,
+                "attributed_units": native_units,
                 "roas": float(native_sales / metric.cost) if metric.cost and native_sales is not None else None,
                 "acos": float(metric.cost * 100 / native_sales) if native_sales else None,
             })
@@ -726,6 +709,9 @@ async def export_to_excel(
     if include_advertising:
         summary_rows.append({"metric": "Ad Impressions", "current_value": sum(r["impressions"] or 0 for r in ads_rows)})
         summary_rows.append({"metric": "Ad Clicks", "current_value": sum(r["clicks"] or 0 for r in ads_rows)})
+        for label, key in [("Attributed Orders", "attributed_orders"), ("Attributed Units", "attributed_units")]:
+            values = [r[key] for r in ads_rows]
+            summary_rows.append({"metric": label, "current_value": sum(values) if values and None not in values else None})
         for ad_currency in sorted({r["currency"] for r in ads_rows}):
             currency_rows = [r for r in ads_rows if r["currency"] == ad_currency]
             for label, key in [("Ad Spend", "cost"), ("Ad Sales", "sales")]:
@@ -766,8 +752,8 @@ async def export_to_excel(
         renderer.write_data_sheet(
             ws_ads,
             ads_rows,
-            ["date", "campaign", "currency", "impressions", "clicks", "cost", "sales", "roas", "acos"],
-            ["Date", "Campaign", "Currency", "Impressions", "Clicks", "Cost", "Sales", "ROAS", "ACoS"],
+            ["date", "campaign", "currency", "impressions", "clicks", "cost", "sales", "roas", "acos", "attributed_orders", "attributed_units"],
+            ["Date", "Campaign", "Currency", "Impressions", "Clicks", "Cost", "Sales", "ROAS", "ACoS", "Attributed Orders", "Attributed Units"],
         )
 
     output = io.BytesIO()
@@ -1228,11 +1214,12 @@ async def export_forecast_csv(
             "EUR",
         ])
 
-    for p in (forecast.predictions or []):
+    points, remaining, _ = remaining_forecast(forecast, datetime.now(timezone.utc).date())
+    for i, p in enumerate(points):
         pred_date = p["date"]
         value = p["value"]
         writer.writerow([
-            "forecast",
+            "forecast" if i >= len(points) - len(remaining) else "elapsed_forecast",
             pred_date if isinstance(pred_date, str) else pred_date.isoformat(),
             round(value, 2),
             round(p.get("lower", value * 0.8), 2),

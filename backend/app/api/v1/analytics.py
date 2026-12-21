@@ -1029,6 +1029,23 @@ async def get_returns_analysis(
         )
     ).all()
 
+    def reason_label(reason):
+        # Keep the original label visible for comparison with the source report.
+        if language != "it" or not reason:
+            return reason
+        code = reason.lower().replace("_", " ").replace("-", " ").removeprefix("cr ")
+        label = {
+            "damaged by carrier": "Danneggiato durante il trasporto",
+            "defective": "Prodotto difettoso",
+            "not as described": "Non conforme alla descrizione",
+            "wrong item": "Articolo errato",
+            "unwanted item": "Articolo non desiderato",
+            "ordered wrong item": "Articolo ordinato per errore",
+            "damaged by fc": "Danneggiato nel centro logistico",
+            "missing parts": "Parti mancanti",
+        }.get(code)
+        return f"{label} ({reason})" if label else reason
+
     recorded_returns = sum(int(row.quantity or 0) for row in reason_rows)
     unique_asins = len(returns_asin_rows)
     return_rate_over_time = [
@@ -1092,7 +1109,7 @@ async def get_returns_analysis(
         for asin_value, (primary_reason, disposition) in detail_map.items():
             metric = asin_metrics_by_asin.get(asin_value)
             if metric:
-                metric.primary_reason = primary_reason
+                metric.primary_reason = reason_label(primary_reason)
                 metric.disposition = disposition
 
     summary = ReturnsSummary(
@@ -1105,12 +1122,12 @@ async def get_returns_analysis(
         denominator_sources=metrics.denominator_sources,
         return_rate=metrics.return_rate,
         return_rate_available=metrics.return_rate is not None,
-        top_reason=reason_rows[0].reason if reason_rows else None,
+        top_reason=reason_label(reason_rows[0].reason) if reason_rows else None,
         unique_asins=unique_asins,
     )
     reason_breakdown = [
         ReturnReasonBreakdown(
-            reason=row.reason,
+            reason=reason_label(row.reason),
             quantity=int(row.quantity or 0),
             share_percent=(
                 float(
@@ -1176,6 +1193,7 @@ async def get_search_terms(
     account_ids: Optional[List[UUID]] = Query(default=None),
     asin: Optional[str] = Query(default=None, max_length=20),
     q: Optional[str] = Query(default=None, max_length=500),
+    include_inactive: bool = True,
     offset: int = Query(default=0, ge=0),
     limit: int = Query(default=50, ge=1, le=100),
 ):
@@ -1189,7 +1207,7 @@ async def get_search_terms(
     await _validate_account_ids(db, organization.id, account_ids)
     return await product_search_terms(
         db, _accounts_query(organization.id, account_ids), start_date, end_date,
-        _normalize_optional_asin(asin), q, offset, limit,
+        _normalize_optional_asin(asin), q, offset, limit, include_inactive=include_inactive,
     )
 
 

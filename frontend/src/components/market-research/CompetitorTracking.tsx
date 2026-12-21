@@ -149,6 +149,8 @@ export default function CompetitorTracking({ selectedAccount, products }: Compet
   const [historyCompetitorId, setHistoryCompetitorId] = useState<string | null>(null)
   const [comparisonAsin, setComparisonAsin] = useState('')
 
+  const [brandFilter, setBrandFilter] = useState('')
+  const [categoryFilter, setCategoryFilter] = useState('')
   const [peerIds, setPeerIds] = useState<string[] | null>(null)
   const demo = selectedAccount === DEMO_ID
   const { data: tracked, isLoading } = useQuery<TrackedCompetitor[]>({
@@ -232,12 +234,18 @@ export default function CompetitorTracking({ selectedAccount, products }: Compet
 
   const comparisonProduct = products?.find((p) => p.asin === comparisonAsin)
   const available = competitors.filter(row => row.asin !== comparisonAsin)
-  const selectedIds = peerIds ?? (comparisonProduct ? suggestPeers(comparisonProduct, available) : [])
+  const suggested = comparisonProduct ? suggestPeers(comparisonProduct, available) : []
+  const selectedIds = peerIds ?? suggested
+  // The watchlist does not store a category. Expose title matching explicitly.
+  const visiblePeers = available.filter(row =>
+    (row.brand ?? '').toLowerCase().includes(brandFilter.trim().toLowerCase()) &&
+    (row.title ?? '').toLowerCase().includes(categoryFilter.trim().toLowerCase())
+  ).sort((a, b) => Number(suggested.includes(b.id)) - Number(suggested.includes(a.id)))
   const peers = available.filter(row => selectedIds.includes(row.id))
   const hasCompetitors = competitors.length > 0
 
   return (
-    <div className="space-y-4">
+    <div className="min-w-0 max-w-full space-y-4">
       <Card>
         <CardHeader>
           <CardTitle className="flex items-center gap-2">
@@ -321,7 +329,7 @@ export default function CompetitorTracking({ selectedAccount, products }: Compet
               </p>
             </div>
           ) : (
-            <div className="overflow-x-auto rounded-lg border">
+            <div className="max-w-full overflow-x-auto rounded-lg border">
               <table className="w-full text-sm">
                 <thead>
                   <tr className="border-b bg-muted/50">
@@ -393,6 +401,7 @@ export default function CompetitorTracking({ selectedAccount, products }: Compet
                           variant="ghost"
                           size="icon"
                           className="h-8 w-8 text-destructive"
+                          aria-label={(it ? 'Rimuovi ' : 'Remove ') + competitor.asin}
                           onClick={() => {
                             if (confirm(t('competitorTracking.removeConfirm'))) {
                               removeMutation.mutate(competitor.id)
@@ -450,17 +459,20 @@ export default function CompetitorTracking({ selectedAccount, products }: Compet
                 value={comparisonAsin}
                 onValueChange={asin => {
                   setComparisonAsin(asin)
+                  setBrandFilter('')
+                  setCategoryFilter('')
                   setPeerIds(null)
                 }}
                 disabled={!selectedAccount || !products?.length}
               >
-                <SelectTrigger className="w-full max-w-[400px]">
+                <SelectTrigger aria-label={t('competitorTracking.selectYourProduct')} className="w-full max-w-[400px]">
                   <SelectValue placeholder={t('competitorTracking.selectYourProduct')} />
                 </SelectTrigger>
-                <SelectContent>
+                <SelectContent className="max-w-[calc(100vw-2rem)]">
                   {products?.map((product) => (
                     <SelectItem key={product.asin} value={product.asin}>
                       <span className="font-mono text-xs mr-2">{product.asin}</span>
+                      {product.is_active === false && <span>({t('catalog.products.inactive')}) </span>}
                       <span className="truncate">
                         {product.title
                           ? product.title.length > 50
@@ -475,18 +487,34 @@ export default function CompetitorTracking({ selectedAccount, products }: Compet
             </div>
 
             {comparisonProduct && available.length > 0 && (
-              <fieldset className="space-y-2 rounded-lg border p-3">
+              <fieldset className="min-w-0 max-w-full space-y-2 rounded-lg border p-3">
                 <legend className="px-1 text-sm font-medium">{it ? 'Prodotti da confrontare' : 'Products to compare'}</legend>
                 <p className="text-xs text-muted-foreground">{it
                   ? 'Controlla i suggerimenti basati sul titolo e sulla categoria. Le modifiche valgono solo per questo confronto.'
                   : 'Check suggestions based on title and category. Changes apply only to this comparison.'}</p>
-                {available.map(row => (
-                  <label key={row.id} className="flex items-center gap-2 text-sm">
+                <div className="grid min-w-0 gap-3 sm:grid-cols-2">
+                  <label className="min-w-0 text-sm">{it ? 'Marca' : 'Brand'}
+                    <Input type="search" value={brandFilter} onChange={e => setBrandFilter(e.target.value)} />
+                  </label>
+                  <label className="min-w-0 text-sm">{it ? 'Categoria o parola nel titolo' : 'Category or word in title'}
+                    <Input type="search" value={categoryFilter} onChange={e => setCategoryFilter(e.target.value)} />
+                  </label>
+                </div>
+                <p className="text-xs text-muted-foreground" role="status">
+                  {it ? 'Visibili' : 'Visible'} {visiblePeers.length} / {available.length} · {it ? 'Selezionati' : 'Selected'} {peers.length}
+                  {(categoryFilter || brandFilter) && <button type="button" className="ml-2 underline"
+                    onClick={() => { setBrandFilter(''); setCategoryFilter('') }}>{t('common.clear')}</button>}
+                </p>
+                {visiblePeers.map(row => (
+                  <label key={row.id} className="flex min-w-0 items-start gap-2 text-sm">
                     <input type="checkbox" className="accent-primary" checked={selectedIds.includes(row.id)}
                       onChange={event => setPeerIds(event.target.checked
                         ? [...selectedIds, row.id] : selectedIds.filter(id => id !== row.id))} />
                     <span className="font-mono text-xs">{row.asin}</span>
-                    <span className="truncate" title={row.title || ''}>{row.title || row.brand}</span>
+                    <span className="min-w-0 [overflow-wrap:anywhere]">
+                      {row.title || row.brand}
+                      {suggested.includes(row.id) && <span className="ml-2 text-xs text-muted-foreground">{it ? 'Suggerito' : 'Suggested'}</span>}
+                    </span>
                   </label>
                 ))}
               </fieldset>

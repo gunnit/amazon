@@ -1,4 +1,4 @@
-# Architecture decisions
+# Architettura
 
 The other `tech-*` pages are generated from the source by `backend/scripts/gen_tech_docs.py` and describe *what* the system does. This page is hand-written and covers *why*, because the reasons live in commit messages and incidents, not in the code.
 

@@ -110,3 +110,51 @@ test('Ads requires an explicit advertiser and preserves only a compatible saved 
   await expect(save).toBeDisabled()
   await expect(select).toHaveText('Seleziona un profilo pubblicitario')
 })
+
+test('latest Ads evidence, help landing page, theme and provider recheck', async ({ page }) => {
+  const errors: string[] = []
+  let checks = 0
+  page.on('pageerror', error => errors.push(error.message))
+  await page.addInitScript(() => localStorage.setItem('access_token', 'local-test-token'))
+  await page.route('**/api/v1/**', async route => {
+    const path = new URL(route.request().url()).pathname
+    if (path.endsWith('/email-status')) checks++
+    const responses: Record<string, unknown> = {
+      '/api/v1/auth/me': { id: 'qa', email: 'qa@example.test', full_name: 'QA', is_active: true },
+      '/api/v1/auth/organization': { id: 'qa', name: 'Demo', my_role: 'admin', timezone: 'Europe/Rome' },
+      '/api/v1/accounts/summary': { total_accounts: 1, error_accounts: 0 },
+      '/api/v1/accounts': [{
+        id: 'qa1', account_name: 'Seller Demo', marketplace_country: 'IT', account_type: 'seller',
+        is_active: true, has_refresh_token: true, has_advertising_refresh_token: true,
+        advertising_profile_id: 'test', ads_connection_state: 'ok', sync_status: 'success',
+        ads_refresh: {
+          window_end: '2026-12-21', completed: 6, pending: 1, expected: 7, missing: [],
+          latest_common_end: '2026-12-20', completed_at: '2026-12-21T02:40:00Z',
+        },
+      }],
+      '/api/v1/auth/me/email-status': { status: 'error', email_issue: 'access_denied' },
+    }
+    await route.fulfill({ json: responses[path] ?? [] })
+  })
+  await page.goto('/accounts')
+  await expect(page.getByText('Import con avvisi', { exact: true }).first().locator('..')).toContainText('1')
+  await page.getByRole('button', { name: 'Vedi dettagli' }).first().click()
+  await expect(page.getByText(/6\/7 report acquisiti/)).toBeVisible()
+  await expect(page.getByText(/1 in attesa di recupero automatico/)).toBeVisible()
+  await page.goto('/docs')
+  await expect(page.getByRole('heading', { name: 'Guida alle sezioni' })).toBeVisible()
+  const toggle = page.getByRole('button', { name: 'Modalità scura' })
+  await toggle.click()
+  await expect(toggle).toHaveAttribute('aria-pressed', 'true')
+  await expect(page.locator('html')).toHaveClass(/dark/)
+  await toggle.click()
+  await expect(toggle).toHaveAttribute('aria-pressed', 'false')
+  await page.goto('/settings?tab=notifications')
+  await expect(page.getByText(/SendGrid ha negato/)).toBeVisible()
+  const before = checks
+  await page.getByRole('button', { name: 'Ricontrolla il servizio email' }).click()
+  await expect.poll(() => checks).toBeGreaterThan(before)
+  await page.goto('/settings?tab=data')
+  await expect(page.getByText(/365 giorni UTC/)).toBeVisible()
+  expect(errors).toEqual([])
+})

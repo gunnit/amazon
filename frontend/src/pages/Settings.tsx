@@ -84,7 +84,7 @@ export default function Settings() {
     queryFn: () => authApi.getNotificationPreferences(),
   })
 
-  const { data: emailStatus, isError: emailStatusError, refetch: retryEmailStatus } = useQuery({
+  const { data: emailStatus, isError: emailStatusError, refetch: retryEmailStatus, isFetching: checkingEmail } = useQuery({
     queryKey: ['email-status'],
     queryFn: () => authApi.getEmailStatus(),
     enabled: activeTab === 'notifications',
@@ -254,19 +254,21 @@ export default function Settings() {
     }
   }
 
+  const exportEnd = new Date().toISOString().slice(0, 10)
+  const exportStart = new Date(Date.parse(exportEnd) - 364 * 86400000).toISOString().slice(0, 10)
   const handleExportData = async () => {
     setIsSaving(true)
     try {
       const blob = await exportsApi.exportExcelBundle({
         report_types: ['sales', 'advertising'],
-        start_date: new Date(Date.now() - 365 * 24 * 60 * 60 * 1000).toISOString().split('T')[0],
-        end_date: new Date().toISOString().split('T')[0],
+        start_date: exportStart,
+        end_date: exportEnd,
         language,
       })
       const url = window.URL.createObjectURL(blob)
       const a = document.createElement('a')
       a.href = url
-      a.download = 'inthezon_full_export.xlsx'
+      a.download = ['inthezon_sales_ads', exportStart, exportEnd].join('_') + '.xlsx'
       a.click()
       window.URL.revokeObjectURL(url)
       toast({ title: t('settings.exportDownloaded') })
@@ -697,6 +699,13 @@ export default function Settings() {
                 {emailNotes.map(note => (
                   <p key={note} className="mt-0.5 text-xs leading-5 text-muted-foreground">{note}</p>
                 ))}
+                {!verified && <p className="mt-1 text-xs">{language === 'it'
+                  ? 'Controlla gli avvisi in piattaforma e scarica i report da Performance. Il salvataggio delle preferenze non verifica la consegna.'
+                  : 'Check alerts in the app and download reports from Performance. Saved preferences cannot confirm delivery.'}</p>}
+                <Button type="button" variant="outline" size="sm" className="mt-2" disabled={checkingEmail}
+                  onClick={() => { void retryEmailStatus(); void queryClient.invalidateQueries({ queryKey: ['reports-email-status'] }) }}>
+                  {language === 'it' ? 'Ricontrolla il servizio email' : 'Recheck email service'}
+                </Button>
               </div>
             )}
             <div>
@@ -792,7 +801,7 @@ export default function Settings() {
             <div className="border-t border-foreground/10 pt-5">
               <p className="text-sm font-medium">{t('settings.exportAll')}</p>
               <p className="mt-0.5 text-xs leading-5 text-muted-foreground">
-                {t('settings.exportAllDesc')}
+                {t('settings.exportAllDesc', { start: exportStart, end: exportEnd })}
               </p>
               <Button
                 variant="outline"

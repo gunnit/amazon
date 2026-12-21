@@ -166,14 +166,23 @@ class NotificationService:
                 from sendgrid import SendGridAPIClient
 
                 client = SendGridAPIClient(self.sendgrid_api_key).client
-                identity, domain, balance = await asyncio.gather(*(
-                    asyncio.to_thread(self._read_provider, endpoint)
-                    for endpoint in (client.verified_senders, client.whitelabel.domains, client.user.credits)
+                # Check the key's mail permission separately. Restricted keys may
+                # legitimately lack access to account or sender administration.
+                endpoints = [client.verified_senders, client.whitelabel.domains, client.user.credits]
+                scopes = getattr(client, "scopes", None)
+                if scopes is not None:
+                    endpoints.append(scopes)
+                identity, domain, balance, *extra = await asyncio.gather(*(
+                    asyncio.to_thread(self._read_provider, endpoint) for endpoint in endpoints
                 ))
+                scope_data = extra[0][0] if extra else None
+                grants = scope_data.get("scopes") if isinstance(scope_data, dict) else None
                 verified = self._verified_identity(from_email or "", identity[0], domain[0])
                 if self._no_send_credits(balance[0]):
                     issue = "credits_exhausted"
-                elif all(probe[1] for probe in (identity, domain, balance)):
+                elif isinstance(grants, list) and "mail.send" not in grants:
+                    issue = "access_denied"
+                elif not isinstance(grants, list) and all(probe[1] for probe in (identity, domain, balance)):
                     issue = "access_denied"
                 elif verified is False:
                     issue = "sender_unverified"

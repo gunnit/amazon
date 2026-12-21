@@ -21,7 +21,7 @@ from app.services.seller_product_reports import current_seller_day
 class ReturnPeriodMetrics:
     total_returns: int | None = None
     coverage: str = "none"
-    seller_report_days: dict[str, int] | None = None
+    seller_report_days: dict[str, int | date | None] | None = None
     missing_marketplaces: list[str] = field(default_factory=list)
     sources: list[str] = field(default_factory=list)
     total_units: int | None = None
@@ -160,13 +160,16 @@ async def return_period_metrics(db, account_ids, start_date, end_date, *, asin=N
         # Count a calendar day only once, and only when all selected Sellers have that report.
         def verified_days(pairs):
             counts = Counter(day for _, day in pairs)
-            return sum(count == len(seller_ids) for count in counts.values())
+            return [day for day, count in counts.items() if count == len(seller_ids)]
 
+        fba, mfn = verified_days(channels["fba"]), verified_days(channels["mfn"])
         result.seller_report_days = {
             "expected": (end_date - start_date).days + 1,
-            "fba": verified_days(channels["fba"]),
-            "mfn": verified_days(channels["mfn"]),
-            "both": verified_days(seller_days),
+            "fba": len(fba),
+            "mfn": len(mfn),
+            "both": len(verified_days(seller_days)),
+            "last_fba": max(fba, default=None),
+            "last_mfn": max(mfn, default=None),
         }
     for key in seller_days:
         source_sets[key].add("seller_returns")

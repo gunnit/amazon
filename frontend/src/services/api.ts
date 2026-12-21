@@ -23,7 +23,7 @@ import type {
   BrandAnalysisJob, BrandAnalysisListItem, BrandPulseResponse,
   BrandIntelligenceReport, BrandIntelligenceReportListItem,
   BrandIntelligenceGenerateResponse, BrandIntelligenceSchedule,
-  AlertRule, AlertBulkMutationResponse, AlertListResponse, AlertMutationResponse, AlertStatus, AlertSummary, AlertType,
+  AlertRule, AlertBulkMutationResponse, AlertListResponse, AlertMutationResponse, AlertStatus, AlertSummary, AlertType, AlertScope,
 } from '@/types'
 import { createTokenRefresher } from './tokenRefresh'
 import type { EmailIssue } from '@/lib/emailStatus'
@@ -1743,8 +1743,8 @@ export const brandIntelligenceApi = {
 }
 
 export const alertsApi = {
-  getSummary: async (): Promise<AlertSummary> => {
-    const response = await api.get('/alerts/summary')
+  getSummary: async (params: AlertScope = {}): Promise<AlertSummary> => {
+    const response = await api.get('/alerts/summary', { params })
     return response.data
   },
 
@@ -1781,6 +1781,7 @@ export const alertsApi = {
     status?: AlertStatus
     type?: AlertType
     account_id?: string
+    account_ids?: string[]
     asin?: string
     limit?: number
     offset?: number
@@ -1810,8 +1811,10 @@ export const alertsApi = {
     return alertsApi.updateAlertReadState(id, true)
   },
 
-  markAllAsRead: async (): Promise<AlertBulkMutationResponse> => {
-    const response = await api.patch('/alerts', { read: true, scope: 'all' })
+  markAllAsRead: async (params: AlertScope = {}): Promise<AlertBulkMutationResponse> => {
+    const response = await api.patch('/alerts', {
+      read: true, scope: Object.values(params).some(Boolean) ? 'filtered' : 'all', ...params,
+    })
     return response.data
   },
 

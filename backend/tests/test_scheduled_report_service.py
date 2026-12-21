@@ -1,12 +1,31 @@
 from datetime import datetime, date, timezone
 
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import pytest
 
 from app.services import scheduled_report_service as srs
 from app.services.scheduled_report_utils import compute_next_run_at, resolve_report_period
+
+
+@pytest.mark.asyncio
+async def test_saving_report_timezones_keeps_organization_settings():
+    org = SimpleNamespace(id=uuid4(), settings={"timezone": "UTC", "other": "unchanged"})
+    db = SimpleNamespace(add=Mock(), flush=AsyncMock(), refresh=AsyncMock())
+    service = srs.ScheduledReportService(db)
+    schedule = await service.create_schedule(org, uuid4(), srs.ScheduledReportCreate(
+        name="Test", frequency="weekly", format="excel", report_types=["sales"],
+        recipients=["qa@example.com"], timezone="Europe/Rome",
+        schedule_config={"weekday": 1, "hour": 9, "minute": 15},
+    ))
+    assert schedule.timezone == "Europe/Rome"
+    assert org.settings == {"timezone": "UTC", "other": "unchanged"}
+
+    await service.update_schedule(schedule, org, srs.ScheduledReportUpdate(timezone="America/New_York"))
+    assert schedule.timezone == "America/New_York"
+    assert org.settings == {"timezone": "UTC", "other": "unchanged"}
 
 
 def test_compute_next_run_at_for_weekly_uses_timezone():

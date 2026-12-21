@@ -418,6 +418,7 @@ async def test_v1_campaign_reports_and_sheets_keep_native_windows_and_unavailabl
             output = await read(accounts, day, day)
             assert {r["campaign_id"]: r["attributed_sales"] for r in output} == native
             assert {r["campaign_id"]: r["attributed_units"] for r in output} == native
+            assert {r["campaign_id"]: r["attributed_orders"] for r in output} == native
         summary = await export._advertising_summary(accounts, day, day)
         assert summary["attributed_sales"] is summary["attributed_units"] is summary["roas"] is None
         totals = await AnalyticsService(db).compute_advertising_metrics(accounts, day, day)
@@ -527,3 +528,43 @@ async def test_campaign_search_terms_recheck_account_ownership_and_support_befor
         account.is_active = False
         session.flush()
         assert await terms.campaign_search_terms(db, org, account.id, "sp", day, day, False) is None
+
+
+@pytest.mark.asyncio
+async def test_ad_export_counts_and_orders_are_distinct_in_both_formats():
+    import csv
+    import io
+    from zipfile import ZipFile
+    from openpyxl import load_workbook
+    from app.services.export_service import ExportService
+
+    day, org = date(2026, 10, 1), uuid4()
+    with Session(campaign_engine()) as session:
+        db = SimpleNamespace(execute=AsyncMock(side_effect=session.execute))
+        account = AmazonAccount(organization_id=org, account_name="QA", account_type=AccountType.SELLER,
+                                marketplace_id="IT", marketplace_country="IT")
+        session.add(account)
+        session.flush()
+        for i, (state, cost) in enumerate([("ENABLED", 5), ("paused", 3), ("paused", 0)], 1):
+            campaign = AdvertisingCampaign(account_id=account.id, campaign_id=str(i), campaign_type="SP",
+                                           campaign_name=f"Campaign {i}", state=state)
+            session.add(campaign)
+            session.flush()
+            session.add(AdvertisingMetrics(id=i, campaign_id=campaign.id, date=day, clicks=1, cost=cost,
+                                           attributed_units_ordered_7d=3, attributed_orders=2))
+        session.flush()
+        service = ExportService(db)
+        workbook, _ = await service.generate_excel_bundle(org, ["advertising"], day, day, include_comparison=False)
+        book = load_workbook(io.BytesIO(workbook))
+        summary = {r[1]: r[2] for r in book.worksheets[1].values}
+        assert summary["Campaigns in report"] == 3
+        assert summary["Currently enabled campaigns"] == 1
+        assert summary["Campaigns with spend in period"] == 2
+        assert summary["Attributed Orders"] == 6
+        assert summary["Attributed Units"] == 9
+        zipped, _ = await service.generate_csv_package(org, "advertising", day, day, include_comparison=False)
+        with ZipFile(io.BytesIO(zipped)) as archive:
+            for name in ("01_campaign_performance.csv", "02_campaign_rollup.csv"):
+                rows = list(csv.DictReader(io.StringIO(archive.read(name).decode("utf-8-sig"))))
+                assert {r["Attributed Orders"] for r in rows} == {"2"}
+                assert {r["Attributed Units"] for r in rows} == {"3"}

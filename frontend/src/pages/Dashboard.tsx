@@ -1,3 +1,4 @@
+import { AdsRefresh } from '@/components/AdsRefresh'
 import { useEffect, useRef } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { Link, useSearchParams } from 'react-router-dom'
@@ -364,6 +365,13 @@ export default function Dashboard() {
   } = filterState
   const dateRange = getFilterDateRange({ datePreset, customStartDate, customEndDate })
   const comparisonPeriods = getComparisonPeriods(filterState)
+  // KPI deltas use the immediately preceding equal-length range, even in calendar MoM mode.
+  const firstDay = Date.parse(dateRange.start + 'T00:00:00Z')
+  const lastDay = Date.parse(dateRange.end + 'T00:00:00Z')
+  const previousDay = (stamp: number) => Number.isFinite(stamp)
+    ? formatLocalizedDate(new Date(stamp - 86400000).toISOString().slice(0, 10), language)
+    : '—'
+  const kpiBaseline = previousDay(firstDay - (lastDay - firstDay)) + ' – ' + previousDay(firstDay)
 
   const handleReset = () => {
     resetDashboard()
@@ -856,6 +864,8 @@ export default function Dashboard() {
         </div>
       )}
 
+      {!productFiltered && <AdsRefresh accounts={inScopeAccounts} />}
+
       {/* Vendor settlement-lag note */}
       {vendorSelected && (
         <div className="flex items-start gap-3 rounded-lg border border-border/60 bg-muted/30 px-4 py-3 text-sm">
@@ -930,6 +940,10 @@ export default function Dashboard() {
           </div>
         </div>
       )}
+      <p className="text-sm text-muted-foreground">
+        {language === 'it' ? 'Variazioni degli indicatori rispetto al periodo di pari durata' : 'KPI changes against the previous equal-length period'} · <strong>{kpiBaseline}</strong>.
+        {' '}{language === 'it' ? 'Il selettore di confronto si applica alla tabella Confronto periodi.' : 'The comparison selector applies to the period comparison table.'}
+      </p>
       <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-4">
         <KPICard
           title={t('dashboard.totalRevenue')}

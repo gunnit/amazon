@@ -112,6 +112,7 @@ export function NotificationBell() {
     onSettled: () => {
       queryClient.invalidateQueries({ queryKey: ['recent-alerts'] })
       queryClient.invalidateQueries({ queryKey: ['alert-history'] })
+      queryClient.invalidateQueries({ queryKey: ['alerts-summary'] })
     },
   })
 
@@ -135,6 +136,7 @@ export function NotificationBell() {
     onSettled: () => {
       queryClient.invalidateQueries({ queryKey: ['recent-alerts'] })
       queryClient.invalidateQueries({ queryKey: ['alert-history'] })
+      queryClient.invalidateQueries({ queryKey: ['alerts-summary'] })
     },
   })
 

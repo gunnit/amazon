@@ -131,6 +131,29 @@ def test_notification_alert_types_map_to_contract():
     assert svc.BRAND_ANALYSIS_FAILED_ALERT_TYPE == "brand_analysis_failed"
 
 
+def test_terminal_alerts_distinguish_attempts_for_the_same_brand(monkeypatch):
+    from unittest.mock import AsyncMock, MagicMock
+
+    rule = SimpleNamespace(id=uuid4())
+    monkeypatch.setattr(svc, "_ensure_brand_analysis_alert_rule", AsyncMock(return_value=rule))
+    session = MagicMock()
+    session.execute = AsyncMock(return_value=MagicMock())
+    session.execute.return_value.scalars.return_value.first.return_value = None
+    session.commit = AsyncMock()
+    factory = MagicMock()
+    factory.return_value.__aenter__.return_value = session
+    emit = svc._emit_terminal_notification_factory(factory)
+    organization_id = uuid4()
+    jobs = [uuid4(), uuid4(), uuid4()]
+    for job_id, status in zip(jobs, ["failed", "failed", "completed"]):
+        _run(emit(organization_id=organization_id, job_id=job_id, account_id=None,
+                  brand_name="Acme", status=status, language="it"))
+    saved = [call.args[0] for call in session.add.call_args_list]
+    assert len({row.dedup_key for row in saved}) == len(jobs)
+    assert [row.details["brand_analysis_job_id"] for row in saved] == [str(job) for job in jobs]
+    assert all(str(job)[:8] in row.message for job, row in zip(jobs, saved))
+
+
 def test_recovery_marks_old_pending_job_without_heartbeat_as_stuck():
     cutoff = datetime(2026, 6, 21, 10, 0, 0)
     job = _job(

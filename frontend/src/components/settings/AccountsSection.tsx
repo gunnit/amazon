@@ -1,3 +1,4 @@
+import { AdsRefresh, hasImportWarning } from '@/components/AdsRefresh'
 import { QueryError } from '@/components/QueryError'
 import { useEffect, useMemo, useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
@@ -74,7 +75,7 @@ import type {
 } from '@/types'
 
 type ConnectionMode = 'manual' | 'ads'
-type StatusFilter = 'all' | 'connected' | 'partial' | 'missing' | 'error'
+type StatusFilter = 'all' | 'connected' | 'partial' | 'missing' | 'error' | 'warning'
 
 type AccountPayload = {
   account_name: string
@@ -801,6 +802,7 @@ export function AccountsSection({ embedded = false }: { embedded?: boolean }) {
   const filteredAccounts = useMemo(() => accounts.filter((account) => {
     if (marketplaceFilter !== 'all' && account.marketplace_country !== marketplaceFilter) return false
     if (typeFilter !== 'all' && account.account_type !== typeFilter) return false
+    if (statusFilter === 'warning') return hasImportWarning(account)
     if (statusFilter !== 'all' && connectionState(account) !== statusFilter) return false
     return true
   }), [accounts, marketplaceFilter, statusFilter, typeFilter])
@@ -895,11 +897,12 @@ export function AccountsSection({ embedded = false }: { embedded?: boolean }) {
       )}
 
       {summaryError && <QueryError message={t('accounts.summaryError')} retry={retrySummary} />}
-      <div className="grid gap-3 md:grid-cols-4">
+      <div className="grid grid-cols-2 gap-3 md:grid-cols-5">
         <Card><CardContent className="pt-5"><div className="text-2xl font-bold">{summary?.total_accounts ?? accounts.length}</div><p className="text-sm text-muted-foreground">{t('accounts.totalAccounts')}</p></CardContent></Card>
         <Card><CardContent className="pt-5"><div className="text-2xl font-bold text-emerald-600">{fullConnectionCount}</div><p className="text-sm text-muted-foreground">{t('accounts.fullConnected')}</p></CardContent></Card>
         <Card><CardContent className="pt-5"><div className="text-2xl font-bold text-amber-600">{partialConnectionCount}</div><p className="text-sm text-muted-foreground">{t('accounts.partialConnected')}</p></CardContent></Card>
         <Card><CardContent className="pt-5"><div className="text-2xl font-bold text-red-600">{summaryError ? '—' : summary?.error_accounts ?? '—'}</div><p className="text-sm text-muted-foreground">{t('accounts.errors')}</p></CardContent></Card>
+        <Card><CardContent className="pt-5"><div className="text-2xl font-bold text-amber-600">{accounts.filter(hasImportWarning).length}</div><p className="text-sm text-muted-foreground">{language === 'it' ? 'Import con avvisi' : 'Imports with warnings'}</p></CardContent></Card>
       </div>
 
       <div className="flex flex-col gap-3 md:flex-row">
@@ -917,6 +920,7 @@ export function AccountsSection({ embedded = false }: { embedded?: boolean }) {
             <SelectItem value="connected">{t('accounts.fullConnected')}</SelectItem>
             <SelectItem value="partial">{t('accounts.partialConnected')}</SelectItem>
             <SelectItem value="missing">{t('accounts.missingCredentials')}</SelectItem>
+            <SelectItem value="warning">{language === 'it' ? 'Import con avvisi' : 'Imports with warnings'}</SelectItem>
             <SelectItem value="error">{t('accounts.syncFailedStatus')}</SelectItem>
           </SelectContent>
         </Select>
@@ -1004,7 +1008,7 @@ export function AccountsSection({ embedded = false }: { embedded?: boolean }) {
                     <TableCell><AdsStateBadge account={account} /></TableCell>
                     <TableCell className="font-mono text-xs">{account.advertising_profile_id || '-'}</TableCell>
                     <TableCell>{account.last_sync_at ? formatDate(account.last_sync_at) : t('common.never')}</TableCell>
-                    <TableCell><StatusBadge status={account.sync_status} hasWarning={account.sync_error_kind === 'warning' || !!account.sync_error_message} /></TableCell>
+                    <TableCell><StatusBadge status={account.sync_status} hasWarning={hasImportWarning(account)} /></TableCell>
                     <TableCell><BackfillBadge account={account} /></TableCell>
                     <TableCell>
                       <div className="flex justify-end gap-1" onClick={(event) => event.stopPropagation()}>
@@ -1058,12 +1062,13 @@ export function AccountsSection({ embedded = false }: { embedded?: boolean }) {
               <div className="grid gap-3 text-sm">
                 <div className="flex flex-wrap justify-between gap-4"><span className="text-muted-foreground">{t('accounts.spApiStatus')}</span>{renderSpApiStatus(detailsAccount)}</div>
                 <div className="flex justify-between gap-4"><span className="text-muted-foreground">{t('accounts.adsStatus')}</span><AdsStateBadge account={detailsAccount} /></div>
+                <AdsRefresh accounts={[detailsAccount]} />
                 {detailsAccount.ads_connection_detail && resolveAdsState(detailsAccount) !== 'ok' && (
                   <p className="text-xs text-muted-foreground">{detailsAccount.ads_connection_detail}</p>
                 )}
                 <div className="flex justify-between gap-4"><span className="text-muted-foreground">{t('accounts.advertisingProfile')}</span><span className="font-mono">{detailsAccount.advertising_profile_id || '-'}</span></div>
                 <div className="flex justify-between gap-4"><span className="text-muted-foreground">{t('accounts.lastSync')}</span><span>{detailsAccount.last_sync_at ? formatDate(detailsAccount.last_sync_at) : t('common.never')}</span></div>
-                <div className="flex justify-between gap-4"><span className="text-muted-foreground">{t('accounts.syncStatus')}</span><StatusBadge status={detailsAccount.sync_status} hasWarning={detailsAccount.sync_error_kind === 'warning' || !!detailsAccount.sync_error_message} /></div>
+                <div className="flex justify-between gap-4"><span className="text-muted-foreground">{t('accounts.syncStatus')}</span><StatusBadge status={detailsAccount.sync_status} hasWarning={hasImportWarning(detailsAccount)} /></div>
                 <div className="flex justify-between gap-4"><span className="text-muted-foreground">{t('accounts.backfill.column')}</span><BackfillBadge account={detailsAccount} /></div>
                 {detailsAccount.last_backfill_range_start && detailsAccount.last_backfill_range_end && (
                   <div className="flex justify-between gap-4">

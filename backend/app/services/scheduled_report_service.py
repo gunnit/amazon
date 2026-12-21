@@ -119,12 +119,6 @@ class ScheduledReportService:
             raise ValueError("One or more account IDs are invalid")
         return [str(account_id) for account_id in account_ids]
 
-    async def _persist_org_timezone(self, organization: Organization, timezone_name: str) -> None:
-        current = dict(organization.settings or {})
-        if current.get("timezone") != timezone_name:
-            current["timezone"] = timezone_name
-            organization.settings = current
-
     async def list_schedules(self, organization_id: UUID) -> list[ScheduledReport]:
         result = await self.db.execute(
             select(ScheduledReport)
@@ -149,7 +143,6 @@ class ScheduledReportService:
         payload: ScheduledReportCreate,
     ) -> ScheduledReport:
         account_ids = await self._validate_accounts(organization.id, payload.account_ids)
-        await self._persist_org_timezone(organization, payload.timezone)
 
         next_run_at = compute_next_run_at(payload.frequency, payload.schedule_config, payload.timezone)
         schedule = ScheduledReport(
@@ -208,7 +201,6 @@ class ScheduledReportService:
             if schedule.is_enabled
             else None
         )
-        await self._persist_org_timezone(organization, current.timezone)
         await self.db.flush()
         await self.db.refresh(schedule)
         return schedule

@@ -38,6 +38,7 @@ class AlertRule(Base):
 
     # Status
     is_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    archived_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     last_triggered_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=True)
 
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=datetime.utcnow)
@@ -87,6 +88,7 @@ class Alert(Base):
     last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=datetime.utcnow)
     resolved_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     notification_status: Mapped[str] = mapped_column(String(20), nullable=False, default="pending")
+    delivery_state: Mapped[Optional[dict]] = mapped_column(JSONB, nullable=True)
     last_notification_attempt_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     notification_sent_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     notification_error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)

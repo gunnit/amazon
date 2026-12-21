@@ -120,6 +120,7 @@ class MarketResearchResponse(BaseModel):
 class MarketResearchListItem(BaseModel):
     """Lightweight list item for market research reports."""
     id: str
+    account_id: Optional[str] = None
     title: Optional[str] = None
     source_asin: str
     status: str

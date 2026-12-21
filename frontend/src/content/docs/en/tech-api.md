@@ -1,7 +1,7 @@
 # API surface
 > Generated from the source by `backend/scripts/gen_tech_docs.py`. Re-run it after changing the code; do not edit this page by hand.
 
-216 endpoints across 21 routers, all under `/api/v1`.
+218 endpoints across 21 routers, all under `/api/v1`.
 
 ## accounts
 
@@ -214,6 +214,7 @@ Prefix `/catalog-monitor`.
 | GET | `/catalog-monitor/variations` |
 | POST | `/catalog-monitor/variations/restore` |
 | GET | `/catalog-monitor/changes` |
+| GET | `/catalog-monitor/changes/file-preflight` |
 | GET | `/catalog-monitor/changes/feed-file` |
 | POST | `/catalog-monitor/changes/approve` |
 | POST | `/catalog-monitor/changes/reject` |
@@ -320,6 +321,7 @@ Prefix `/market-research`.
 | POST | `/market-research/{report_id}/refresh` |
 | GET | `/market-research/{report_id}/comparison-matrix` |
 | DELETE | `/market-research/{report_id}` |
+| POST | `/market-research/complete-metrics` |
 | POST | `/market-research/market-search` |
 
 ## recommendations

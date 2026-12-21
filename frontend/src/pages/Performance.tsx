@@ -1647,6 +1647,7 @@ function ResiTab({ active, dateRange, accountIds }: TabProps) {
                     <XAxis
                       type="number"
                       domain={[0, returnAsinAxisMax]}
+                      allowDecimals={false}
                       tickCount={6}
                       axisLine={false}
                       tickLine={false}
@@ -1696,6 +1697,7 @@ function ResiTab({ active, dateRange, accountIds }: TabProps) {
                   <XAxis dataKey="displayDate" axisLine={false} tickLine={false} />
                   <YAxis
                     domain={[0, returnTrendAxisMax]}
+                    allowDecimals={false}
                     tickCount={6}
                     axisLine={false}
                     tickLine={false}

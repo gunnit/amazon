@@ -4,7 +4,7 @@ const seller = '30000000-0000-4000-8000-000000000001'
 const vendor = '30000000-0000-4000-8000-000000000002'
 const asin = 'B0EXAMPLE1'
 const term = {
-  account_id: seller, marketplace_country: 'IT', asin, department: 'Casa', search_term: 'caffè filtro',
+  account_id: seller, is_active: true, marketplace_country: 'IT', asin, department: 'Casa', search_term: 'caffè filtro',
   week_start: '2026-12-06', week_end: '2026-12-12', search_frequency_rank: 42, rank: 2,
   click_share: 12.34, conversion_share: 0,
 }
@@ -135,4 +135,48 @@ test('Vendor empty state explains Seller coverage without inventing metrics', as
   await expect(panel).toContainText('Nessun termine')
   await expect(panel).toContainText('Seller')
   await expect(panel).not.toContainText('0%')
+})
+
+test('inactive search results require an opt-in and display catalog status', async ({ page }) => {
+  await setup(page, [seller])
+  const scopes: (string | null)[] = []
+  await page.route('**/analytics/search-terms?*', route => {
+    const scope = new URL(route.request().url()).searchParams.get('include_inactive')
+    scopes.push(scope)
+    const items = scope === 'true' ? [{ ...term, is_active: false }] : []
+    return route.fulfill({ json: { items, total: items.length } })
+  })
+  await page.goto('/performance?tab=search-terms')
+  const panel = page.getByRole('region', { name: 'Termini di ricerca' })
+  await expect.poll(() => scopes).toEqual(['false'])
+  await panel.getByRole('checkbox', { name: /Includi i prodotti/ }).check()
+  await expect(panel.getByRole('row').filter({ hasText: term.search_term })).toContainText('Inattivo')
+  expect(scopes.at(-1)).toBe('true')
+})
+
+test('keyboard navigation to product detail and back preserves the exact SKU and page', async ({ page }) => {
+  await setup(page, [seller])
+  const queries: URLSearchParams[] = []
+  await page.route('**/analytics/per-product-performance?*', route => {
+    const params = new URL(route.request().url()).searchParams
+    queries.push(params)
+    const item = { asin, sku: 'SKU-42', title: 'SKU result', total_units: 1, total_revenue: 5 }
+    return route.fulfill({ json: { items: [{ ...item, title: item.title + ' ' + params.get('offset') }], total: 51, currency: 'EUR' } })
+  })
+  await page.goto('/performance?tab=per-asin')
+  const search = page.getByPlaceholder('Cerca ASIN, SKU, EAN o titolo')
+  await search.fill('SKU-42')
+  await search.press('Enter')
+  await expect.poll(() => queries.at(-1)?.get('search')).toBe('SKU-42')
+  await page.getByRole('button', { name: /Successiva/i }).press('Enter')
+  await expect(page.getByText('SKU result 50', { exact: true })).toBeVisible()
+  await page.getByRole('link', { name: asin, exact: true }).press('Enter')
+  await page.getByRole('link', { name: 'Torna ad Analisi' }).press('Enter')
+  await expect(search).toHaveValue('SKU-42')
+  await expect(page.getByText('SKU result 50', { exact: true })).toBeVisible()
+  await page.getByRole('link', { name: asin, exact: true }).press('Enter')
+  await expect(page).toHaveURL(new RegExp('/analytics/product/' + asin))
+  await page.goBack()
+  await expect(search).toHaveValue('SKU-42')
+  await expect(page.getByText('SKU result 50', { exact: true })).toBeVisible()
 })

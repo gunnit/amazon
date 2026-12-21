@@ -174,3 +174,48 @@ async def test_catalogue_reconciliation_preserves_manual_prices_and_upserts_dail
             await db.execute(delete(Organization).where(Organization.id == org_id))
             await db.commit()
         await engine.dispose()
+
+
+def _reference_pdf_builder():
+    from datetime import datetime
+    from app.services.pdf_service import MarketResearchPdfBuilder
+
+    products = [
+        {"asin": f"B0DEMO{i:04d}", "title": f"Product {i}", "price": price, "bsr": rank,
+         "bsr_category": "Rice" if i < 6 else "Books", "brand": f"Brand {i}"}
+        for i, (price, rank) in enumerate([
+            (14.30, 531), (None, 1180), (34.06, 2485), (11.80, 23098),
+            (7.95, 52125), (7.40, None), (19.50, 5),
+        ])
+    ]
+    report = SimpleNamespace(
+        product_snapshot={"title": "A long reference title for a special edition of rice from a fictional mill",
+                          "asin": "B0DEMO9999", "price": 11.70, "bsr": 16757, "bsr_category": "Rice"},
+        competitor_data=products, ai_analysis={}, title="Market Research: A long reference title for",
+        marketplace="IT", language="it", completed_at=datetime(2026, 3, 1),
+    )
+    return MarketResearchPdfBuilder(report, language="it")
+
+
+def test_market_pdf_percentages_and_cards_use_same_competitors(monkeypatch):
+    import re
+
+    builder = _reference_pdf_builder()
+    assert builder.title.endswith("…")
+    cards = {}
+    render = builder._metric_card
+
+    def capture(label, value, sub=""):
+        cards[label] = (value, sub)
+        return render(label, value, sub)
+
+    monkeypatch.setattr(builder, "_metric_card", capture)
+    data = builder.build()
+    assert data.startswith(b"%PDF")
+    # Cover, executive summary, competitor table. No empty AI analysis page.
+    assert len(re.findall(rb"/Type\s*/Page\b", data)) == 3
+    assert cards[builder._t("exec_total_products")][0] == "7"
+    assert cards[builder._t("exec_avg_bsr") + " (n=5)"][0] == "15,884"
+    assert cards[builder._t("exec_bsr") + " (n=5)"][1].startswith("+5.5%")
+    assert cards[builder._t("exec_avg_price") + " (n=6)"][0] == builder._format_price(95.01 / 6)
+    assert cards[builder._t("exec_price") + " (n=6)"][1].startswith("-26.1%")

@@ -1,16 +1,20 @@
 """Alert management endpoints."""
-from datetime import datetime
+from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Dict, List, Optional, Sequence
 from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Query, Response, status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy import func, select, update
 
 from app.api.deps import CurrentOrganization, CurrentUser, DbSession
 from app.models.alert import Alert, AlertRule
 from app.models.amazon_account import AmazonAccount
+
+from app.services.alert_delivery import (
+    MANUAL_TYPES, destinations, eligible_emails, member_preferences, normalize_emails, reconcile_queue,
+)
 
 router = APIRouter()
 ALLOWED_CHANNELS = {"email", "webhook"}
@@ -22,6 +26,9 @@ class AlertType(str, Enum):
     price_change = "price_change"
     sync_failure = "sync_failure"
     product_trend = "product_trend"
+    brand_analysis_ready = "brand_analysis_ready"
+    brand_analysis_failed = "brand_analysis_failed"
+    brand_intelligence_ready = "brand_intelligence_ready"
 
 
 class AlertSeverity(str, Enum):
@@ -37,6 +44,7 @@ class AlertStatus(str, Enum):
 
 
 class AlertBulkScope(str, Enum):
+    filtered = "filtered"
     all = "all"
 
 
@@ -47,17 +55,18 @@ class AlertRuleCreate(BaseModel):
     applies_to_accounts: Optional[List[UUID]] = None
     applies_to_asins: Optional[List[str]] = None
     notification_channels: List[str] = Field(default_factory=lambda: ["email"])
-    notification_emails: Optional[List[str]] = None
+    notification_emails: Optional[List[EmailStr]] = None
     webhook_url: Optional[str] = None
 
 
 class AlertRuleUpdate(BaseModel):
+    alert_type: Optional[AlertType] = None
     name: Optional[str] = None
     conditions: Optional[dict[str, Any]] = None
     applies_to_accounts: Optional[List[UUID]] = None
     applies_to_asins: Optional[List[str]] = None
     notification_channels: Optional[List[str]] = None
-    notification_emails: Optional[List[str]] = None
+    notification_emails: Optional[List[EmailStr]] = None
     webhook_url: Optional[str] = None
     is_enabled: Optional[bool] = None
 
@@ -74,6 +83,7 @@ class AlertRuleResponse(BaseModel):
     applies_to_asins: Optional[List[str]]
     notification_channels: Optional[List[str]]
     notification_emails: Optional[List[str]]
+    effective_notification_emails: List[str] = Field(default_factory=list)
     webhook_url: Optional[str]
     is_enabled: bool
     last_triggered_at: Optional[datetime] = None
@@ -87,6 +97,12 @@ class AlertSummaryResponse(BaseModel):
     critical_count: int
     active_rule_count: int
     total_rule_count: int
+
+
+class DeliveryOutcome(BaseModel):
+    channel: str
+    ordinal: int
+    status: str
 
 
 class AlertResponse(BaseModel):
@@ -104,6 +120,7 @@ class AlertResponse(BaseModel):
     last_seen_at: datetime
     resolved_at: Optional[datetime] = None
     notification_status: str
+    delivery: list[DeliveryOutcome] = Field(default_factory=list)
     last_notification_attempt_at: Optional[datetime] = None
     notification_sent_at: Optional[datetime] = None
     notification_error: Optional[str] = None
@@ -137,6 +154,10 @@ class AlertUpdateRequest(BaseModel):
 class AlertBulkUpdateRequest(BaseModel):
     read: bool = True
     scope: AlertBulkScope = AlertBulkScope.all
+    account_ids: Optional[List[UUID]] = None
+    severity: Optional[AlertSeverity] = None
+    status: Optional[AlertStatus] = None
+    type: Optional[AlertType] = None
 
 
 class AlertMutationResponse(BaseModel):
@@ -339,7 +360,12 @@ def _validate_rule_payload(
     }
 
 
-def serialize_rule(rule: AlertRule, alert_count: int = 0) -> AlertRuleResponse:
+def _require_manual_rule(alert_type: str):
+    if alert_type not in MANUAL_TYPES:
+        raise HTTPException(status_code=422, detail="Automatic rules are read-only")
+
+
+def serialize_rule(rule: AlertRule, alert_count: int = 0, *, preferences) -> AlertRuleResponse:
     return AlertRuleResponse(
         id=rule.id,
         organization_id=rule.organization_id,
@@ -350,6 +376,7 @@ def serialize_rule(rule: AlertRule, alert_count: int = 0) -> AlertRuleResponse:
         applies_to_asins=rule.applies_to_asins,
         notification_channels=rule.notification_channels,
         notification_emails=rule.notification_emails,
+        effective_notification_emails=eligible_emails(rule, preferences),
         webhook_url=rule.webhook_url,
         is_enabled=rule.is_enabled,
         last_triggered_at=rule.last_triggered_at,
@@ -397,6 +424,7 @@ def _build_alert_where_clauses(
     alert_type: Optional[AlertType],
     account_id: Optional[UUID],
     asin: Optional[str],
+    account_ids: Optional[List[UUID]] = None,
 ) -> list[Any]:
     read_state = func.coalesce(Alert.is_read, False)
     clauses: list[Any] = [AlertRule.organization_id == organization_id]
@@ -411,6 +439,8 @@ def _build_alert_where_clauses(
         clauses.append(AlertRule.alert_type == alert_type.value)
     if account_id is not None:
         clauses.append(Alert.account_id == account_id)
+    if account_ids is not None:
+        clauses.append(Alert.account_id.in_(account_ids))
     if asin is not None:
         clauses.append(Alert.asin == asin)
 
@@ -444,6 +474,7 @@ def _row_to_alert_response(alert: Alert, rule_name: Optional[str], rule_alert_ty
         last_seen_at=alert.last_seen_at,
         resolved_at=alert.resolved_at,
         notification_status=alert.notification_status,
+        delivery=sorted((alert.delivery_state or {}).values(), key=lambda row: (row["channel"], row["ordinal"])),
         last_notification_attempt_at=alert.last_notification_attempt_at,
         notification_sent_at=alert.notification_sent_at,
         notification_error=alert.notification_error,
@@ -492,11 +523,13 @@ async def list_alert_rules(
     result = await db.execute(
         select(AlertRule, func.count(Alert.id).label("alert_count"))
         .outerjoin(Alert, Alert.rule_id == AlertRule.id)
-        .where(AlertRule.organization_id == organization.id)
+        .where(AlertRule.organization_id == organization.id, AlertRule.archived_at.is_(None))
         .group_by(AlertRule.id)
         .order_by(AlertRule.created_at.desc())
     )
-    return [serialize_rule(rule, alert_count=alert_count) for rule, alert_count in result.all()]
+    preferences = await member_preferences(db, organization.id)
+    return [serialize_rule(rule, alert_count=alert_count, preferences=preferences)
+            for rule, alert_count in result.all()]
 
 
 @router.post("/rules", response_model=AlertRuleResponse, status_code=status.HTTP_201_CREATED)
@@ -507,6 +540,7 @@ async def create_alert_rule(
     db: DbSession,
 ):
     """Create a new alert rule."""
+    _require_manual_rule(rule_in.alert_type)
     await _validate_rule_accounts(db, organization.id, rule_in.applies_to_accounts)
     conditions = _validate_rule_payload(
         alert_type=rule_in.alert_type,
@@ -521,14 +555,14 @@ async def create_alert_rule(
         applies_to_accounts=rule_in.applies_to_accounts,
         applies_to_asins=rule_in.applies_to_asins,
         notification_channels=rule_in.notification_channels,
-        notification_emails=rule_in.notification_emails,
+        notification_emails=normalize_emails(rule_in.notification_emails),
         webhook_url=rule_in.webhook_url,
     )
     db.add(rule)
     await db.flush()
     await db.refresh(rule)
 
-    return serialize_rule(rule)
+    return serialize_rule(rule, preferences=await member_preferences(db, organization.id))
 
 
 @router.get("/rules/{rule_id}", response_model=AlertRuleResponse)
@@ -543,13 +577,14 @@ async def get_alert_rule(
         select(AlertRule).where(
             AlertRule.id == rule_id,
             AlertRule.organization_id == organization.id,
+            AlertRule.archived_at.is_(None),
         )
     )
     rule = result.scalar_one_or_none()
     if not rule:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Alert rule not found")
 
-    return serialize_rule(rule)
+    return serialize_rule(rule, preferences=await member_preferences(db, organization.id))
 
 
 @router.put("/rules/{rule_id}", response_model=AlertRuleResponse)
@@ -565,12 +600,17 @@ async def update_alert_rule(
         select(AlertRule).where(
             AlertRule.id == rule_id,
             AlertRule.organization_id == organization.id,
-        )
+            AlertRule.archived_at.is_(None),
+        ).with_for_update()
     )
     rule = result.scalar_one_or_none()
     if not rule:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Alert rule not found")
 
+    _require_manual_rule(rule.alert_type)
+    if rule_in.alert_type is not None and rule_in.alert_type != rule.alert_type:
+        raise HTTPException(status_code=422, detail="An existing rule cannot change type")
+    previous = destinations(rule)
     next_conditions = rule.conditions
     next_channels = rule.notification_channels
 
@@ -585,9 +625,9 @@ async def update_alert_rule(
         rule.applies_to_asins = rule_in.applies_to_asins
     if rule_in.notification_channels is not None:
         next_channels = rule_in.notification_channels
-    if rule_in.notification_emails is not None:
-        rule.notification_emails = rule_in.notification_emails
-    if rule_in.webhook_url is not None:
+    if "notification_emails" in rule_in.model_fields_set:
+        rule.notification_emails = normalize_emails(rule_in.notification_emails)
+    if "webhook_url" in rule_in.model_fields_set:
         rule.webhook_url = rule_in.webhook_url
     if rule_in.is_enabled is not None:
         rule.is_enabled = rule_in.is_enabled
@@ -598,10 +638,11 @@ async def update_alert_rule(
         notification_channels=next_channels,
     )
     rule.notification_channels = next_channels
+    await reconcile_queue(db, rule, previous)
 
     await db.flush()
     await db.refresh(rule)
-    return serialize_rule(rule)
+    return serialize_rule(rule, preferences=await member_preferences(db, organization.id))
 
 
 @router.delete("/rules/{rule_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -611,18 +652,27 @@ async def delete_alert_rule(
     organization: CurrentOrganization,
     db: DbSession,
 ):
-    """Delete an alert rule."""
+    """Archive a manual rule while keeping history and the rule join intact."""
     result = await db.execute(
         select(AlertRule).where(
             AlertRule.id == rule_id,
             AlertRule.organization_id == organization.id,
-        )
+            AlertRule.archived_at.is_(None),
+        ).with_for_update()
     )
     rule = result.scalar_one_or_none()
     if not rule:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Alert rule not found")
 
-    await db.delete(rule)
+    _require_manual_rule(rule.alert_type)
+    previous = destinations(rule)
+    rule.archived_at = datetime.now(timezone.utc)
+    rule.is_enabled = False
+    rule.notification_emails = []
+    rule.webhook_url = None
+    rule.notification_channels = []
+    await reconcile_queue(db, rule, previous)
+    await db.flush()
 
 
 @router.get("/summary", response_model=AlertSummaryResponse)
@@ -630,40 +680,29 @@ async def get_alert_summary(
     current_user: CurrentUser,
     organization: CurrentOrganization,
     db: DbSession,
+    account_ids: Optional[List[UUID]] = Query(default=None),
+    severity: Optional[AlertSeverity] = None,
+    status_filter: Optional[AlertStatus] = Query(default=None, alias="status"),
+    alert_type_filter: Optional[AlertType] = Query(default=None, alias="type"),
 ):
-    """Get headline counts for alerts and rules."""
-    unread_result = await db.execute(
-        select(func.count(Alert.id))
+    """Unread counts follow history filters. Rule totals describe the organization's rules."""
+    clauses = _build_alert_where_clauses(
+        organization.id, severity=severity, status_filter=status_filter,
+        alert_type=alert_type_filter, account_id=None, account_ids=account_ids, asin=None,
+    )
+    counts = await db.execute(
+        select(func.count(Alert.id), func.count(Alert.id).filter(Alert.severity == AlertSeverity.critical.value))
         .join(AlertRule, Alert.rule_id == AlertRule.id)
-        .where(
-            AlertRule.organization_id == organization.id,
-            func.coalesce(Alert.is_read, False).is_(False),
-        )
+        .where(*clauses, func.coalesce(Alert.is_read, False).is_(False))
     )
-    critical_result = await db.execute(
-        select(func.count(Alert.id))
-        .join(AlertRule, Alert.rule_id == AlertRule.id)
-        .where(
-            AlertRule.organization_id == organization.id,
-            func.coalesce(Alert.is_read, False).is_(False),
-            Alert.severity == AlertSeverity.critical.value,
-        )
+    unread, critical = counts.one()
+    rules = await db.execute(
+        select(func.count(AlertRule.id).filter(AlertRule.is_enabled.is_(True)), func.count(AlertRule.id))
+        .where(AlertRule.organization_id == organization.id, AlertRule.archived_at.is_(None))
     )
-    active_rules_result = await db.execute(
-        select(func.count(AlertRule.id)).where(
-            AlertRule.organization_id == organization.id,
-            AlertRule.is_enabled.is_(True),
-        )
-    )
-    total_rules_result = await db.execute(
-        select(func.count(AlertRule.id)).where(AlertRule.organization_id == organization.id)
-    )
-
+    active, total = rules.one()
     return AlertSummaryResponse(
-        unread_count=unread_result.scalar_one(),
-        critical_count=critical_result.scalar_one(),
-        active_rule_count=active_rules_result.scalar_one(),
-        total_rule_count=total_rules_result.scalar_one(),
+        unread_count=unread, critical_count=critical, active_rule_count=active, total_rule_count=total,
     )
 
 
@@ -676,6 +715,7 @@ async def list_alerts(
     status_filter: Optional[AlertStatus] = Query(default=None, alias="status"),
     alert_type_filter: Optional[AlertType] = Query(default=None, alias="type"),
     account_id: Optional[UUID] = None,
+    account_ids: Optional[List[UUID]] = Query(default=None),
     asin: Optional[str] = Query(default=None, min_length=1, max_length=20),
     limit: int = Query(default=50, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
@@ -691,6 +731,7 @@ async def list_alerts(
         status_filter=resolved_status,
         alert_type=resolved_alert_type,
         account_id=account_id,
+        account_ids=account_ids,
         asin=asin,
     )
 
@@ -729,6 +770,7 @@ async def get_alert_history(
     status_filter: Optional[AlertStatus] = Query(default=None, alias="status"),
     alert_type_filter: Optional[AlertType] = Query(default=None, alias="type"),
     account_id: Optional[UUID] = None,
+    account_ids: Optional[List[UUID]] = Query(default=None),
     asin: Optional[str] = Query(default=None, min_length=1, max_length=20),
     limit: int = Query(default=50, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
@@ -746,6 +788,7 @@ async def get_alert_history(
         status_filter=status_filter,
         alert_type_filter=alert_type_filter,
         account_id=account_id,
+        account_ids=account_ids,
         asin=asin,
         limit=limit,
         offset=offset,
@@ -771,18 +814,21 @@ async def update_alerts(
     organization: CurrentOrganization,
     db: DbSession,
 ):
-    """Bulk update alerts for the organization."""
-    if payload.scope != AlertBulkScope.all:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="Unsupported bulk update scope",
-        )
-
-    rule_ids_q = select(AlertRule.id).where(AlertRule.organization_id == organization.id)
+    """Scope all changes through the same organization and filters as history."""
+    if payload.scope == AlertBulkScope.filtered and not any((
+        payload.account_ids, payload.severity, payload.type,
+        payload.status and payload.status != AlertStatus.all,
+    )):
+        raise HTTPException(status_code=422, detail="Missing scope for filtered action")
+    clauses = _build_alert_where_clauses(
+        organization.id, severity=payload.severity, status_filter=payload.status,
+        alert_type=payload.type, account_id=None, account_ids=payload.account_ids, asin=None,
+    )
+    matching = select(Alert.id).join(AlertRule, Alert.rule_id == AlertRule.id).where(*clauses)
     result = await db.execute(
         update(Alert)
         .where(
-            Alert.rule_id.in_(rule_ids_q),
+            Alert.id.in_(matching),
             func.coalesce(Alert.is_read, False).is_not(payload.read),
         )
         .values(is_read=payload.read)

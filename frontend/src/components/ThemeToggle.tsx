@@ -13,7 +13,9 @@ export function ThemeToggle() {
       variant="ghost"
       size="icon"
       onClick={toggleTheme}
-      aria-label={isDark ? t('theme.switchToLight') : t('theme.switchToDark')}
+      aria-label={t('theme.darkMode')}
+      aria-pressed={isDark}
+      title={isDark ? t('theme.switchToLight') : t('theme.switchToDark')}
       className="relative"
     >
       <Sun

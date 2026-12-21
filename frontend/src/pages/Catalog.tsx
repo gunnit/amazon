@@ -1,5 +1,5 @@
 import { QueryError } from '@/components/QueryError'
-import { marketCurrency } from '@/lib/utils'
+import { formatNumber, marketCurrency } from '@/lib/utils'
 import { getProductCodeType } from '@/lib/productCode'
 import { AmazonProductLinks } from '@/components/analytics/AmazonProductLinks'
 import { useEffect, useMemo, useState, type ReactNode } from 'react'
@@ -45,6 +45,7 @@ import { useTranslation } from '@/i18n'
 import { DateRangeFilter } from '@/components/filters'
 import { useFilterStore, getFilterDateRange } from '@/store/filterStore'
 import type { Product } from '@/types'
+import { AccountPicker } from '@/components/catalog/AccountPicker'
 import { PricesCard } from '@/components/catalog/PricesCard'
 import { AvailabilityCard } from '@/components/catalog/AvailabilityCard'
 import { QualityPanel } from '@/components/catalog-monitor/QualityPanel'
@@ -151,17 +152,19 @@ export default function Catalog() {
   const priceKind = (p: Product) => p.source === 'manual_import'
     ? t('catalog.products.manualPrice')
     : p.account_type === 'vendor' ? t('catalog.products.listPrice') : t('catalog.products.listingPrice')
-  const productCountry = (p: Product) =>
-    accountsQuery.data?.find((account) => account.id === p.account_id)?.marketplace_country
+  const accounts = accountsQuery.data ?? []
+  const byId = new Map(accounts.map(account => [account.id, account]))
+  const productAccount = (p: Product) => byId.get(p.account_id)?.account_name ?? p.account_id
+  const productCountry = (p: Product) => byId.get(p.account_id)?.marketplace_country
   const priceCurrency = (p: Product) => marketCurrency(productCountry(p))
   const selectedCountry = selectedProduct && productCountry(selectedProduct)
   const formatPrice = (p: Product) => {
     const currency = priceCurrency(p)
-    return new Intl.NumberFormat(undefined, currency ? { style: 'currency', currency } : {}).format(Number(p.current_price))
+    return new Intl.NumberFormat(language === 'it' ? 'it-IT' : 'en-US', currency ? { style: 'currency', currency } : {}).format(Number(p.current_price))
   }
 
   const handleExport = () => {
-    const headers = ['ASIN', 'SKU', 'EAN', t('catalog.products.col.title'), t('catalog.products.col.brand'), t('catalog.products.col.price'), t('catalog.products.priceKind'), t('catalog.products.currency'), t('catalog.products.col.bsr'), t('catalog.products.col.status')]
+    const headers = ['ASIN', 'SKU', 'EAN', t('catalog.products.col.title'), t('catalog.products.col.brand'), t('catalog.products.col.price'), t('catalog.products.priceKind'), t('catalog.products.currency'), t('catalog.products.col.bsr'), t('catalog.products.col.status'), t('catalog.products.account'), t('accounts.marketplace')]
     const escape = (value: unknown) => {
       const str = value == null ? '' : String(value)
       return /[",\n]/.test(str) ? `"${str.replace(/"/g, '""')}"` : str
@@ -177,6 +180,7 @@ export default function Catalog() {
       p.current_price != null ? priceCurrency(p) ?? '' : '',
       p.current_bsr ?? '',
       p.is_active ? t('catalog.products.active') : t('catalog.products.inactive'),
+      productAccount(p), productCountry(p) ?? '',
     ])
     const csv = [headers, ...rows].map((row) => row.map(escape).join(',')).join('\n')
     const blob = new Blob(['﻿' + csv], { type: 'text/csv;charset=utf-8;' })
@@ -190,8 +194,11 @@ export default function Catalog() {
     URL.revokeObjectURL(url)
   }
 
-  const accounts = accountsQuery.data ?? []
-  const selectedAccountId = activeAccountId || accounts[0]?.id || ''
+  // All accounts is meaningful for the product list only. Never choose one
+  // marketplace silently for an approval, a scan or a price change.
+  const selectedAccountId = activeAccountId
+    ? byId.get(activeAccountId)?.id ?? ''
+    : accounts.length === 1 ? accounts[0].id : ''
 
   const sharedProps = {
     accountId: selectedAccountId,
@@ -202,6 +209,21 @@ export default function Catalog() {
     },
     toast,
     t,
+  }
+
+  const accountPanel = (content: ReactNode) => {
+    if (accountsQuery.isError) return <QueryError message={t('analytics.productsError')} retry={accountsQuery.refetch} />
+    if (accountsQuery.isLoading) return <Loader2 className="mx-auto h-5 w-5 animate-spin" />
+    if (!accounts.length) return <p role="status">{language === 'it' ? 'Collega un account Amazon per continuare.' : 'Connect an Amazon account to continue.'}</p>
+    if (selectedAccountId) return <div key={selectedAccountId}>{content}</div>
+    return (
+      <div className="max-w-lg space-y-3 rounded-md border p-5">
+        <p className="text-sm">{language === 'it'
+          ? 'Questa sezione riguarda un solo account. Scegli l’account e verifica il marketplace prima di continuare.'
+          : 'This section covers one account. Choose the account and check its marketplace before continuing.'}</p>
+        <AccountPicker {...sharedProps} />
+      </div>
+    )
   }
 
   // Same query as the Approvals tab: the badge counts what still needs an operator.
@@ -282,14 +304,14 @@ export default function Catalog() {
                     value={activeAccountId || '__all__'}
                     onValueChange={(val) => setActiveAccountId(val === '__all__' ? '' : val)}
                   >
-                    <SelectTrigger>
+                    <SelectTrigger aria-label={t('catalog.products.account')}>
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
                       <SelectItem value="__all__">{t('filter.allAccounts')}</SelectItem>
                       {accounts.map((acc) => (
                         <SelectItem key={acc.id} value={acc.id}>
-                          {acc.account_name}
+                          {acc.account_name} · {acc.marketplace_country}
                         </SelectItem>
                       ))}
                     </SelectContent>
@@ -313,7 +335,7 @@ export default function Catalog() {
                 <Button
                   variant="outline"
                   onClick={handleExport}
-                  disabled={products.length === 0}
+                  disabled={products.length === 0 || !accountsQuery.isSuccess}
                 >
                   <Download className="mr-2 h-4 w-4" />
                   {t('export.button')}
@@ -335,6 +357,8 @@ export default function Catalog() {
                       <SortableHead sortKey="asin" activeKey={sortKey} direction={sortDirection} onSort={handleSort}>
                         ASIN
                       </SortableHead>
+                      <TableHead>{t('catalog.products.account')}</TableHead>
+                      <TableHead>{t('accounts.marketplace')}</TableHead>
                       <SortableHead sortKey="title" activeKey={sortKey} direction={sortDirection} onSort={handleSort}>
                         {t('catalog.products.col.title')}
                       </SortableHead>
@@ -356,14 +380,14 @@ export default function Catalog() {
                   <TableBody>
                     {productsQuery.isLoading && (
                       <TableRow>
-                        <TableCell colSpan={7} className="text-center py-8">
+                        <TableCell colSpan={9} className="text-center py-8">
                           <Loader2 className="mx-auto h-5 w-5 animate-spin" />
                         </TableCell>
                       </TableRow>
                     )}
                     {products.length === 0 && !productsQuery.isLoading && !productsQuery.isError && (
                       <TableRow>
-                        <TableCell colSpan={7} className="text-center py-8 text-muted-foreground">
+                        <TableCell colSpan={9} className="text-center py-8 text-muted-foreground">
                           {t('catalog.products.empty')}
                         </TableCell>
                       </TableRow>
@@ -374,7 +398,12 @@ export default function Catalog() {
                         className="cursor-pointer"
                         onClick={() => setSelectedProduct(p)}
                       >
-                        <TableCell className="font-mono text-xs">{p.asin}</TableCell>
+                        <TableCell className="font-mono text-xs">
+                          <button type="button" className="underline underline-offset-2"
+                            onClick={event => { event.stopPropagation(); setSelectedProduct(p) }}>{p.asin}</button>
+                        </TableCell>
+                        <TableCell>{productAccount(p)}</TableCell>
+                        <TableCell>{productCountry(p) ?? '—'}</TableCell>
                         <TableCell className="max-w-[320px] truncate" title={p.title ?? p.asin}>
                           {p.title ? (
                             p.title
@@ -395,7 +424,7 @@ export default function Catalog() {
                             {!p.is_active && <div className="text-xs text-muted-foreground">{lastRecorded}</div>}
                           </> : '—'}
                         </TableCell>
-                        <TableCell>{p.current_bsr ?? '—'}</TableCell>
+                        <TableCell>{p.current_bsr != null ? formatNumber(p.current_bsr) : '—'}</TableCell>
                         <TableCell>
                           <div className="flex flex-wrap items-center gap-1.5">
                             <Badge variant={p.is_active ? 'default' : 'secondary'}>
@@ -415,7 +444,7 @@ export default function Catalog() {
               </div>
 
               {products.length > 0 && (
-                <div className="flex items-center justify-between">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="space-y-0.5">
                     {withSalesCount > 0 ? (
                       <div className="flex items-center gap-1.5 text-xs">
@@ -459,6 +488,7 @@ export default function Catalog() {
                         variant="outline"
                         size="sm"
                         onClick={() => setPage((p) => Math.max(0, p - 1))}
+                        aria-label={t('alerts.previousPage')}
                         disabled={page === 0}
                       >
                         <ChevronLeft className="h-4 w-4" />
@@ -470,6 +500,7 @@ export default function Catalog() {
                         variant="outline"
                         size="sm"
                         onClick={() => setPage((p) => Math.min(totalPages - 1, p + 1))}
+                        aria-label={t('alerts.nextPage')}
                         disabled={page >= totalPages - 1}
                       >
                         <ChevronRight className="h-4 w-4" />
@@ -483,35 +514,35 @@ export default function Catalog() {
         </TabsContent>
 
         <TabsContent value="quality">
-          <QualityPanel {...sharedProps} />
+          {accountPanel(<QualityPanel {...sharedProps} />)}
         </TabsContent>
 
         <TabsContent value="protection">
-          <ProtectionPanel {...sharedProps} onOpenApprovals={openApprovals} />
+          {accountPanel(<ProtectionPanel {...sharedProps} onOpenApprovals={openApprovals} />)}
         </TabsContent>
 
         <TabsContent value="variations">
-          <VariationsPanel {...sharedProps} onOpenApprovals={openApprovals} />
+          {accountPanel(<VariationsPanel {...sharedProps} onOpenProtection={() => setTab('protection')} onOpenApprovals={openApprovals} />)}
         </TabsContent>
 
         <TabsContent value="bulk">
-          <BulkPanel {...sharedProps} onOpenApprovals={openApprovals} />
+          {accountPanel(<BulkPanel {...sharedProps} onOpenApprovals={openApprovals} />)}
         </TabsContent>
 
         <TabsContent value="approvals">
-          <ApprovalsPanel
+          {accountPanel(<ApprovalsPanel
             {...sharedProps}
             focusBatchId={focusBatchId}
             onClearFocus={() => setFocusBatchId(null)}
-          />
+          />)}
         </TabsContent>
 
         <TabsContent value="prices">
-          <PricesCard {...sharedProps} />
+          {accountPanel(<PricesCard {...sharedProps} />)}
         </TabsContent>
 
         <TabsContent value="availability">
-          <AvailabilityCard {...sharedProps} />
+          {accountPanel(<AvailabilityCard {...sharedProps} />)}
         </TabsContent>
 
         <TabsContent value="rules">
@@ -526,7 +557,7 @@ export default function Catalog() {
             <>
               <DialogHeader>
                 <DialogTitle>{selectedProduct.title ?? selectedProduct.asin}</DialogTitle>
-                <DialogDescription className="font-mono">{selectedProduct.asin}</DialogDescription>
+                <DialogDescription className="font-mono">{selectedProduct.asin} · {productAccount(selectedProduct)} · {selectedCountry ?? '—'}</DialogDescription>
               </DialogHeader>
               {selectedCountry && <AmazonProductLinks asin={selectedProduct.asin} countries={[selectedCountry]} />}
               <dl className="grid grid-cols-[140px_minmax(0,1fr)] gap-x-4 gap-y-2 text-sm">
@@ -550,7 +581,7 @@ export default function Catalog() {
                     : '—'}
                 </dd>
                 <dt className="text-muted-foreground">{t('catalog.products.col.bsr')}</dt>
-                <dd>{selectedProduct.current_bsr ?? '—'}</dd>
+                <dd>{selectedProduct.current_bsr != null ? formatNumber(selectedProduct.current_bsr) : '—'}</dd>
                 <dt className="text-muted-foreground">{t('catalog.products.col.status')}</dt>
                 <dd>
                   <Badge variant={selectedProduct.is_active ? 'default' : 'secondary'}>

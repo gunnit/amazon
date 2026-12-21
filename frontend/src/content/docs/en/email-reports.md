@@ -1,60 +1,20 @@
 # Email reports
 
-Inthezon can email you periodic reports, a daily summary and alerts. For an email to actually arrive, **two conditions must both be true**. If one is missing, nothing goes out — and no obvious error appears.
+## Check the service
 
-Today **neither of the two is satisfied**. Here is what is missing and who has to do it.
+Open **Settings → Notifications → Recheck email service**. The check sends no messages. Sender verification does not establish delivery to a recipient.
 
-## The two conditions
+- **Access denied**. Ask an administrator to verify the service’s SendGrid key and Mail Send permission. Replace revoked keys in server configuration.
+- **Unverified sender**. Verify the sender or its domain in the matching SendGrid account.
+- **Credits exhausted**. Check the sending plan and renewal date.
+- **Check unavailable**. Some keys allow sending without access to account settings. Ask an administrator to check the permissions.
 
-1. **The sending domain must be authenticated** with the service that delivers the emails. Today it is not, so no email leaves the platform.
-2. **A schedule must exist**, saying which report to send, to whom and how often. Today none has been created.
+## Schedule a report
 
-They are independent: fixing only the first sends nothing, because there is nothing to send. Creating only the second delivers nothing, because sending is blocked.
+In **Performance → Export**, review accounts, period, language, time zone and recipients. Check that the schedule is active and the report worker is available. Review the last run before retrying.
 
-## Condition 1: authenticating the sending domain
+Daily summaries and alerts use separate personal preferences and rules. Their delivery is independent of report schedules.
 
-The service that delivers the emails only agrees to send on behalf of a domain once someone has proven they control it. Until that verification exists, every send attempt is rejected up front.
+## When a message is missing
 
-What this means in practice:
-
-- It is done **once**. Once done, it holds for good (until the domain changes).
-- It is done from the **email service's own dashboard**, not from Inthezon: there is no button inside the platform that unlocks it.
-- It requires access to the **domain's DNS configuration**, meaning whoever manages the client's domain (usually internal IT or the provider that registered it).
-- It is a client-side task. The agency alone, without that access, cannot complete it.
-
-The exact steps are given by the email service's dashboard at verification time: it generates values to add to the DNS and then checks that they have been published. Follow those, not a procedure written from memory.
-
-## What does not arrive while sending is blocked
-
-Everything that travels by email is blocked, not just reports:
-
-- scheduled reports;
-- the daily summary;
-- alerts (for example sales drops or competitor price changes);
-- **password recovery**.
-
-Password recovery, though, **already has an alternative that does not go through email**: an administrator generates a link in *Settings → Users* and sends it to you by hand. If a user clicks "forgot password" the email will not reach them, but they are not locked out. See *Managing users*. This is why it pays to always keep at least two administrators.
-
-Alerts, in any case, keep being generated and stay visible in the **Alerts** section. They just do not reach you by email: you have to go in and look at them.
-
-## Condition 2: creating a schedule
-
-Even with sending working, Inthezon does not send anything on its own initiative. You have to tell it **what** to send, **to whom** and **when**: that is what we call a schedule.
-
-Today none exists. So if the domain were authenticated tomorrow, the inbox would still stay empty until you create one.
-
-When you create a schedule, you typically decide:
-
-- the report type and the account (or accounts) it covers;
-- the frequency, for example every Monday or the first of the month;
-- the recipients.
-
-## Downloading reports without email
-
-Email is convenient, not mandatory. At any time you can generate and download reports from the platform, from the export screens:
-
-- **Excel**, to work on the numbers or hand the client a table;
-- **PowerPoint**, for the monthly presentation, already laid out;
-- **PDF**, for a document to attach or print.
-
-The file downloads to your computer and you forward it yourself with your usual mail client. This is the recommended way of working until both conditions above are satisfied.
+Check the recipients and spam folder. For accepted messages, ask an administrator to check delivery with the provider. If the service is unavailable, open **Alerts** directly and download files from **Performance**. Password reset emails can also be affected. Contact your administrator if you need access.

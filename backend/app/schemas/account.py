@@ -111,7 +111,18 @@ class AdvertisingProfileResponse(BaseModel):
     timezone: Optional[str] = None
 
 
+class AdsRefresh(BaseModel):
+    window_end: date
+    completed: int
+    expected: int
+    pending: int
+    missing: list[str]
+    latest_common_end: Optional[date] = None
+    completed_at: Optional[datetime] = None
+
+
 class AmazonAccountResponse(BaseModel):
+    ads_refresh: Optional[AdsRefresh] = None
     """Schema for Amazon account response."""
     id: UUID
     organization_id: UUID

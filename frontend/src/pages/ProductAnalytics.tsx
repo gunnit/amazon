@@ -17,10 +17,10 @@ import {
 } from 'recharts'
 import { useQuery } from '@tanstack/react-query'
 import { ArrowLeft, Loader2 } from 'lucide-react'
-import { Link, useParams } from 'react-router-dom'
+import { Link, useLocation, useParams } from 'react-router-dom'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { accountsApi, analyticsApi } from '@/services/api'
-import { formatCurrency, formatNumber, formatTrendPercent } from '@/lib/utils'
+import { formatCurrency, formatDecimal, formatNumber, formatTrendPercent } from '@/lib/utils'
 import { productAdRatio, salesComparison } from '@/lib/adMetrics'
 import { resolveProductCode } from '@/lib/productCode'
 import { useVendorProductCodes } from '@/components/analytics/useVendorProductCodes'
@@ -47,11 +47,11 @@ function getChartAxisMax(values: number[]): number {
   return maxValue <= 0 ? 100 : Math.ceil(maxValue * 1.1)
 }
 
-function formatAxisCurrency(value: number, currency: string): string {
+function formatAxisCurrency(value: number, currency: string, language: string): string {
   const absoluteValue = Math.abs(value)
 
   if (absoluteValue >= 1000) {
-    return new Intl.NumberFormat('en-US', {
+    return new Intl.NumberFormat(language, {
       style: 'currency',
       currency,
       notation: 'compact',
@@ -61,7 +61,7 @@ function formatAxisCurrency(value: number, currency: string): string {
       .replace('K', 'k')
   }
 
-  return new Intl.NumberFormat('en-US', {
+  return new Intl.NumberFormat(language, {
     style: 'currency',
     currency,
     maximumFractionDigits: 0,
@@ -69,7 +69,7 @@ function formatAxisCurrency(value: number, currency: string): string {
 }
 
 function formatOptionalPercent(value: number | null | undefined): string {
-  return value == null ? '-' : `${value.toFixed(1)}%`
+  return value == null ? '-' : `${formatDecimal(value, 1)}%`
 }
 
 function KpiCell({ label, value }: { label: string; value: string }) {
@@ -83,6 +83,7 @@ function KpiCell({ label, value }: { label: string; value: string }) {
 
 export default function ProductAnalytics() {
   const { asin = '' } = useParams()
+  const { state } = useLocation()
   const { t, language } = useTranslation()
   const { datePreset, customStartDate, customEndDate, accountIds, resetDashboard } = useFilterStore()
   const dateRange = getFilterDateRange({ datePreset, customStartDate, customEndDate })
@@ -199,6 +200,7 @@ export default function ProductAnalytics() {
         <div className="space-y-2">
           <Link
             to="/performance?tab=per-asin"
+            state={{ productTable: state?.productTable }}
             className="inline-flex items-center gap-1.5 text-sm text-muted-foreground hover:text-foreground"
           >
             <ArrowLeft className="h-4 w-4" />
@@ -260,7 +262,7 @@ export default function ProductAnalytics() {
                 />
                 <KpiCell
                   label="BSR"
-                  value={kpiRow.current_bsr != null ? kpiRow.current_bsr.toLocaleString() : '—'}
+                  value={kpiRow.current_bsr != null ? formatNumber(kpiRow.current_bsr) : '—'}
                 />
                 <KpiCell
                   label={t('analytics.tableAdSpend')}
@@ -304,7 +306,7 @@ export default function ProductAnalytics() {
                         <p className="text-xs text-muted-foreground">{t('analytics.tableScore')}</p>
                         <p className="mt-2 text-xl font-semibold tabular-nums">
                           {trendProduct.trend_score > 0 ? '+' : ''}
-                          {trendProduct.trend_score.toFixed(1)}
+                          {formatDecimal(trendProduct.trend_score, 1)}
                         </p>
                       </div>
                       <div className="rounded-lg border p-3">
@@ -382,7 +384,8 @@ export default function ProductAnalytics() {
                         tickCount={6}
                         axisLine={false}
                         tickLine={false}
-                        tickFormatter={(value) => currency ? formatAxisCurrency(Number(value), currency) : "—"}
+                        width={80}
+                        tickFormatter={(value) => currency ? formatAxisCurrency(Number(value), currency, language) : "—"}
                       />
                       <Tooltip
                         labelFormatter={(_label, payload) => payload?.[0]?.payload?.displayDate || ''}
@@ -442,7 +445,8 @@ export default function ProductAnalytics() {
                         tickCount={6}
                         axisLine={false}
                         tickLine={false}
-                        tickFormatter={(value) => currency ? formatAxisCurrency(Number(value), currency) : "—"}
+                        width={80}
+                        tickFormatter={(value) => currency ? formatAxisCurrency(Number(value), currency, language) : "—"}
                       />
                       <Tooltip
                         labelFormatter={(_label, payload) => payload?.[0]?.payload?.displayDate || ''}

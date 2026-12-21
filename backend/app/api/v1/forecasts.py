@@ -1,5 +1,6 @@
 """Forecasting endpoints."""
 import logging
+import re
 from typing import List, Optional
 from datetime import date, timedelta
 from uuid import UUID
@@ -264,6 +265,12 @@ async def generate_forecast(
     asin: Optional[str] = None,
 ):
     """Generate a new forecast."""
+    if asin is not None:
+        asin = asin.strip().upper()
+        if asin and not re.fullmatch(r"[A-Z0-9]{10}", asin):
+            raise HTTPException(status_code=422, detail="ASIN must contain 10 letters or digits.")
+    if not 1 <= horizon_days <= 90:
+        raise HTTPException(status_code=422, detail="Choose a forecast horizon between 1 and 90 days.")
     # Verify account belongs to organization
     result = await db.execute(
         select(AmazonAccount)

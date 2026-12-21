@@ -1,5 +1,5 @@
 import io
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -69,6 +69,7 @@ async def test_generate_forecast_for_asin_with_limited_daily_history():
     assert session.refreshed is True
     assert forecast.asin == "B0TESTASIN"
     assert len(forecast.predictions) == 14
+    assert forecast.predictions[0]["date"] == (datetime.now(timezone.utc).date() + timedelta(days=1)).isoformat()
     assert forecast.data_quality_notes is not None
     assert "Less than 28 days of data" in forecast.data_quality_notes
     assert "Using simplified model due to limited history" in forecast.data_quality_notes
@@ -267,7 +268,9 @@ def test_exports_keep_forecast_without_model_accuracy(language, monkeypatch):
     from app.services import forecast_pdf_service as pdf
     from app.services.forecast_export_service import ForecastExportContext, _build_ai_payload
 
-    forecast = _fake_forecast([{"date": "2026-06-02", "value": 100.0}], horizon_days=1)
+    tomorrow = datetime.now(timezone.utc).date() + timedelta(days=1)
+    forecast = _fake_forecast([{"date": tomorrow.isoformat(), "value": 100.0}], horizon_days=1)
+    forecast.generated_at = datetime.now(timezone.utc)
     forecast.confidence_interval = 0.95
     forecast.data_quality_notes = ["Short history — fewer than 12 months limits reliability"]
     context = ForecastExportContext(forecast, "Acme", language, "corporate", [])
@@ -296,3 +299,49 @@ def test_exports_keep_forecast_without_model_accuracy(language, monkeypatch):
     assert document.startswith(b"%PDF") and "EUR 100.00" in cells
     for term in ("MAPE", "RMSE", "Confidence", "Confidenza", "Affidabilità", "Reliability"):
         assert not any(term in cell for cell in cells)
+
+
+@pytest.mark.asyncio
+async def test_invalid_forecast_asin_is_rejected_before_database_access():
+    from app.api.v1.forecasts import generate_forecast
+    from fastapi import HTTPException
+
+    with pytest.raises(HTTPException) as error:
+        await generate_forecast(uuid4(), asin="ABC")
+    assert error.value.status_code == 422
+
+
+def test_saved_forecast_excludes_elapsed_days_from_workbook_peak_and_deck():
+    from app.api.v1.exports import _forecast_summary_lines
+
+    today = datetime.now(timezone.utc).date()
+    predictions = [{"date": (today + timedelta(days=d)).isoformat(), "value": amount}
+                   for d, amount in [(1, 27), (-1, 400), (0, 100), (2, 33)]]
+    fc = _fake_forecast(predictions, 4, model_used="simple")
+    fc.generated_at = datetime.combine(today, datetime.min.time())
+    book = load_workbook(io.BytesIO(build_forecast_workbook_bytes(fc, "Example", template="clean", language="en")))
+    summary = {r[1]: r[2] for r in book.worksheets[0].values}
+    assert summary["Original forecast total"] == 560
+    assert summary["Remaining forecast"] == 60
+    assert summary["Peak Value"] == 33
+    assert summary["Peak Day"].startswith(predictions[3]["date"])
+    assert [r[-1] for r in list(book.worksheets[1].values)[1:]] == [
+        "Elapsed / excluded", "Elapsed / excluded", "Included", "Included",
+    ]
+    line, = _forecast_summary_lines([fc], lambda en, it: en, str, str)
+    assert "60.0 total" in line and predictions[0]["date"] in line
+    from app.services.forecast_export_service import ForecastExportContext, _build_ai_payload
+
+    fc.confidence_interval = 0.95
+    context = ForecastExportContext(fc, "Example", "en", "clean", [])
+    payload = _build_ai_payload(context)
+    assert payload["predictions"] == [predictions[0], predictions[3]]
+    assert payload["metrics"]["total_predicted"] == 60
+    assert payload["horizon_days"] == 2
+
+    fc.predictions = predictions[1:3]
+    with pytest.raises(ValueError, match="Forecast expired"):
+        _build_ai_payload(context)
+    assert _forecast_summary_lines([fc], lambda en, it: en, str, str) == []
+    book = load_workbook(io.BytesIO(build_forecast_workbook_bytes(fc, "Example", template="clean", language="en")))
+    assert "Expired forecast" in [r[1] for r in book.worksheets[0].values]

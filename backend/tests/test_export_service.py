@@ -480,6 +480,42 @@ async def test_sales_exports_keep_currency_in_summary_trends_and_product_shares(
         revenue = [r for r in collected["summary_rows"] if r["metric"] == service._text("en", "revenue_confirmed")]
         assert {(r["unit"], r["current_value"]) for r in revenue} == {("EUR", 17), ("GBP", 29)}
 
+        # One published day and one provisional day, with a late ASIN also
+        # awaiting publication. A second currency must not affect EUR shares.
+        connection.exec_driver_sql(
+            "UPDATE sales_data SET asin_report_at = '2026-08-02' WHERE account_id = ? AND asin = ?",
+            (scopes[0].hex, DAILY_TOTAL_ASIN),
+        )
+        tomorrow = date(2026, 8, 2)
+        connection.exec_driver_sql("INSERT INTO sales_data VALUES (?,?,?,?,?,?,?,?,?,?,NULL,NULL)",
+                                   (scopes[0].hex, tomorrow, "A", "SKU", "EUR", 3, None, 1, None, 1))
+        for read in (service._sales_product_rows, service._sales_category_rows):
+            rows = await read(scopes, day, tomorrow)
+            assert sorted(r["revenue_share"] for r in rows if r["currency"] == "EUR") == [15, 85]
+            assert [r["revenue_share"] for r in rows if r["currency"] == "GBP"] == [100]
+        accounts[0].account_type = "seller"
+        service._get_accounts = AsyncMock(return_value=accounts[:1])
+        import io
+        import zipfile
+        import csv
+        from openpyxl import load_workbook
+        workbook, _ = await service.generate_excel_bundle(uuid4(), ["sales"], day, tomorrow, include_comparison=False)
+        wb = load_workbook(io.BytesIO(workbook))
+        for name in ("Sales Trend", "Product Performance", "Category Breakdown"):
+            assert "ASIN reports 1/2 days" in wb[name]["A2"].value
+        zipped, _ = await service.generate_csv_package(uuid4(), "sales", day, tomorrow, include_comparison=False)
+        with zipfile.ZipFile(io.BytesIO(zipped)) as archive:
+            def rows(name):
+                return list(csv.DictReader(io.StringIO(archive.read(name).decode("utf-8-sig"))))
+
+            for name in ("02_product_performance.csv", "03_category_breakdown.csv"):
+                assert sorted(float(r["Revenue Share %"]) for r in rows(name)) == [15, 85]
+            metrics = {(r["Section"], r["Metric"]): r["Current Value"] for r in rows("00_summary.csv")}
+            assert float(metrics["Additional daily estimate", "Revenue"]) == 3
+            assert float(metrics["Reported ASINs", "Revenue"]) == 17
+            assert float(metrics["Provisional ASINs", "Revenue"]) == 3
+
+
 def test_powerpoint_keeps_native_kpis_and_trend_charts_per_currency():
     class MixedExport(_FakeExportService):
         async def _sales_summary(self, *args):
