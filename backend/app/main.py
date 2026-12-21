@@ -53,6 +53,7 @@ async def lifespan(app: FastAPI):
                 run_daily_sync_all,
                 run_market_snapshot_all,
                 run_pending_advertising_reports,
+                run_pending_seller_returns,
                 run_pending_vendor_inventory_reports,
                 run_pending_vendor_sales_reports,
                 run_recent_orders_sync_all,
@@ -110,6 +111,12 @@ async def lifespan(app: FastAPI):
                 max_instances=1,
                 coalesce=True,
                 misfire_grace_time=3600,
+            )
+            scheduler.add_job(
+                run_pending_seller_returns,
+                CronTrigger(hour=(settings.INPROCESS_SYNC_HOUR_UTC + 5) % 24, minute=27, timezone="UTC"),
+                id="seller-returns-recovery", executor="report_recovery", max_instances=1,
+                coalesce=True, misfire_grace_time=3600,
             )
             scheduler.add_job(
                 run_ads_history,

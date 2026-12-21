@@ -218,7 +218,8 @@ export default function BrandAnalysis() {
   const rerunPending = !!selectedJobId && history.some(job => job.id === reruns[selectedJobId] && isJobInFlight(job))
   const source = selectedJob ? reportSource(selectedJob) : null
   const uploaded = selectedJob?.source_files ?? []
-  const hasPair = [2024, 2025].every(year => uploaded.some(file => file.year === year))
+  const missingYears = [2024, 2025].filter(year => !uploaded.some(file => file.year === year))
+  const hasPair = missingYears.length === 0
   const needsFiles = source === 'manual' && !hasPair
   const activeTab = tab ?? (needsFiles || (source === 'manual' && selectedJob?.status === 'pending') ||
     (selectedJob?.status === 'waiting_for_user_action' && source !== 'helium10') ? 'files' : 'overview')
@@ -349,9 +350,23 @@ export default function BrandAnalysis() {
   const partialMarket = selectedJob?.metrics?.partial_market as Record<string, { received: number; expected: number; matched: number }> | undefined
   const prospect = selectedJob?.metrics?.prospect as { source?: { scope?: string } } | undefined
   const errorKey = selectedJob?.error_code ? `brandAnalysis.errorCode.${selectedJob.error_code}` : null
-  const errorText = errorKey && t(errorKey) !== errorKey ? t(errorKey)
+  const interrupted = selectedJob?.status === 'failed' && (
+    selectedJob.progress_step === 'Stalled' || selectedJob.error_message?.includes('stalled before completion'))
+  const errorText = interrupted ? (uiLanguage === 'it'
+    ? 'L’elaborazione si è interrotta prima di completare il report.'
+    : 'Processing stopped before the report was complete.')
+    : errorKey && t(errorKey) !== errorKey ? t(errorKey)
     : selectedJob?.error_message === 'No products in the uploaded exports match the requested brand.'
       ? t('brandAnalysis.mismatch') : selectedJob?.error_message
+  const limitations = (selectedJob?.limitations ?? selectedJob?.metrics?.limitations) as { items?: { area?: string }[] } | undefined
+  const completeness = selectedJob?.metrics?.data_completeness as { missing_optional_fields_2025?: string[] } | undefined
+  const areas = Array.isArray(limitations?.items) ? limitations.items.map(item => item?.area) : []
+  const optional = Array.isArray(completeness?.missing_optional_fields_2025) ? completeness.missing_optional_fields_2025 : []
+  const limitedFields = [...new Set([...areas, ...optional])].filter((area): area is string => !!area)
+    .map(area => {
+      const key = 'brandAnalysis.field.' + area
+      return t(key) === key ? area.replace(/_/g, ' ') : t(key)
+    })
   const checkpoint = selectedJob?.progress_step?.match(/^Catalog (\d+) \((\d+)\/(\d+) ASIN\)$/)
   const waiting = selectedJob?.status === 'waiting_for_user_action'
   const historyColumns: ReportColumn<BrandAnalysisListItem>[] = [
@@ -360,6 +375,7 @@ export default function BrandAnalysis() {
       cell: job => (
         <span className="flex min-w-0 items-center gap-2 text-sm font-medium">
           <span className="break-words text-left [overflow-wrap:anywhere]">{job.brand_name}</span>
+          <span className="font-mono text-xs text-muted-foreground">#{job.id.slice(0, 8)}</span>
           <ChevronRight className="size-3.5 shrink-0 text-muted-foreground" />
         </span>
       ),
@@ -650,7 +666,7 @@ export default function BrandAnalysis() {
                     {[t(`brandAnalysis.source.${source}`), source === 'internal' && reportAccount?.account_name,
                       source !== 'internal' && selectedJob.download_ready && t('brandAnalysis.estimates'),
                       source === 'internal' && selectedJob.market_type === 'asin' && t('brandAnalysis.scope.asin'),
-                      selectedJob.language?.toUpperCase(), formatDate(selectedJob.created_at)].filter(Boolean).join(' · ')}
+                      selectedJob.language?.toUpperCase(), formatDate(selectedJob.created_at), '#' + selectedJob.id.slice(0, 8)].filter(Boolean).join(' · ')}
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
@@ -675,6 +691,24 @@ export default function BrandAnalysis() {
                   )}
                 </div>
               </div>
+              {selectedJob.download_ready && (limitedFields.length > 0 || selectedJob.status === 'completed_with_limitations') &&
+                <div className="flex flex-wrap items-center gap-2 rounded-md border border-amber-500/50 p-3 text-sm">
+                  <p className="min-w-0 flex-1 basis-60 break-words">
+                    <strong>{uiLanguage === 'it' ? 'Dati mancanti o parziali' : 'Missing or partial data'}</strong>
+                    {limitedFields.length > 0 && ' · ' + limitedFields.join(', ')}
+                  </p>
+                  {!partialMarket && <Button variant="outline" size="sm" onClick={() => setTab('data')}>
+                    {uiLanguage === 'it' ? 'Vedi limiti dei dati' : 'Review data limitations'}
+                  </Button>}
+                </div>}
+              {needsFiles && !isRunning && <p role="status" className="text-sm">
+                {uiLanguage === 'it'
+                  ? 'Carica gli export annuali mancanti (' + missingYears.join(', ') + ') in CSV o XLSX. Quando entrambi i file sono pronti, avvia l’elaborazione.'
+                  : 'Upload the missing annual exports (' + missingYears.join(', ') + ') as CSV or XLSX. Start processing once both files are ready.'}
+              </p>}
+              {interrupted && !needsFiles && <p className="text-sm">{uiLanguage === 'it'
+                ? 'Premi Avvia elaborazione per riprovare con gli stessi dati.'
+                : 'Start processing again to retry with the same inputs.'}</p>}
               {selectedJob.download_ready && <p className="text-xs text-muted-foreground">{t('brandAnalysis.cta.rerunHint')}</p>}
               {pendingUpload && <p role="status" className="text-sm text-muted-foreground">{t('brandAnalysis.pendingUpload')}</p>}
               {isRunning && (
@@ -803,7 +837,8 @@ export default function BrandAnalysis() {
                         openReport(job.id)
                         if (reportSource(job) !== 'manual' || job.source_years.length === 2) startMutation.mutate(job.id)
                       }}
-                      aria-label={t('brandAnalysis.history.restart')}>
+                      aria-label={reportSource(job) === 'manual' && job.source_years.length < 2
+                        ? t('brandAnalysis.upload.title') : t('brandAnalysis.history.restart')}>
                       <RefreshCw className="size-4" />
                     </Button>
                   )}

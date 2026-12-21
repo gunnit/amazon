@@ -5,7 +5,7 @@ import io
 import logging
 import zipfile
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 from uuid import UUID
 
@@ -39,7 +39,14 @@ TR = {
         "forecast_model": "Forecast Model",
         "forecast_horizon": "Forecast Horizon",
         "currency": "Currency",
-        "total_predicted": "Total Predicted Value",
+        "total_predicted": "Remaining forecast",
+        "cutoff": "As of (UTC)",
+        "remaining": "Remaining period",
+        "expired": "Expired forecast",
+        "status": "Period",
+        "elapsed": "Elapsed / excluded",
+        "included": "Included",
+        "saved_total": "Original forecast total",
         "avg_daily": "Average Daily Value",
         "avg_monthly": "Average Monthly Value",
         "peak_day": "Peak Day",
@@ -77,7 +84,14 @@ TR = {
         "forecast_model": "Modello Previsione",
         "forecast_horizon": "Orizzonte Previsione",
         "currency": "Valuta",
-        "total_predicted": "Valore Totale Previsto",
+        "total_predicted": "Previsione residua",
+        "cutoff": "Al (UTC)",
+        "remaining": "Periodo residuo",
+        "expired": "Previsione scaduta",
+        "status": "Periodo",
+        "elapsed": "Trascorso / escluso",
+        "included": "Incluso",
+        "saved_total": "Totale previsione originale",
         "avg_daily": "Valore Medio Giornaliero",
         "avg_monthly": "Media Mensile",
         "peak_day": "Giorno di Picco",
@@ -144,13 +158,15 @@ class ForecastExportService:
         language: str,
         include_insights: bool,
     ) -> ForecastExportJob:
-        await self._get_forecast_context(
+        context = await self._get_forecast_context(
             org_id=org_id,
             forecast_id=forecast_id,
             template=template,
             language=language,
         )
 
+        if include_insights and not remaining_forecast(context.forecast, datetime.now(timezone.utc).date())[1]:
+            raise ValueError("Forecast expired. Generate a new forecast for insights.")
         if include_insights and not settings.ANTHROPIC_API_KEY:
             raise ValueError("ANTHROPIC_API_KEY is not configured")
 
@@ -240,6 +256,18 @@ class ForecastExportService:
         ]
 
 
+def remaining_forecast(forecast: Forecast, as_of: date) -> tuple[list, list, bool]:
+    """Keep the saved series intact. Monthly points represent whole calendar months."""
+    predictions = sorted(forecast.predictions or [], key=lambda p: str(p["date"]))
+    dates = [date.fromisoformat(str(p["date"])[:10]) for p in predictions]
+    monthly = forecast.model_used == "monthly" or _is_monthly(dates) or (
+        len(dates) == 2 and (dates[1] - dates[0]).days >= 20
+    )
+    cutoff = max(as_of, forecast.generated_at.date()) if forecast.generated_at else as_of
+    start = cutoff.replace(day=1) if monthly else cutoff + timedelta(days=1)
+    return predictions, [p for p, day in zip(predictions, dates) if day >= start], monthly
+
+
 def build_forecast_workbook_bytes(
     forecast: Forecast,
     account_name: str,
@@ -248,31 +276,23 @@ def build_forecast_workbook_bytes(
     language: str,
 ) -> bytes:
     """Build the Excel workbook bytes for a forecast export."""
-    from datetime import datetime as dt
-
     lang = "it" if language == "it" else "en"
     style = TEMPLATES.get(template, TEMPLATES["corporate"])
     renderer = ExcelTemplateRenderer(style)
     t = TR[lang]
 
-    predictions = forecast.predictions or []
+    as_of = datetime.now(timezone.utc).date()
+    predictions, remaining, is_monthly = remaining_forecast(forecast, as_of)
     forecast_type = forecast.forecast_type or "sales"
     model_used = forecast.model_used or "prophet"
     horizon = forecast.forecast_horizon_days or 30
 
-    values = [p["value"] for p in predictions]
+    values = [p["value"] for p in remaining]
     total = sum(values)
-    avg_daily = total / len(values) if values else 0
-    peak_idx = values.index(max(values)) if values else 0
-    peak_pred = predictions[peak_idx] if predictions else None
-
-    def _to_date(value):
-        from datetime import date as d
-
-        return d.fromisoformat(value) if isinstance(value, str) else value
-
-    pred_dates = [_to_date(p["date"]) for p in predictions]
-    is_monthly = _is_monthly(pred_dates)
+    peak_pred = max(remaining, key=lambda p: p["value"], default=None)
+    date_length = 7 if is_monthly else 10
+    period = (f"{str(remaining[0]['date'])[:date_length]} – {str(remaining[-1]['date'])[:date_length]}"
+              if remaining else t["expired"])
 
     if is_monthly:
         months = max(1, round(horizon / 30))
@@ -281,9 +301,7 @@ def build_forecast_workbook_bytes(
         horizon_label = f"{horizon} {t['days_suffix']}"
 
     def _day_name(date_str: str) -> str:
-        from datetime import date as d
-
-        dt_obj = d.fromisoformat(date_str) if isinstance(date_str, str) else date_str
+        dt_obj = date.fromisoformat(date_str) if isinstance(date_str, str) else date_str
         return t["day_names"][dt_obj.weekday()]
 
     def _label(labels: dict, raw: str) -> str:
@@ -296,7 +314,7 @@ def build_forecast_workbook_bytes(
     generated_str = (
         forecast.generated_at.strftime("%Y-%m-%d %H:%M")
         if forecast.generated_at
-        else dt.utcnow().strftime("%Y-%m-%d %H:%M")
+        else datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M")
     )
     next_row = renderer.write_title_banner(
         ws_summary,
@@ -309,11 +327,13 @@ def build_forecast_workbook_bytes(
             (t["generated_at"], generated_str),
             (t["forecast_model"], _label(t["model_labels"], model_used)),
             (t["forecast_horizon"], horizon_label),
+            (t["cutoff"], as_of.isoformat()),
+            (t["remaining"], period),
             (t["currency"], "EUR"),
         ],
     )
 
-    # Monthly (vendor) forecasts must not be labelled as daily averages or
+    # Monthly forecasts must not be labelled as daily averages or
     # carry a day-of-week peak — those are meaningless at monthly cadence.
     avg_label = t["avg_monthly"] if is_monthly else t["avg_daily"]
     peak_label = t["peak_month"] if is_monthly else t["peak_day"]
@@ -323,17 +343,23 @@ def build_forecast_workbook_bytes(
             else f"{peak_pred['date']} ({_day_name(peak_pred['date'])})"
         )
     else:
-        peak_cell = "N/A"
+        peak_cell = "—"
 
     summary_columns = ["section", "metric", "current_value"]
     summary_headers = [t["section"], t["metric"], t["value"]]
     summary_rows = [
-        {"section": t["forecast_summary"], "metric": t["total_predicted"], "current_value": round(total, 2)},
-        {"section": t["forecast_summary"], "metric": avg_label, "current_value": round(avg_daily, 2)},
-        {"section": t["forecast_summary"], "metric": peak_label, "current_value": peak_cell},
-        {"section": t["forecast_summary"], "metric": t["peak_value"], "current_value": round(peak_pred["value"], 2) if peak_pred else "N/A"},
+        {"section": t["forecast_summary"], "metric": t["saved_total"],
+         "current_value": round(sum(p["value"] for p in predictions), 2) if predictions else None},
+        {"section": t["remaining"], "metric": t["total_predicted"], "current_value": round(total, 2) if values else None},
+        {"section": t["remaining"], "metric": avg_label, "current_value": round(total / len(values), 2) if values else None},
+        {"section": t["remaining"], "metric": peak_label, "current_value": peak_cell},
+        {"section": t["remaining"], "metric": t["peak_value"], "current_value": round(peak_pred["value"], 2) if peak_pred else None},
     ]
     renderer.write_summary_sheet(ws_summary, summary_rows, summary_columns, summary_headers, start_row=next_row)
+
+    ws_summary.column_dimensions["A"].width = 30
+    ws_summary.column_dimensions["B"].width = 38
+    ws_summary.column_dimensions["C"].width = 28
 
     data_sheet_title = t["data_sheet_monthly"] if is_monthly else t["data_sheet"]
     ws_data = wb.create_sheet(title=data_sheet_title[:31])
@@ -344,11 +370,14 @@ def build_forecast_workbook_bytes(
     else:
         data_columns = ["date", "day_of_week", "predicted_value", "lower_bound", "upper_bound", "currency"]
         data_headers = [t["date"], t["day_of_week"], t["predicted_value"], t["lower_bound"], t["upper_bound"], t["currency_col"]]
+    data_columns.append("status")
+    data_headers.append(t["status"])
     data_rows = []
-    for p in predictions:
+    for i, p in enumerate(predictions):
         pred_date = p["date"]
         row = {
             "date": pred_date if isinstance(pred_date, str) else pred_date.isoformat(),
+            "status": t["included"] if i >= len(predictions) - len(remaining) else t["elapsed"],
             "predicted_value": round(p["value"], 2),
             "lower_bound": round(max(0.0, p.get("lower", p["value"] * 0.8)), 2),
             "upper_bound": round(p.get("upper", p["value"] * 1.2), 2),
@@ -382,8 +411,7 @@ def build_forecast_excel_filename(
     return f"inthezon_forecast_{safe_name}_{forecast_type}_{horizon}d_{style.name}_{today}_{lang}.xlsx"
 
 
-def _build_metrics(forecast: Forecast) -> Dict[str, Optional[float | str]]:
-    predictions = forecast.predictions or []
+def _build_metrics(predictions: list) -> Dict[str, Optional[float | str]]:
     values = [p["value"] for p in predictions]
     total = sum(values)
     avg_daily = total / len(values) if values else 0
@@ -399,7 +427,9 @@ def _build_metrics(forecast: Forecast) -> Dict[str, Optional[float | str]]:
 
 def _build_ai_payload(context: ForecastExportContext) -> Dict[str, Any]:
     forecast = context.forecast
-    predictions = forecast.predictions or []
+    _, predictions, monthly = remaining_forecast(forecast, datetime.now(timezone.utc).date())
+    if not predictions:
+        raise ValueError("Forecast expired. Generate a new forecast for insights.")
     historical = [
         {"date": point.date.isoformat(), "value": point.value}
         for point in context.historical
@@ -409,10 +439,11 @@ def _build_ai_payload(context: ForecastExportContext) -> Dict[str, Any]:
         "asin": forecast.asin,
         "forecast_type": forecast.forecast_type or "sales",
         "model_used": forecast.model_used or "prophet",
-        "horizon_days": forecast.forecast_horizon_days or 30,
+        "horizon_days": len(predictions) * (30 if monthly else 1),
+        "monthly": monthly,
         "confidence_interval": float(forecast.confidence_interval or 0.95),
         "generated_at": forecast.generated_at.isoformat() if forecast.generated_at else None,
-        "metrics": _build_metrics(forecast),
+        "metrics": _build_metrics(predictions),
         "historical_data": historical,
         "predictions": predictions,
     }
@@ -494,30 +525,27 @@ def process_forecast_export_job(job_id: str):
 
                     await _set_progress("Generating AI insights...", 70)
                     ai_service = ForecastInsightsAnalysisService(settings.ANTHROPIC_API_KEY)
+                    payload = _build_ai_payload(context)
                     analysis = ai_service.analyze(
-                        forecast_data=_build_ai_payload(context),
+                        forecast_data=payload,
                         language=job.language,
                     )
 
                     await _set_progress("Creating PDF report...", 85)
                     title = "Forecast Insights Report" if job.language != "it" else "Report Insight Forecast"
-                    pred_dates = [
-                        date.fromisoformat(p["date"]) if isinstance(p["date"], str) else p["date"]
-                        for p in (context.forecast.predictions or [])
-                    ]
                     pdf_bytes = ForecastInsightsPdfBuilder(
                         title=title,
                         account_name=context.account_name,
                         asin=context.forecast.asin,
                         forecast_type=context.forecast.forecast_type or "sales",
                         model_used=context.forecast.model_used or "prophet",
-                        horizon_days=context.forecast.forecast_horizon_days or 30,
+                        horizon_days=payload["horizon_days"],
                         confidence_interval=float(context.forecast.confidence_interval or 0.95),
                         generated_at=context.forecast.generated_at,
-                        metrics=_build_metrics(context.forecast),
+                        metrics=payload["metrics"],
                         analysis=analysis,
                         language=job.language,
-                        is_monthly=_is_monthly(pred_dates),
+                        is_monthly=payload["monthly"],
                     ).build()
 
                 await _set_progress("Packaging files...", 95)

@@ -28,6 +28,9 @@ from sqlalchemy.ext.asyncio import (
 )
 
 from app.config import settings
+from app.services.alert_delivery import (
+    destinations, eligible_emails, finish_state, member_preferences, pending_state,
+)
 from app.core.sync_health import build_sync_incident, normalize_sync_failure_conditions
 
 logger = logging.getLogger(__name__)
@@ -72,15 +75,6 @@ def _serialize_detail(value: Any) -> Any:
 def _chunked(items: List[Any], size: int) -> Iterable[List[Any]]:
     for index in range(0, len(items), size):
         yield items[index:index + size]
-
-
-def _has_delivery_target(rule) -> bool:
-    channels = set(rule.notification_channels or [])
-    if "email" in channels and rule.notification_emails:
-        return True
-    if "webhook" in channels and rule.webhook_url:
-        return True
-    return False
 
 
 def _build_batch_payload(rule, alerts) -> tuple[str, Dict[str, Any]]:
@@ -184,6 +178,7 @@ async def _create_alert(
         is_read=False,
         last_seen_at=now,
         notification_status="pending",
+        delivery_state=pending_state(destinations(rule)),
     )
     db.add(alert)
     rule.last_triggered_at = now
@@ -542,84 +537,109 @@ def _deliverable_rule():
     from app.models.alert import AlertRule
     from app.services.brand_intelligence_service import BRAND_INTELLIGENCE_READY_ALERT_TYPE
 
-    return settings.ENABLE_WEEKLY_BRAND_INTELLIGENCE or AlertRule.alert_type != BRAND_INTELLIGENCE_READY_ALERT_TYPE
+    return and_(
+        AlertRule.is_enabled.is_(True),
+        AlertRule.archived_at.is_(None),
+        settings.ENABLE_WEEKLY_BRAND_INTELLIGENCE or AlertRule.alert_type != BRAND_INTELLIGENCE_READY_ALERT_TYPE,
+    )
+
+
+def _pending_delivery(cutoff):
+    from app.models.alert import Alert
+    return and_(
+        Alert.resolved_at.is_(None),
+        or_(
+            Alert.notification_status.in_(["pending", "failed", "partial"]),
+            and_(Alert.notification_status == "queued", Alert.last_notification_attempt_at < cutoff),
+        ),
+    )
+
+
+async def _deliver_batch(service, rule, alerts, preferences):
+    """Send one private batch per eligible destination, never resending successes."""
+    targets = destinations(rule)
+    eligible = set(eligible_emails(rule, preferences))
+    pending = defaultdict(list)
+    before = {}
+    for alert in alerts:
+        initial = alert.delivery_state if alert.delivery_state is not None else pending_state(targets)
+        before[alert.id] = {key: dict(row) for key, row in initial.items()}
+        for key, row in before[alert.id].items():
+            if row["status"] not in ("pending", "failed"):
+                continue
+            target = targets.get(key)
+            if (not rule.is_enabled or rule.archived_at or target is None
+                    or (target.channel == "email" and target.address not in eligible)):
+                row["status"] = "skipped"
+                continue
+            pending[key].append(alert)
+
+    for key, batch in pending.items():
+        target = targets[key]
+        message, details = _build_batch_payload(rule, batch)
+        try:
+            results = await service.send_alert(
+                rule.alert_type,
+                message,
+                _serialize_detail(details),
+                [target.channel],
+                [target.address] if target.channel == "email" else None,
+                target.address if target.channel == "webhook" else None,
+                from_email=settings.SENDGRID_FROM_EMAIL,
+            )
+            sent = results.get(target.channel, False)
+        except Exception as exc:  # never persist provider responses or recipient addresses
+            logger.warning("Alert %s delivery failed (%s)", target.channel, type(exc).__name__)
+            sent = False
+        for alert in batch:
+            before[alert.id][key]["status"] = "sent" if sent else "failed"
+            alert.last_notification_attempt_at = datetime.utcnow()
+            if sent:
+                alert.notification_sent_at = alert.last_notification_attempt_at
+
+    for alert in alerts:
+        finish_state(alert, before[alert.id])
+    return sum(alert.notification_status == "sent" for alert in alerts)
 
 
 async def _deliver_pending_alerts(db) -> int:
-    """Deliver unsent alerts through their rule's channels, inline.
-
-    Replaces the Celery ``send_alert`` fan-out: without a broker the delivery
-    happens in the same run, so statuses go straight to sent/failed/skipped.
-    """
+    """Recheck eligibility after evaluation and serialize each batch with rule edits."""
     from app.models.alert import Alert, AlertRule
     from app.services.notification_service import NotificationService
 
-    retry_cutoff = datetime.utcnow() - DELIVERY_RETRY_AFTER
-    pending_result = await db.execute(
-        select(Alert, AlertRule)
+    cutoff = datetime.utcnow() - DELIVERY_RETRY_AFTER
+    candidates = await db.execute(
+        select(Alert.rule_id, Alert.account_id, Alert.id)
         .join(AlertRule, Alert.rule_id == AlertRule.id)
-        .where(
-            _deliverable_rule(),
-            Alert.resolved_at.is_(None),
-            or_(
-                Alert.notification_status.in_(["pending", "failed"]),
-                and_(
-                    Alert.notification_status == "queued",
-                    Alert.last_notification_attempt_at.is_not(None),
-                    Alert.last_notification_attempt_at < retry_cutoff,
-                ),
-            ),
-        )
+        .where(_deliverable_rule(), _pending_delivery(cutoff))
         .order_by(Alert.triggered_at.asc())
     )
-    grouped = defaultdict(list)
-    for alert, rule in pending_result.all():
-        account_key = str(alert.account_id) if alert.account_id else "_global"
-        grouped[(str(rule.id), account_key)].append((alert, rule))
+    groups = defaultdict(list)
+    for rule_id, account_id, alert_id in candidates.all():
+        groups[(rule_id, account_id)].append(alert_id)
 
     delivered = 0
-    now = datetime.utcnow()
     service = NotificationService(sendgrid_api_key=settings.SENDGRID_API_KEY)
-    for group_rows in grouped.values():
-        alerts = [row[0] for row in group_rows]
-        rule = group_rows[0][1]
-        if not _has_delivery_target(rule):
-            for alert in alerts:
-                alert.notification_status = "skipped"
-                alert.notification_error = "No valid delivery target configured"
-                alert.last_notification_attempt_at = now
-            continue
-
-        for batch in _chunked(alerts, MAX_ALERTS_PER_BATCH):
-            message, details = _build_batch_payload(rule, batch)
-            try:
-                results = await service.send_alert(
-                    rule.alert_type,
-                    message,
-                    _serialize_detail(details),
-                    rule.notification_channels or [],
-                    rule.notification_emails,
-                    rule.webhook_url,
-                    from_email=settings.SENDGRID_FROM_EMAIL,
-                )
-                sent = any(results.values())
-                failure_reason = service.last_error or "All configured channels failed"
-            except Exception as exc:  # noqa: BLE001
-                sent = False
-                failure_reason = str(exc)
-
-            for alert in batch:
-                alert.last_notification_attempt_at = now
-                if sent:
-                    alert.notification_status = "sent"
-                    alert.notification_sent_at = now
-                    alert.notification_error = None
-                else:
-                    alert.notification_status = "failed"
-                    alert.notification_error = failure_reason
-            if sent:
-                delivered += len(batch)
-
+    for (rule_id, _), ids in groups.items():
+        for batch_ids in _chunked(ids, MAX_ALERTS_PER_BATCH):
+            # Lock in the same order as edits (rule first, then alerts). Reload
+            # the rule because the scheduler keeps objects across commits.
+            rule = await db.scalar(
+                select(AlertRule).where(AlertRule.id == rule_id, _deliverable_rule())
+                .execution_options(populate_existing=True)
+                .with_for_update(skip_locked=True)
+            )
+            if not rule:
+                continue
+            rows = await db.scalars(
+                select(Alert).where(Alert.rule_id == rule_id, Alert.id.in_(batch_ids), _pending_delivery(cutoff))
+                .execution_options(populate_existing=True)
+                .with_for_update(skip_locked=True)
+            )
+            alerts = rows.all()
+            preferences = await member_preferences(db, rule.organization_id) if rule.notification_emails else {}
+            delivered += await _deliver_batch(service, rule, alerts, preferences)
+            await db.commit()
     return delivered
 
 
@@ -643,7 +663,7 @@ async def check_alerts_once(SessionLocal) -> dict:
             await ProductTrendsService(db)._ensure_trend_alert_rule(org_id)
 
         result = await db.execute(
-            select(AlertRule).where(AlertRule.is_enabled == True)  # noqa: E712
+            select(AlertRule).where(AlertRule.is_enabled.is_(True), AlertRule.archived_at.is_(None))
         )
         rules = result.scalars().all()
 
@@ -722,6 +742,8 @@ async def send_daily_digests_once(SessionLocal) -> dict:
                     .where(
                         _deliverable_rule(),
                         AlertRule.organization_id == org.id,
+                        prefs.get("alert_emails", True),
+                        prefs.get("sync_notifications", False) or AlertRule.alert_type != "sync_failure",
                         Alert.triggered_at >= datetime.utcnow() - timedelta(hours=24),
                     )
                     .order_by(Alert.triggered_at.desc())

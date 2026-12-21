@@ -1,7 +1,7 @@
 import { QueryError } from '@/components/QueryError'
 import { useEffect, useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { useLocation, useNavigate } from 'react-router-dom'
+import { Link, useLocation, useNavigate } from 'react-router-dom'
 import {
   BellRing,
   Bell,
@@ -40,18 +40,20 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog'
 import { useToast } from '@/components/ui/use-toast'
-import { alertsApi } from '@/services/api'
+import { accountsApi, alertsApi } from '@/services/api'
+import { AccountPicker } from '@/components/filters/AccountFilter'
+import { matchesRulePreview, recipientList, submittedNumber } from '@/lib/alertForm'
 import { useTranslation } from '@/i18n'
-import { useFilterStore } from '@/store/filterStore'
 import { cn, formatDate, formatNumber } from '@/lib/utils'
 import {
   optimisticallyMarkAlertRead,
-  optimisticallyMarkAllAlertsRead,
   restoreAlertQuerySnapshot,
 } from '@/lib/alertUtils'
-import type { AlertRule, AlertType } from '@/types'
+import type { AlertRule, AlertType, AlertScope } from '@/types'
 
-const ALERT_TYPES: AlertType[] = ['low_stock', 'sync_failure', 'price_change', 'bsr_drop']
+const MANUAL_TYPES: AlertType[] = ['low_stock', 'sync_failure', 'price_change', 'bsr_drop']
+const ALERT_TYPES: AlertType[] = [...MANUAL_TYPES, 'product_trend', 'brand_analysis_ready',
+  'brand_analysis_failed', 'brand_intelligence_ready']
 
 function severityIcon(severity: string) {
   switch (severity) {
@@ -176,14 +178,14 @@ function ruleSummary(
   }
 
   if (rule.alert_type === 'sync_failure') {
-    return t('alerts.ruleSentence.sync_failure')
+    return syncRuleSummary(conditions, t)
   }
 
   if (rule.alert_type === 'product_trend') {
     return t('alerts.ruleSentence.product_trend')
   }
 
-  return ''
+  return ALERT_TYPES.includes(rule.alert_type) ? t(`alerts.typeHelp.${rule.alert_type}`) : t('alerts.automatic')
 }
 
 function ruleRecipients(rule: Pick<AlertRule, 'notification_emails'>, t: (key: string, vars?: Record<string, string | number>) => string) {
@@ -262,23 +264,20 @@ function RuleFormDialog({
     {
       alert_type: alertType,
       conditions: {
-        threshold: Number(threshold),
-        drop_percent: Number(dropPercent),
+        threshold: submittedNumber(threshold, 10),
+        drop_percent: submittedNumber(dropPercent, 20),
         min_price: minPrice === '' ? undefined : Number(minPrice),
         max_price: maxPrice === '' ? undefined : Number(maxPrice),
-        stale_after_hours: Number(staleAfterHours),
-        grace_period_minutes: Number(gracePeriodMinutes),
-        stuck_after_minutes: Number(stuckAfterMinutes),
+        stale_after_hours: submittedNumber(staleAfterHours, 24),
+        grace_period_minutes: submittedNumber(gracePeriodMinutes, 90),
+        stuck_after_minutes: submittedNumber(stuckAfterMinutes, 120),
       },
     },
     t,
     language,
   )
 
-  const emailList = emails
-    .split(',')
-    .map((email) => email.trim())
-    .filter(Boolean)
+  const emailList = recipientList(emails)
 
   const handleSubmit = async () => {
     if (!name.trim()) return
@@ -307,9 +306,9 @@ function RuleFormDialog({
 
     let conditions: Record<string, unknown> = {}
     if (alertType === 'low_stock') {
-      conditions = { threshold: Number(threshold) || 10 }
+      conditions = { threshold: submittedNumber(threshold, 10) }
     } else if (alertType === 'bsr_drop') {
-      conditions = { drop_percent: Number(dropPercent) || 20 }
+      conditions = { drop_percent: submittedNumber(dropPercent, 20) }
     } else if (alertType === 'price_change') {
       conditions = {
         min_price: minPrice !== '' ? Number(minPrice) : null,
@@ -317,26 +316,27 @@ function RuleFormDialog({
       }
     } else if (alertType === 'sync_failure') {
       conditions = {
-        stale_after_hours: Number(staleAfterHours) || 24,
-        grace_period_minutes: Number(gracePeriodMinutes) || 90,
-        stuck_after_minutes: Number(stuckAfterMinutes) || 120,
+        stale_after_hours: submittedNumber(staleAfterHours, 24),
+        grace_period_minutes: submittedNumber(gracePeriodMinutes, 90),
+        stuck_after_minutes: submittedNumber(stuckAfterMinutes, 120),
       }
     }
 
     const payload = {
       name: name.trim(),
       alert_type: alertType,
-      conditions,
-      notification_emails: emailList.length > 0 ? emailList : null,
+      conditions: { ...editRule?.conditions, ...conditions },
+      notification_emails: emailList,
     }
 
     try {
-      if (editRule) {
-        await alertsApi.updateRule(editRule.id, payload)
-        toast({ title: t('alerts.ruleUpdated') })
+      const saved = editRule
+        ? await alertsApi.updateRule(editRule.id, payload)
+        : await alertsApi.createRule(payload)
+      if (!matchesRulePreview(saved, { ...payload, conditions })) {
+        toast({ title: t('alerts.mismatch'), variant: 'destructive' })
       } else {
-        await alertsApi.createRule(payload)
-        toast({ title: t('alerts.ruleCreated') })
+        toast({ title: t(editRule ? 'alerts.ruleUpdated' : 'alerts.ruleCreated') })
       }
       onOpenChange(false)
       onSaved()
@@ -349,8 +349,8 @@ function RuleFormDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-[560px]">
-        <DialogHeader>
+      <DialogContent className="max-h-[calc(100dvh-1rem)] w-[calc(100%-1rem)] min-w-0 grid-cols-[minmax(0,1fr)] overflow-y-auto overscroll-contain p-4 sm:max-w-[560px] sm:p-6">
+        <DialogHeader className="pr-6">
           <DialogTitle>{editRule ? t('alerts.editRule') : t('alerts.addRule')}</DialogTitle>
           <DialogDescription>{t('alerts.ruleFormDesc')}</DialogDescription>
         </DialogHeader>
@@ -380,22 +380,22 @@ function RuleFormDialog({
             </div>
 
             <div className="space-y-2">
-              <Label>{t('alerts.ruleName')}</Label>
+              <Label htmlFor="alert-name">{t('alerts.ruleName')}</Label>
               <Input
-                value={name}
+                id="alert-name" value={name}
                 onChange={(event) => setName(event.target.value)}
                 placeholder={t('alerts.ruleNamePlaceholder')}
               />
             </div>
 
             <div className="space-y-2">
-              <Label>{t('alerts.alertType')}</Label>
-              <Select value={alertType} onValueChange={(value) => setAlertType(value as AlertType)}>
-                <SelectTrigger>
+              <Label htmlFor="alert-type">{t('alerts.alertType')}</Label>
+              <Select disabled={Boolean(editRule)} value={alertType} onValueChange={(value) => setAlertType(value as AlertType)}>
+                <SelectTrigger id="alert-type">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  {ALERT_TYPES.map((type) => (
+                  {MANUAL_TYPES.map((type) => (
                     <SelectItem key={type} value={type}>
                       {t(`alerts.type.${type}`)}
                     </SelectItem>
@@ -414,16 +414,16 @@ function RuleFormDialog({
 
             {alertType === 'low_stock' && (
               <div className="space-y-2">
-                <Label>{t('alerts.threshold')}</Label>
-                <Input type="number" min={0} value={threshold} onChange={(event) => setThreshold(event.target.value)} />
+                <Label htmlFor="alert-threshold">{t('alerts.threshold')}</Label>
+                <Input type="number" min={0} id="alert-threshold" value={threshold} onChange={(event) => setThreshold(event.target.value)} />
                 <p className="text-xs text-muted-foreground">{t('alerts.thresholdHelp')}</p>
               </div>
             )}
 
             {alertType === 'bsr_drop' && (
               <div className="space-y-2">
-                <Label>{t('alerts.dropPercent')}</Label>
-                <Input type="number" min={1} max={100} value={dropPercent} onChange={(event) => setDropPercent(event.target.value)} />
+                <Label htmlFor="alert-dropPercent">{t('alerts.dropPercent')}</Label>
+                <Input type="number" min={1} max={100} id="alert-dropPercent" value={dropPercent} onChange={(event) => setDropPercent(event.target.value)} />
                 <p className="text-xs text-muted-foreground">{t('alerts.dropPercentHelp')}</p>
               </div>
             )}
@@ -431,12 +431,12 @@ function RuleFormDialog({
             {alertType === 'price_change' && (
               <div className="grid gap-4 sm:grid-cols-2">
                 <div className="space-y-2">
-                  <Label>{t('alerts.minPrice')}</Label>
-                  <Input type="number" step="0.01" value={minPrice} onChange={(event) => setMinPrice(event.target.value)} />
+                  <Label htmlFor="alert-minPrice">{t('alerts.minPrice')}</Label>
+                  <Input type="number" step="0.01" id="alert-minPrice" value={minPrice} onChange={(event) => setMinPrice(event.target.value)} />
                 </div>
                 <div className="space-y-2">
-                  <Label>{t('alerts.maxPrice')}</Label>
-                  <Input type="number" step="0.01" value={maxPrice} onChange={(event) => setMaxPrice(event.target.value)} />
+                  <Label htmlFor="alert-maxPrice">{t('alerts.maxPrice')}</Label>
+                  <Input type="number" step="0.01" id="alert-maxPrice" value={maxPrice} onChange={(event) => setMaxPrice(event.target.value)} />
                 </div>
               </div>
             )}
@@ -445,29 +445,29 @@ function RuleFormDialog({
               <div className="space-y-4 rounded-md bg-muted/40 px-3 py-3">
                 <div className="grid gap-4 sm:grid-cols-3">
                   <div className="space-y-2">
-                    <Label>{t('alerts.staleAfterHours')}</Label>
+                    <Label htmlFor="alert-staleAfterHours">{t('alerts.staleAfterHours')}</Label>
                     <Input
                       type="number"
                       min={1}
-                      value={staleAfterHours}
+                      id="alert-staleAfterHours" value={staleAfterHours}
                       onChange={(event) => setStaleAfterHours(event.target.value)}
                     />
                   </div>
                   <div className="space-y-2">
-                    <Label>{t('alerts.gracePeriodMinutes')}</Label>
+                    <Label htmlFor="alert-gracePeriodMinutes">{t('alerts.gracePeriodMinutes')}</Label>
                     <Input
                       type="number"
                       min={0}
-                      value={gracePeriodMinutes}
+                      id="alert-gracePeriodMinutes" value={gracePeriodMinutes}
                       onChange={(event) => setGracePeriodMinutes(event.target.value)}
                     />
                   </div>
                   <div className="space-y-2">
-                    <Label>{t('alerts.stuckAfterMinutes')}</Label>
+                    <Label htmlFor="alert-stuckAfterMinutes">{t('alerts.stuckAfterMinutes')}</Label>
                     <Input
                       type="number"
                       min={1}
-                      value={stuckAfterMinutes}
+                      id="alert-stuckAfterMinutes" value={stuckAfterMinutes}
                       onChange={(event) => setStuckAfterMinutes(event.target.value)}
                     />
                   </div>
@@ -484,18 +484,19 @@ function RuleFormDialog({
             </div>
 
             <div className="space-y-2">
-              <Label>{t('alerts.notificationEmails')}</Label>
+              <Label htmlFor="alert-emails">{t('alerts.notificationEmails')}</Label>
               <Input
-                value={emails}
+                id="alert-emails" value={emails}
                 onChange={(event) => setEmails(event.target.value)}
                 placeholder="email1@example.com, email2@example.com"
               />
               <p className="text-xs text-muted-foreground">{t('alerts.emailsHelp')}</p>
+              <p className="text-xs text-muted-foreground">{t('alerts.preferencePriority')}</p>
             </div>
           </div>
         </div>
 
-        <DialogFooter>
+        <DialogFooter className="sticky -bottom-4 z-10 flex-row justify-end gap-2 border-t bg-background py-3 sm:-bottom-6">
           <Button variant="outline" onClick={() => onOpenChange(false)}>
             {t('common.cancel')}
           </Button>
@@ -517,12 +518,13 @@ function RulesTab() {
   const [editRule, setEditRule] = useState<AlertRule | null>(null)
   const [ruleToDelete, setRuleToDelete] = useState<AlertRule | null>(null)
 
-  const { data: rules = [], isLoading } = useQuery({
+  const { data: rules = [], isLoading, isError, refetch } = useQuery({
     queryKey: ['alert-rules'],
     queryFn: alertsApi.listRules,
   })
 
   const toggleMutation = useMutation({
+    onError: () => toast({ title: t('alerts.ruleSaveFailed'), variant: 'destructive' }),
     mutationFn: ({ id, is_enabled }: { id: string; is_enabled: boolean }) =>
       alertsApi.updateRule(id, { is_enabled }),
     onSuccess: () => {
@@ -532,6 +534,7 @@ function RulesTab() {
   })
 
   const deleteMutation = useMutation({
+    onError: () => toast({ title: t('alerts.ruleSaveFailed'), variant: 'destructive' }),
     mutationFn: (id: string) => alertsApi.deleteRule(id),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['alert-rules'] })
@@ -541,6 +544,7 @@ function RulesTab() {
     },
   })
 
+  if (isError) return <QueryError message={t('alerts.rulesError')} retry={refetch} />
   if (isLoading) {
     return (
       <div className="flex items-center justify-center py-12">
@@ -589,7 +593,7 @@ function RulesTab() {
           {rules.map((rule) => (
             <Card key={rule.id} className={cn('border-border/60', !rule.is_enabled && 'bg-muted/10')}>
               <CardContent className="space-y-5 p-5">
-                <div className="flex items-start justify-between gap-4">
+                <div className="flex flex-wrap items-start justify-between gap-4">
                   <div className="min-w-0 space-y-3">
                     <div className="flex flex-wrap items-center gap-2">
                       {alertTypeBadge(rule.alert_type, t)}
@@ -603,17 +607,21 @@ function RulesTab() {
                     </div>
                   </div>
 
+                  {MANUAL_TYPES.includes(rule.alert_type) ? (
                   <div className="flex items-center gap-3 rounded-full border border-border/70 px-3 py-1.5">
                     <span className="text-xs font-medium text-muted-foreground">
                       {rule.is_enabled ? t('alerts.enabled') : t('alerts.disabled')}
                     </span>
                     <Switch
+                      aria-label={rule.name}
+                      disabled={toggleMutation.isPending}
                       checked={rule.is_enabled}
                       onCheckedChange={(checked) =>
                         toggleMutation.mutate({ id: rule.id, is_enabled: checked })
                       }
                     />
                   </div>
+                  ) : <Badge variant="outline">{t('alerts.automatic')}</Badge>}
                 </div>
 
                 <div className="grid gap-3 text-sm sm:grid-cols-2">
@@ -632,7 +640,16 @@ function RulesTab() {
                     <p className="text-[11px] font-medium uppercase tracking-[0.14em] text-muted-foreground">
                       {t('alerts.notifyLabel')}
                     </p>
-                    <p className="mt-2 font-medium text-foreground">{ruleRecipients(rule, t)}</p>
+                    {rule.notification_emails?.length && rule.effective_notification_emails ? (
+                      <div className="mt-1 space-y-1 text-xs text-muted-foreground">
+                        {rule.notification_emails.map((address, i) => (
+                          <p key={address} className="break-all">
+                            Email #{i + 1} &middot; {address} &middot; {t(rule.effective_notification_emails?.includes(address.toLowerCase())
+                              ? 'alerts.eligible' : 'alerts.suppressed')}
+                          </p>
+                        ))}
+                      </div>
+                    ) : <p className="mt-2 break-all font-medium">{ruleRecipients(rule, t)}</p>}
                   </div>
 
                   <div className="rounded-lg border border-border/60 bg-background/60 p-3">
@@ -655,6 +672,7 @@ function RulesTab() {
                   </div>
                 </div>
 
+                {MANUAL_TYPES.includes(rule.alert_type) && (
                 <div className="flex flex-wrap gap-2">
                   <Button
                     variant="outline"
@@ -676,6 +694,7 @@ function RulesTab() {
                     {t('alerts.deleteRuleAction')}
                   </Button>
                 </div>
+                )}
               </CardContent>
             </Card>
           ))}
@@ -694,7 +713,7 @@ function RulesTab() {
       />
 
       <Dialog open={Boolean(ruleToDelete)} onOpenChange={(open) => !open && setRuleToDelete(null)}>
-        <DialogContent className="sm:max-w-[440px]">
+        <DialogContent className="max-h-[calc(100dvh-1rem)] overflow-y-auto sm:max-w-[440px]">
           <DialogHeader>
             <DialogTitle>{t('alerts.deleteRuleTitle')}</DialogTitle>
             <DialogDescription>{t('alerts.deleteRuleDesc')}</DialogDescription>
@@ -719,49 +738,36 @@ function RulesTab() {
 }
 
 function HistoryTab({
-  highlightedAlertId,
+  highlightedAlertId, scope, setScope, unreadCount,
 }: {
   highlightedAlertId: string | null
+  scope: AlertScope
+  setScope: (scope: AlertScope) => void
+  unreadCount: number
 }) {
   const { t, language } = useTranslation()
   const queryClient = useQueryClient()
-  const { accountIds } = useFilterStore()
-  const [severityFilter, setSeverityFilter] = useState<string>('all')
-  const [readFilter, setReadFilter] = useState<string>('all')
-  const [typeFilter, setTypeFilter] = useState<string>('all')
+  const { toast } = useToast()
   const [offset, setOffset] = useState(0)
-  const limit = 50
-  const hasActiveFilters = severityFilter !== 'all' || readFilter !== 'all' || typeFilter !== 'all'
-
-  useEffect(() => {
-    setOffset(0)
-  }, [severityFilter, readFilter, typeFilter, accountIds])
-
-  const params: Record<string, unknown> = { limit, offset }
-  // The endpoint accepts account_id; without it the list mixes every account
-  // while the header switcher says otherwise.
-  if (accountIds.length === 1) params.account_id = accountIds[0]
-  if (severityFilter !== 'all') params.severity = severityFilter
-  if (readFilter !== 'all') params.status = readFilter
-  if (typeFilter !== 'all') params.type = typeFilter
-
-  const { data: unreadData } = useQuery({
-    queryKey: ['unread-alert-count'],
-    queryFn: alertsApi.getUnreadCount,
-    staleTime: 30000,
+  const hasActiveFilters = Object.values(scope).some(Boolean)
+  const params = { ...scope, offset, limit: 50 }
+  const { data: accounts, isError: accountsError, refetch: retryAccounts } = useQuery({
+    queryKey: ['accounts'], queryFn: () => accountsApi.list(),
   })
-
-  const { data: alertsResponse, isLoading } = useQuery({
+  const { data: alertsResponse, isLoading, isError, refetch } = useQuery({
     queryKey: ['alert-history', params],
-    queryFn: () => alertsApi.getAlerts(params as Parameters<typeof alertsApi.getAlerts>[0]),
+    queryFn: () => alertsApi.getAlerts(params),
   })
-
   const alerts = useMemo(() => alertsResponse?.items ?? [], [alertsResponse?.items])
-  const unreadCount = unreadData?.count ?? 0
   const hasMore = alertsResponse?.has_more ?? false
   const total = alertsResponse?.total ?? 0
   const pageStart = total === 0 ? 0 : offset + 1
   const pageEnd = offset + alerts.length
+  const limit = params.limit
+  const changeFilters = (next: AlertScope) => {
+    setOffset(0)
+    setScope(next)
+  }
 
   const markReadMutation = useMutation({
     mutationFn: (id: string) => alertsApi.markAsRead(id),
@@ -775,6 +781,7 @@ function HistoryTab({
       return optimisticallyMarkAlertRead(queryClient, id)
     },
     onError: (_error, _id, snapshot) => {
+      toast({ title: t('alerts.markFailed'), variant: 'destructive' })
       restoreAlertQuerySnapshot(queryClient, snapshot)
     },
     onSuccess: (response) => {
@@ -788,24 +795,12 @@ function HistoryTab({
   })
 
   const markAllReadMutation = useMutation({
-    mutationFn: () => alertsApi.markAllAsRead(),
-    onMutate: async () => {
-      await Promise.all([
-        queryClient.cancelQueries({ queryKey: ['alert-history'] }),
-        queryClient.cancelQueries({ queryKey: ['unread-alert-count'] }),
-        queryClient.cancelQueries({ queryKey: ['recent-alerts'] }),
-      ])
-
-      return optimisticallyMarkAllAlertsRead(queryClient)
-    },
-    onError: (_error, _variables, snapshot) => {
-      restoreAlertQuerySnapshot(queryClient, snapshot)
-    },
+    mutationFn: () => alertsApi.markAllAsRead(scope),
+    onError: () => toast({ title: t('alerts.markFailed'), variant: 'destructive' }),
     onSuccess: (response) => {
+      setOffset(0)
       queryClient.setQueryData(['unread-alert-count'], { count: response.unread_count })
       queryClient.invalidateQueries({ queryKey: ['alerts-summary'] })
-    },
-    onSettled: () => {
       queryClient.invalidateQueries({ queryKey: ['alert-history'] })
       queryClient.invalidateQueries({ queryKey: ['recent-alerts'] })
     },
@@ -822,11 +817,7 @@ function HistoryTab({
     })
   }, [alerts, highlightedAlertId])
 
-  const clearFilters = () => {
-    setSeverityFilter('all')
-    setReadFilter('all')
-    setTypeFilter('all')
-  }
+  const clearFilters = () => changeFilters({})
 
   return (
     <div className="space-y-4">
@@ -837,7 +828,7 @@ function HistoryTab({
               <h2 className="text-base font-semibold">{t('alerts.historyFiltersTitle')}</h2>
               <p className="text-sm text-muted-foreground">
                 {hasActiveFilters
-                  ? t('alerts.filteredResults', { count: alerts.length })
+                  ? t(total === 1 ? 'alerts.singleResult' : 'alerts.filteredResults', { count: total })
                   : t('alerts.historyFiltersDesc')}
               </p>
             </div>
@@ -853,23 +844,29 @@ function HistoryTab({
                 variant="outline"
                 size="sm"
                 onClick={() => markAllReadMutation.mutate()}
-                disabled={markAllReadMutation.isPending || unreadCount === 0}
+                disabled={markAllReadMutation.isPending || !alertsResponse || !total || unreadCount === 0}
               >
                 {markAllReadMutation.isPending ? (
                   <Loader2 className="mr-2 h-4 w-4 animate-spin" />
                 ) : (
                   <CheckCircle2 className="mr-2 h-4 w-4" />
                 )}
-                {t('alerts.markAllRead')}
+                {t(hasActiveFilters ? 'alerts.markMatching' : 'alerts.markAllRead')}
               </Button>
             </div>
           </div>
 
+          <div className="flex flex-wrap items-center gap-2">
+            <AccountPicker accounts={accounts} ids={scope.account_ids ?? []}
+              onChange={ids => changeFilters({ ...scope, account_ids: ids.length ? ids : undefined })} />
+            {accountsError && <QueryError message={t('accounts.loadFailed')} retry={retryAccounts} />}
+          </div>
           <div className="grid gap-3 md:grid-cols-3">
             <div className="space-y-2">
-              <Label>{t('alerts.severity')}</Label>
-              <Select value={severityFilter} onValueChange={setSeverityFilter}>
-                <SelectTrigger><SelectValue placeholder={t('alerts.severity')} /></SelectTrigger>
+              <Label htmlFor="scope-severity">{t('alerts.severity')}</Label>
+              <Select value={scope.severity ?? 'all'} onValueChange={value =>
+                changeFilters({ ...scope, severity: value === 'all' ? undefined : value as AlertScope['severity'] })}>
+                <SelectTrigger id="scope-severity"><SelectValue placeholder={t('alerts.severity')} /></SelectTrigger>
                 <SelectContent>
                   <SelectItem value="all">{t('alerts.allSeverities')}</SelectItem>
                   <SelectItem value="critical">{t('alerts.severity.critical')}</SelectItem>
@@ -880,9 +877,10 @@ function HistoryTab({
             </div>
 
             <div className="space-y-2">
-              <Label>{t('alerts.statusLabel')}</Label>
-              <Select value={readFilter} onValueChange={setReadFilter}>
-                <SelectTrigger><SelectValue /></SelectTrigger>
+              <Label htmlFor="scope-status">{t('alerts.statusLabel')}</Label>
+              <Select value={scope.status ?? 'all'} onValueChange={value =>
+                changeFilters({ ...scope, status: value === 'all' ? undefined : value as AlertScope['status'] })}>
+                <SelectTrigger id="scope-status"><SelectValue /></SelectTrigger>
                 <SelectContent>
                   <SelectItem value="all">{t('alerts.allStatus')}</SelectItem>
                   <SelectItem value="unread">{t('alerts.unread')}</SelectItem>
@@ -892,9 +890,10 @@ function HistoryTab({
             </div>
 
             <div className="space-y-2">
-              <Label>{t('alerts.alertType')}</Label>
-              <Select value={typeFilter} onValueChange={setTypeFilter}>
-                <SelectTrigger><SelectValue /></SelectTrigger>
+              <Label htmlFor="scope-type">{t('alerts.alertType')}</Label>
+              <Select value={scope.type ?? 'all'} onValueChange={value =>
+                changeFilters({ ...scope, type: value === 'all' ? undefined : value as AlertScope['type'] })}>
+                <SelectTrigger id="scope-type"><SelectValue /></SelectTrigger>
                 <SelectContent>
                   <SelectItem value="all">{t('alerts.allTypes')}</SelectItem>
                   {ALERT_TYPES.map((type) => (
@@ -907,7 +906,9 @@ function HistoryTab({
         </CardContent>
       </Card>
 
-      {isLoading ? (
+      {isError ? (
+        <QueryError message={t('alerts.historyError')} retry={refetch} />
+      ) : isLoading ? (
         <div className="flex items-center justify-center py-12">
           <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />
         </div>
@@ -941,9 +942,9 @@ function HistoryTab({
                 highlightedAlertId === alert.id && 'ring-2 ring-primary/30 ring-offset-2'
               )}
             >
-              <CardContent className="flex items-start gap-3 px-4 py-3">
+              <CardContent className="flex flex-wrap items-start gap-3 px-4 py-3">
                 <div className="mt-0.5">{severityIcon(alert.severity)}</div>
-                <div className="min-w-0 flex-1">
+                <div className="min-w-0 flex-1 basis-48 break-words">
                   <div className="flex flex-wrap items-center gap-2">
                     {alertTypeBadge(alert.alert_type, t)}
                     {severityBadge(alert.severity, t)}
@@ -961,6 +962,22 @@ function HistoryTab({
                   <p className={cn('mt-1 text-sm', !alert.is_read && 'font-medium')}>
                     {alert.message}
                   </p>
+                  {typeof alert.details.brand_analysis_job_id === 'string' && alert.details.brand_analysis_job_id && (
+                    <Link className="mt-1 inline-block text-sm font-medium text-primary underline underline-offset-2"
+                      to={`/brand-analysis?report=${encodeURIComponent(alert.details.brand_analysis_job_id)}`}>
+                      {t('brandAnalysis.history.openRow', { brand: String(alert.details.brand_name || t('nav.brandAnalysis')) })}
+                    </Link>
+                  )}
+                  {!!alert.delivery?.length && (
+                    <ul className="mt-2 flex flex-wrap gap-2 text-xs" aria-label={t('alerts.delivery')}>
+                      {alert.delivery.map(row => (
+                        <li key={row.channel + row.ordinal}
+                          className={row.status === 'failed' ? 'font-medium text-destructive' : 'text-muted-foreground'}>
+                          {row.channel === 'email' ? `Email #${row.ordinal}` : 'Webhook'} &middot; {t(`alerts.delivery.${row.status}`)}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
                   {typeof alert.details.recommended_action === 'string' && (
                     <p className="mt-1 text-xs text-muted-foreground">
                       {t('alerts.recommendedAction')}: {alert.details.recommended_action}
@@ -1036,16 +1053,21 @@ export default function Alerts() {
   const navigate = useNavigate()
   const [highlightedAlertId, setHighlightedAlertId] = useState<string | null>(null)
   const [activeTab, setActiveTab] = useState('history')
+  // Alert history starts organization-wide, independent of report filters.
+  const [scope, setScope] = useState<AlertScope>({})
+  const visibleScope = activeTab === 'history' ? scope : {}
 
   const { data: summary, isLoading: summaryLoading, isError: summaryError, refetch: retrySummary } = useQuery({
-    queryKey: ['alerts-summary'],
-    queryFn: alertsApi.getSummary,
+    queryKey: ['alerts-summary', visibleScope],
+    queryFn: () => alertsApi.getSummary(visibleScope),
   })
 
   useEffect(() => {
     const nextAlertId = (location.state as { focusAlertId?: string } | null)?.focusAlertId ?? null
     if (!nextAlertId) return
 
+    setScope({})
+    setActiveTab('history')
     setHighlightedAlertId(nextAlertId)
     navigate(location.pathname, { replace: true, state: null })
   }, [location.pathname, location.state, navigate])
@@ -1137,7 +1159,8 @@ export default function Alerts() {
           </TabsTrigger>
         </TabsList>
         <TabsContent value="history" className="mt-4">
-          <HistoryTab highlightedAlertId={highlightedAlertId} />
+          <HistoryTab highlightedAlertId={highlightedAlertId} scope={scope} setScope={setScope}
+            unreadCount={summaryError ? 0 : summary?.unread_count ?? 0} />
         </TabsContent>
         <TabsContent value="rules" className="mt-4">
           <RulesTab />

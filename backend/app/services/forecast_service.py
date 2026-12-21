@@ -1,5 +1,5 @@
 """Forecasting service for sales predictions."""
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import List, Dict, Any, Optional, Tuple
 from uuid import UUID
 import logging
@@ -102,13 +102,16 @@ class ForecastService:
                 f"horizon={effective_horizon}d (requested {horizon_days}d)"
             )
 
+            # Model validation keeps its historical origin. Live generation starts
+            # after today, without inserting artificial zero-sales training days.
+            anchor = max(historical_data[-1]["date"], datetime.now(timezone.utc).date())
             if chosen_model == "prophet":
                 predictions = await self._prophet_forecast(
                     historical_data, effective_horizon, strategy,
-                    fallback_horizon=simple_horizon,
+                    fallback_horizon=simple_horizon, anchor=anchor,
                 )
             else:
-                predictions = self._simple_forecast(historical_data, simple_horizon)
+                predictions = self._simple_forecast(historical_data, simple_horizon, anchor=anchor)
 
             mape, rmse = await self._calculate_metrics(historical_data, chosen_model, strategy)
             confidence_level = self._determine_confidence_level(
@@ -304,7 +307,7 @@ class ForecastService:
         mape: Optional[float],
         last_month: Optional[date] = None,
     ) -> List[str]:
-        notes: List[str] = ["Monthly vendor data — values represent calendar months, not days"]
+        notes: List[str] = ["Monthly data — values represent calendar months, not days"]
         # Distinct calendar months drive reliability, not raw row count (a month
         # can carry several intra-month rows for vendor series).
         n_months = len({date(d["date"].year, d["date"].month, 1) for d in historical_data})
@@ -414,9 +417,11 @@ class ForecastService:
         horizon_days: int,
         strategy: Dict[str, Any],
         fallback_horizon: Optional[int] = None,
+        anchor: Optional[date] = None,
     ) -> List[Dict]:
         """Generate forecast using Prophet with strategy-tuned parameters."""
         fb_horizon = fallback_horizon or horizon_days
+        origin = anchor or historical_data[-1]["date"]
         try:
             import pandas as pd
             from prophet import Prophet
@@ -428,7 +433,7 @@ class ForecastService:
                 holidays_df = self._build_amazon_holidays(
                     pd,
                     start_year=int(df["ds"].min().year),
-                    end_year=int((df["ds"].max() + pd.Timedelta(days=horizon_days)).year),
+                    end_year=(origin + timedelta(days=horizon_days)).year,
                 )
 
             model = Prophet(
@@ -442,7 +447,7 @@ class ForecastService:
             )
             model.fit(df)
 
-            future = model.make_future_dataframe(periods=horizon_days)
+            future = pd.DataFrame({"ds": pd.date_range(origin + timedelta(days=1), periods=horizon_days)})
             forecast = model.predict(future)
 
             predictions = []
@@ -458,10 +463,10 @@ class ForecastService:
 
         except ImportError:
             logger.warning("Prophet not installed, falling back to simple forecast")
-            return self._simple_forecast(historical_data, fb_horizon)
+            return self._simple_forecast(historical_data, fb_horizon, anchor=anchor)
         except Exception:
             logger.exception("Prophet forecast failed, falling back to simple")
-            return self._simple_forecast(historical_data, fb_horizon)
+            return self._simple_forecast(historical_data, fb_horizon, anchor=anchor)
 
     # ------------------------------------------------------------------
     # Simple forecast (day-of-week weighted average)
@@ -471,6 +476,7 @@ class ForecastService:
     def _simple_forecast(
         historical_data: List[Dict],
         horizon_days: int,
+        anchor: Optional[date] = None,
     ) -> List[Dict]:
         """Forecast using day-of-week weighted averages with a light trend."""
         if not historical_data:
@@ -506,14 +512,15 @@ class ForecastService:
             daily_trend = 0
 
         last_date = historical_data[-1]["date"]
+        origin = anchor or last_date
         predictions = []
 
         for i in range(1, horizon_days + 1):
-            pred_date = last_date + timedelta(days=i)
+            pred_date = origin + timedelta(days=i)
             dow = pred_date.weekday()
             base = dow_avg.get(dow, mean_val)
             # Apply trend, damped exponentially over time
-            dampened_trend = daily_trend * (0.9 ** i)
+            dampened_trend = daily_trend * (0.9 ** (pred_date - last_date).days)
             value = max(0, base + dampened_trend)
 
             predictions.append({

@@ -109,7 +109,12 @@ export function QualityDetailDialog({ accountId, asin, onClose, t, toast }: Prop
                   <div>
                     <div className="text-sm font-medium">{stateLabel(t, detail.state)}</div>
                     <div className="text-xs text-muted-foreground">
-                      {t('cm.detail.score', { score: detail.score })}
+                      {detail.state === 'grey' ? t('cm.quality.noChecks') : t('cm.detail.score', { score: detail.score })}
+                      <p>{t('cm.quality.internalScore')}</p>
+                      <p>{t('cm.detail.includedChecks', {
+                        count: detail.results.filter(result => result.state !== 'grey').length,
+                        total: detail.results.length,
+                      })}</p>
                     </div>
                   </div>
                 </div>

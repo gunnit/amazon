@@ -19,7 +19,7 @@ def _percentage(value):
     return float(share * 100) if share.is_finite() and 0 <= share <= 1 else None
 
 
-async def product_search_terms(db, accounts, start_date, end_date, asin, q, offset, limit):
+async def product_search_terms(db, accounts, start_date, end_date, asin, q, offset, limit, *, include_inactive=True):
     terms = BrandSearchTerm
     entries = case(
         (func.jsonb_typeof(terms.top_clicked) == "array", terms.top_clicked),
@@ -37,7 +37,7 @@ async def product_search_terms(db, accounts, start_date, end_date, asin, q, offs
     matches = (
         select(
             terms.account_id, AmazonAccount.marketplace_country, terms.week_start, terms.week_end,
-            terms.department, terms.search_term, terms.search_frequency_rank, Product.asin,
+            terms.department, terms.search_term, terms.search_frequency_rank, Product.asin, Product.is_active,
             rank.label("rank"), entry["click_share"].astext.label("click_share"),
             entry["conversion_share"].astext.label("conversion_share"),
         )
@@ -51,6 +51,8 @@ async def product_search_terms(db, accounts, start_date, end_date, asin, q, offs
         .distinct(terms.id, Product.asin)
         .order_by(terms.id, Product.asin, rank.asc().nulls_last(), clicked.c.ordinality)
     )
+    if not include_inactive:
+        matches = matches.where(Product.is_active.is_(True))
     if asin:
         matches = matches.where(Product.asin == asin)
     if q and q.strip():

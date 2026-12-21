@@ -219,6 +219,7 @@ async def list_reports(
     return [
         MarketResearchListItem(
             id=str(r.id),
+            account_id=str(r.account_id) if r.account_id else None,
             title=r.title,
             source_asin=r.source_asin,
             status=r.status,

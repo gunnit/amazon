@@ -110,3 +110,47 @@ test('watchlist respects selected store and comparison is scoped to the product'
   await expect(page).toHaveURL(/market-research\?demo=1/)
   await expect(main).not.toContainText('Gemüsebrühe')
 })
+
+test('long comparison titles wrap and filters retain the selected peers', async ({ page }) => {
+  await setup(page)
+  await page.setViewportSize({ width: 375, height: 844 })
+  const title = 'Brodo vegetale ' + 'Confezione'.repeat(30)
+  await page.route('**/api/v1/competitors**', route => route.fulfill({ json: [
+    { id: '1', asin: 'B012345671', marketplace: 'IT', title, brand: 'Verde', rating: 4.5, current_price: 8, review_count: 10 },
+    { id: '2', asin: 'B012345672', marketplace: 'IT', title: 'Caricabatterie', brand: 'Nero', rating: 4.1, current_price: 40, review_count: 38 },
+  ] }))
+  await page.goto('/market-research')
+  const main = page.getByRole('main')
+  await main.getByRole('combobox').filter({ hasText: 'Seleziona account' }).click()
+  await page.getByRole('option', { name: 'Real account' }).click()
+  await main.getByRole('tab', { name: /Monitoraggio/ }).click()
+  const tab = main.getByRole('tabpanel')
+  await tab.getByRole('combobox').click()
+  await page.getByRole('option', { name: /Brodo/ }).click()
+  const peer = tab.getByRole('checkbox', { name: /Brodo vegetale/ })
+  await peer.check()
+  for (const width of [375, 1440]) {
+    await page.setViewportSize({ width, height: 844 })
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true)
+  }
+  await tab.getByRole('searchbox', { name: 'Marca' }).fill('verde')
+  await expect(tab.getByRole('checkbox', { name: /Caricabatterie/ })).toHaveCount(0)
+  await tab.getByRole('searchbox', { name: /Categoria/ }).fill('auto')
+  await expect(peer).toHaveCount(0)
+  await tab.getByRole('searchbox', { name: /Categoria/ }).clear()
+  await expect(peer).toBeChecked()
+})
+
+test('saved analyses expose different run references and warn if there is no comparison', async ({ page }) => {
+  await setup(page)
+  await page.route('**/api/v1/market-research', route => route.fulfill({ json: [0, 7].map((count, i) => ({
+    id: 'report-' + i, title: 'Brodo vegetale', source_asin: 'B012345678', account_id: 'it', status: 'completed',
+    competitor_count: count, created_at: '2026-11-28T12:00:00Z',
+  })) }))
+  await page.goto('/market-research')
+  await expect(page.getByText(/Nessun confronto disponibile/)).toHaveCount(1)
+  for (const id of ['report-0', 'report-1']) {
+    await expect(page.getByRole('button', { name: new RegExp('Apri report B012345678.*' + id) })).toBeVisible()
+    await expect(page.getByRole('button', { name: new RegExp('Elimina report B012345678.*' + id) })).toBeVisible()
+  }
+})

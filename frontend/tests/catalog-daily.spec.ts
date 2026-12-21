@@ -239,3 +239,26 @@ test('Vendor approval check downloads only approved weights and gives a separate
   await expect(page.getByRole('button', { name: /Segna come caricato/ })).toHaveCount(0)
   expect(requests.filter(v => v !== 'GET changes')).toEqual(['GET file-preflight'])
 })
+
+test('a multi-account approval queue only loads after an explicit marketplace selection', async ({ page }) => {
+  const second = '10000000-0000-4000-8000-000000000002'
+  const queues: (string | null)[] = []
+  await page.route('**/api/v1/accounts', route => route.fulfill({ json: [
+    { id: account, account_name: 'Sample', marketplace_country: 'ES', is_active: true },
+    { id: second, account_name: 'Other', marketplace_country: 'IT', is_active: true },
+  ] }))
+  await page.route('**/catalog-monitor/changes?**', route => {
+    queues.push(new URL(route.request().url()).searchParams.get('account_id'))
+    return route.fulfill({ json: [] })
+  })
+  await page.goto('/catalog')
+  await page.getByRole('tab', { name: 'Approvazioni' }).click()
+  await expect(page.getByText(/Questa sezione riguarda un solo account/)).toBeVisible()
+  expect(queues).toEqual([])
+  await page.getByRole('combobox', { name: 'Account' }).click()
+  await page.getByRole('option', { name: /Other.*IT/ }).click()
+  await expect.poll(() => queues).toContain(second)
+  expect(queues.every(id => id === second)).toBe(true)
+  await page.getByRole('tab', { name: 'Prodotti' }).click()
+  await expect(page.getByRole('combobox', { name: 'Account' })).toContainText('Other')
+})

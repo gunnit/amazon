@@ -271,3 +271,27 @@ test('failed history and report requests show a retry action and never masquerad
   await page.getByRole('button', { name: 'Riprova' }).click()
   await expect(page.getByRole('heading', { name: 'Marchio storico', exact: true })).toBeVisible()
 })
+
+test('a stalled manual job explains the missing years without restarting', async ({ page }) => {
+  const { row, posts } = await openPage(page, {
+    mode: 'manual', status: 'failed', error_code: null, progress_step: 'Stalled',
+    error_message: 'Run stalled before completion and was failed by the monitor',
+  })
+  await row.click()
+  await expect(page.getByText(/interrotta prima di completare/)).toBeVisible()
+  await expect(page.getByText(/Carica gli export annuali mancanti.*2024, 2025/)).toBeVisible()
+  await expect(page.getByText(/failed by the monitor/)).toHaveCount(0)
+  expect(posts).toEqual([])
+})
+
+test('a limited download names missing data and links to its details', async ({ page }) => {
+  const { row } = await openPage(page, {
+    status: 'completed_with_limitations', error_code: null, progress_step: null, download_ready: true,
+    metrics: { data_completeness: { missing_optional_fields_2025: ['fba_fees', 'search_share_proxy'] } },
+  })
+  await row.click()
+  await expect(page.getByText(/Dati mancanti o parziali/)).toBeVisible()
+  await expect(page.getByText(/Commissioni FBA, Quota nelle ricerche/)).toBeVisible()
+  await page.getByRole('button', { name: 'Vedi limiti dei dati' }).click()
+  await expect(page.getByRole('tab', { name: 'Dati', exact: true })).toHaveAttribute('aria-selected', 'true')
+})

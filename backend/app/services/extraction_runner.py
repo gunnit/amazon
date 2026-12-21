@@ -1259,6 +1259,81 @@ async def _with_account(account_id: UUID, session_factory, runner) -> int:
             return 0
 
 
+async def _resume_seller_returns(db, account):
+    """Pick up reports completed after the daily job, without creating any new request."""
+    from app.services.return_history import sync_window
+    from app.services.seller_return_reports import SellerReturnReports, REPORTS
+
+    if (not account.is_active or not account.sp_api_refresh_token_encrypted or
+            account.account_type != AccountType.SELLER or account.sync_status == SyncStatus.SYNCING):
+        return 0
+    end = datetime.now(timezone.utc).date() - timedelta(days=1)
+    start = end - timedelta(days=29)
+    service = DataExtractionService(db)
+    client = service._create_sp_api_client(account, await service._load_organization(account))
+    queue = await asyncio.to_thread(SellerReturnReports, client, account)
+    # fetch() would submit an absent channel. Only use matching terminal reports.
+    statuses = [(queue.find(s, start, end)[0] or {}).get("processingStatus") for s in REPORTS]
+    if "DONE" not in statuses or not set(statuses) <= {"DONE", "CANCELLED", "FATAL"}:
+        return 0
+    count, complete = await sync_window(service, account, client, start, end, queue=queue)
+    if complete and account.last_sync_started_at:
+        current = await db.scalar(select(AmazonAccount).where(
+            AmazonAccount.id == account.id, AmazonAccount.is_active.is_(True),
+            AmazonAccount.last_sync_started_at == account.last_sync_started_at,
+            AmazonAccount.sync_status == SyncStatus.SUCCESS, AmazonAccount.sync_error_kind == "warning",
+        ).with_for_update(skip_locked=True).execution_options(populate_existing=True))
+        if current is not None:
+            _clear_recovered_returns_warning(current)
+    return count
+
+
+def _clear_recovered_returns_warning(account):
+    from app.services.data_extraction import catalog_warning_code
+
+    entries = (account.sync_error_message or "").split(" | ")
+    prefix = f"Returns sync warning for {account.account_name}: "
+    resolved = {
+        "Seller returns incomplete. Amazon has not verified both channels.",
+        prefix + "Seller returns pending at Amazon", prefix + "No verifiable Seller return reports",
+    }
+    left = [entry for entry in entries if entry not in resolved]
+    if entries == left:
+        return
+    account.sync_error_message = " | ".join(left) or None
+    if not left:
+        account.sync_error_code = account.sync_error_kind = None
+    elif entries[0] in resolved:
+        account.sync_error_code = catalog_warning_code(left[0]) or "SYNC_WARNING"
+        if left[0].startswith(f"Advertising sync warning for {account.account_name}: Advertising reports deferred"):
+            account.sync_error_code = "ADS_REPORTS_DEFERRED"
+        elif left[0].startswith(f"Advertising sync warning for {account.account_name}: All advertising reports failed"):
+            account.sync_error_code = "ADS_ALL_REPORTS_FAILED"
+
+
+def run_pending_seller_returns():
+    async def candidates(db):
+        from app.services.history_evidence import HistoryEvidence as Evidence, utc
+
+        today = utc(datetime.now(timezone.utc).date())
+        # A seller with only one verified channel may have a cancelled report on
+        # the other. Check once per day, always retaining the missing coverage.
+        verified = select(func.count(func.distinct(Evidence.source))).where(
+            Evidence.account_id == AmazonAccount.id, Evidence.source.in_(("fba", "mfn")),
+            Evidence.start_at <= today - timedelta(days=30), Evidence.end_at >= today,
+        ).correlate(AmazonAccount).scalar_subquery()
+        return list(await db.scalars(select(AmazonAccount.id).where(
+            AmazonAccount.account_type == AccountType.SELLER, AmazonAccount.is_active.is_(True),
+            AmazonAccount.sp_api_refresh_token_encrypted != "", AmazonAccount.sync_status != SyncStatus.SYNCING,
+            AmazonAccount.last_sync_started_at >= today, verified < 2,
+        )))
+
+    async def resume(account_id, session_factory):
+        return await _with_account(account_id, session_factory, _resume_seller_returns)
+
+    return _run_per_account_job("Seller returns recovery", resume, candidates)
+
+
 async def list_pending_advertising_account_ids(db: AsyncSession) -> List[UUID]:
     from app.config import settings
     from app.models.advertising import AdvertisingReportRequest, AdvertisingReportRetry as Retry

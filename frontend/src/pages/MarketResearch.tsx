@@ -29,7 +29,7 @@ import {
 } from '@/components/ui/select'
 import { useToast } from '@/components/ui/use-toast'
 import { marketResearchApi, accountsApi, catalogApi } from '@/services/api'
-import { cn, formatDate, formatNumber, formatPercent } from '@/lib/utils'
+import { cn, formatNumber, formatPercent } from '@/lib/utils'
 import { ResearchMarketplace, formatMarketPrice, hasCompetitiveMetrics, productToSnapshot, usablePrices } from '@/lib/market-research'
 import { useTranslation } from '@/i18n'
 import { translateProgressStep } from '@/lib/progressSteps'
@@ -187,6 +187,8 @@ function LiveMarketResearch() {
   // ── Shared state ──
   const { language } = useLanguageStore()
   const [selectedAccount, setSelectedAccount] = useState('')
+  const it = language === 'it'
+  const [includeInactive, setIncludeInactive] = useState(false)
   const [analysisLanguage, setAnalysisLanguage] = useState<'en' | 'it'>(language)
   const [activeTab, setActiveTab] = useState<'product-analysis' | 'market-search' | 'competitor-tracking'>('product-analysis')
   const [selectedReportId, setSelectedReportId] = useState<string | null>(null)
@@ -226,9 +228,9 @@ function LiveMarketResearch() {
     queryFn: () => accountsApi.list(),
   })
 
-  const { data: products, isLoading: productsLoading } = useQuery<Product[]>({
-    queryKey: ['catalog-products', selectedAccount],
-    queryFn: ({ signal }) => catalogApi.getProducts({ active_only: true, account_ids: [selectedAccount] }, signal),
+  const { data: products, isLoading: productsLoading, isError: productsError } = useQuery<Product[]>({
+    queryKey: ['catalog-products', selectedAccount, includeInactive],
+    queryFn: ({ signal }) => catalogApi.getProducts({ active_only: !includeInactive, account_ids: [selectedAccount] }, signal),
     enabled: !!selectedAccount,
   })
 
@@ -346,6 +348,7 @@ function LiveMarketResearch() {
     setSelectedReportId(null)
     setHistoricalMarketDialogOpen(false)
     setSelectedAccount(accountId)
+    setIncludeInactive(false)
     selectProduct('')
     setMarketTrackerState({
       enrichAsin: marketTrackerState.enrichAsin,
@@ -504,13 +507,23 @@ function LiveMarketResearch() {
               </Select>
             </div>
           </div>
+          {selectedAccount && activeTab !== 'market-search' && (
+            <label className="mt-3 flex items-center gap-2 text-sm">
+              <input type="checkbox" checked={includeInactive} onChange={event => {
+                if (!event.target.checked && selectedProduct?.is_active === false) selectProduct('')
+                setIncludeInactive(event.target.checked)
+              }} />
+              {it ? 'Includi prodotti inattivi nel catalogo e nei confronti' : 'Include inactive products in product and comparison pickers'}
+            </label>
+          )}
+          {productsError && <p role="alert" className="text-sm text-destructive">{t('analytics.productsError')}</p>}
         </CardContent>
       </Card>
 
       {/* Tabs: Product Analysis + Market Search */}
       <ResearchMarketplace.Provider value={accounts?.find(account => account.id === selectedAccount)?.marketplace_country ?? null}>
       <Tabs value={activeTab} onValueChange={(value) => setActiveTab(value as 'product-analysis' | 'market-search' | 'competitor-tracking')} className="space-y-4">
-        <TabsList>
+        <TabsList className="h-auto max-w-full flex-wrap justify-start">
           <TabsTrigger value="product-analysis" className="gap-2">
             <Search className="h-4 w-4" />
             {t('marketResearch.productAnalysisTab')}
@@ -548,16 +561,17 @@ function LiveMarketResearch() {
                   onValueChange={selectProduct}
                   disabled={!selectedAccount || productsLoading}
                 >
-                  <SelectTrigger className="w-full max-w-[400px]">
+                  <SelectTrigger aria-label={t('marketResearch.selectProduct')} className="w-full max-w-[400px]">
                     {productsLoading ? (
                       <Loader2 className="h-4 w-4 animate-spin mr-2" />
                     ) : null}
                     <SelectValue placeholder={t('marketResearch.selectProduct')} />
                   </SelectTrigger>
-                  <SelectContent>
+                  <SelectContent className="max-w-[calc(100vw-2rem)]">
                     {products?.map((product) => (
                       <SelectItem key={product.asin} value={product.asin}>
                         <span className="font-mono text-xs mr-2">{product.asin}</span>
+                        {product.is_active === false && <span>({t('catalog.products.inactive')}) </span>}
                         <span className="truncate">
                           {product.title
                             ? product.title.length > 50
@@ -575,6 +589,7 @@ function LiveMarketResearch() {
               {selectedProduct && (
                 <div className="flex items-center gap-4 px-3 py-2 bg-muted/50 rounded-lg text-sm">
                   <span className="font-mono">{selectedProduct.asin}</span>
+                  {selectedProduct.is_active === false && <Badge variant="secondary">{t('catalog.products.inactive')}</Badge>}
                   {selectedProduct.title && (
                     <span className="text-muted-foreground truncate">{selectedProduct.title}</span>
                   )}
@@ -631,7 +646,7 @@ function LiveMarketResearch() {
 
               <Button
                 onClick={handleGenerate}
-                disabled={generateMutation.isPending || productLookup.isPending || !selectedAccount || !selectedProductAsin}
+                disabled={generateMutation.isPending || productLookup.isPending || !selectedAccount || !selectedProduct}
                 className="mt-2"
               >
                 {generateMutation.isPending ? (
@@ -676,7 +691,7 @@ function LiveMarketResearch() {
 
         {/* ── Tab 3: Competitor Tracking ── */}
         <TabsContent value="competitor-tracking">
-          <CompetitorTracking key={selectedAccount} selectedAccount={selectedAccount} products={products} />
+          <CompetitorTracking key={selectedAccount + String(includeInactive)} selectedAccount={selectedAccount} products={products} />
         </TabsContent>
       </Tabs>
       </ResearchMarketplace.Provider>
@@ -1224,64 +1239,77 @@ function LiveMarketResearch() {
             </p>
           ) : (
             <div className="space-y-2">
-              {reports.map((report) => (
-                <div
-                  key={report.id}
-                  className={`flex items-center justify-between py-2 px-3 rounded-lg border cursor-pointer transition-colors ${
-                    selectedReportId === report.id
-                      ? 'bg-primary/5 border-primary/30'
-                      : 'hover:bg-muted'
-                  }`}
-                  onClick={() => handleSelectReport(report.id, report.title)}
-                >
-                  <div className="flex items-center gap-3 min-w-0">
-                    <Badge
-                      variant={isStaleJob(report) ? 'destructive' : statusVariant[report.status] || 'outline'}
-                    >
-                      {isStaleJob(report)
-                        ? t('marketResearch.status.stale')
-                        : t(`marketResearch.status.${report.status}`)}
-                    </Badge>
-                    <Badge variant="secondary">
-                      {t(reportTypeLabelKey(report))}
-                    </Badge>
-                    <div className="min-w-0">
-                      <p className="text-sm font-medium truncate">
-                        {localizeReportTitle(report.title, t) || report.source_asin}
-                      </p>
-                      <p className="text-xs text-muted-foreground">
-                        {report.competitor_count} {t('marketResearch.competitors')} · {formatDate(report.created_at)}
-                      </p>
+              {reports.map((report) => {
+                const created = new Date(/^\d{4}-\d{2}-\d{2}T[\d:.]+$/.test(report.created_at)
+                  ? report.created_at + 'Z' : report.created_at)
+                const timestamp = Number.isNaN(created.getTime()) ? '—' : created.toLocaleString(it ? 'it-IT' : 'en-GB')
+                const reference = [report.source_asin, timestamp, '#' + report.id.slice(0, 8)].filter(Boolean).join(' · ')
+                const limited = report.status === 'completed' && !report.competitor_count
+                return (
+                  <div
+                    key={report.id}
+                    className={`flex flex-wrap items-center justify-between gap-2 py-2 px-3 rounded-lg border cursor-pointer transition-colors ${
+                      selectedReportId === report.id
+                        ? 'bg-primary/5 border-primary/30'
+                        : 'hover:bg-muted'
+                    }`}
+                    onClick={() => handleSelectReport(report.id, report.title)}
+                  >
+                    <div className="flex flex-1 basis-64 flex-wrap items-center gap-2 min-w-0">
+                      <Badge
+                        variant={isStaleJob(report) ? 'destructive' : statusVariant[report.status] || 'outline'}
+                      >
+                        {isStaleJob(report)
+                          ? t('marketResearch.status.stale')
+                          : t(`marketResearch.status.${report.status}`)}
+                      </Badge>
+                      <Badge variant="secondary">
+                        {t(reportTypeLabelKey(report))}
+                      </Badge>
+                      <div className="min-w-0">
+                        <p className="text-sm font-medium [overflow-wrap:anywhere]">
+                          {localizeReportTitle(report.title, t) || report.source_asin}
+                        </p>
+                        <p className="text-xs text-muted-foreground">
+                          {accounts?.find(account => account.id === report.account_id)?.account_name} {reference}
+                        </p>
+                        <p className={limited ? 'text-xs text-amber-800 dark:text-amber-300' : 'text-xs text-muted-foreground'}>
+                          {report.competitor_count} {t('marketResearch.competitors')}
+                          {limited && (it ? ' · Nessun confronto disponibile' : ' · No comparison available')}
+                        </p>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        className="h-9 w-9"
+                        aria-label={(it ? 'Apri report ' : 'View report ') + reference}
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          handleSelectReport(report.id, report.title)
+                        }}
+                      >
+                        <Eye className="h-4 w-4" />
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        className="h-9 w-9 text-destructive"
+                        aria-label={(it ? 'Elimina report ' : 'Delete report ') + reference}
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          if (confirm(t('marketResearch.deleteConfirm') + ' ' + reference)) {
+                            deleteMutation.mutate(report.id)
+                          }
+                        }}
+                      >
+                        <Trash2 className="h-4 w-4" />
+                      </Button>
                     </div>
                   </div>
-                  <div className="flex items-center gap-1 shrink-0">
-                    <Button
-                      variant="ghost"
-                      size="icon"
-                      className="h-8 w-8"
-                      onClick={(e) => {
-                        e.stopPropagation()
-                        handleSelectReport(report.id, report.title)
-                      }}
-                    >
-                      <Eye className="h-4 w-4" />
-                    </Button>
-                    <Button
-                      variant="ghost"
-                      size="icon"
-                      className="h-8 w-8 text-destructive"
-                      onClick={(e) => {
-                        e.stopPropagation()
-                        if (confirm(t('marketResearch.deleteConfirm'))) {
-                          deleteMutation.mutate(report.id)
-                        }
-                      }}
-                    >
-                      <Trash2 className="h-4 w-4" />
-                    </Button>
-                  </div>
-                </div>
-              ))}
+                )
+              })}
             </div>
           )}
         </CardContent>

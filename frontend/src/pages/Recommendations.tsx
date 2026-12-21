@@ -16,6 +16,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react'
+import { QueryError } from '@/components/QueryError'
 import { EmptyState } from '@/components/EmptyState'
 import { downloadBlob, formatDate } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
@@ -43,6 +44,11 @@ const CATEGORIES: StrategicRecommendation['category'][] = [
 ]
 const ALL_GENERATE_ACCOUNTS_VALUE = '__all_generate_accounts__'
 const ALL_GENERATE_PRODUCTS_VALUE = '__all_generate_products__'
+
+function ageInDays(timestamp: string) {
+  const utc = /^\d{4}-\d{2}-\d{2}T[\d:.]+$/.test(timestamp) ? timestamp + 'Z' : timestamp
+  return Math.floor((Date.now() - Date.parse(utc)) / 86_400_000)
+}
 
 const LOOKBACK_AUTO = 'auto'
 type LookbackOption = typeof LOOKBACK_AUTO | '28' | '90' | '365'
@@ -111,6 +117,7 @@ function priorityBadge(priority: StrategicRecommendation['priority'], label: str
 
 export default function Recommendations() {
   const { t, language } = useTranslation()
+  const it = language === 'it'
   const { toast } = useToast()
   const queryClient = useQueryClient()
 
@@ -280,15 +287,15 @@ export default function Recommendations() {
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-col gap-4 xl:flex-row xl:items-end xl:justify-between">
+      <div className="flex min-w-0 flex-col gap-4">
         <div className="flex items-center gap-3">
-          <Lightbulb className="h-6 w-6 text-primary" />
-          <div>
+          <Lightbulb className="h-6 w-6 shrink-0 text-primary" />
+          <div className="min-w-0 [overflow-wrap:anywhere]">
             <h1 className="text-2xl font-bold">{t('recommendations.title')}</h1>
             <p className="text-muted-foreground text-sm">{t('recommendations.subtitle')}</p>
           </div>
         </div>
-        <div className="flex flex-col gap-3 sm:flex-row sm:items-end">
+        <div className="flex min-w-0 flex-col flex-wrap gap-3 sm:flex-row sm:items-end [&>div]:min-w-0 [&>div]:max-w-full [&>button]:h-auto [&>button]:whitespace-normal">
           <div className="space-y-1">
             <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
               {t('recommendations.generateAccount')}
@@ -301,7 +308,7 @@ export default function Recommendations() {
               <SelectTrigger className="w-full sm:w-[220px]">
                 <SelectValue />
               </SelectTrigger>
-              <SelectContent>
+              <SelectContent className="max-w-[calc(100vw-2rem)] [overflow-wrap:anywhere]">
                 <SelectItem value={ALL_GENERATE_ACCOUNTS_VALUE}>
                   {t('filter.allAccounts')}
                 </SelectItem>
@@ -326,7 +333,7 @@ export default function Recommendations() {
               <SelectTrigger className="w-full sm:w-[320px]">
                 <SelectValue />
               </SelectTrigger>
-              <SelectContent>
+              <SelectContent className="max-w-[calc(100vw-2rem)] [overflow-wrap:anywhere]">
                 <SelectItem value={ALL_GENERATE_PRODUCTS_VALUE}>
                   {selectedGenerateAccountId === ALL_GENERATE_ACCOUNTS_VALUE
                     ? t('recommendations.generateAllAccountsAndProducts')
@@ -353,7 +360,7 @@ export default function Recommendations() {
               <SelectTrigger className="w-full sm:w-[220px]">
                 <SelectValue />
               </SelectTrigger>
-              <SelectContent>
+              <SelectContent className="max-w-[calc(100vw-2rem)] [overflow-wrap:anywhere]">
                 <SelectItem value={LOOKBACK_AUTO}>{t('recommendations.lookbackAuto')}</SelectItem>
                 <SelectItem value="28">{t('recommendations.lookback28')}</SelectItem>
                 <SelectItem value="90">{t('recommendations.lookback90')}</SelectItem>
@@ -398,7 +405,7 @@ export default function Recommendations() {
           value={status}
           onValueChange={(v) => setStatus(v as StrategicRecommendation['status'])}
         >
-          <TabsList>
+          <TabsList className="h-auto max-w-full flex-wrap justify-start">
             <TabsTrigger value="pending">{t('recommendations.status.pending')}</TabsTrigger>
             <TabsTrigger value="implemented">
               {t('recommendations.status.implemented')}
@@ -407,7 +414,7 @@ export default function Recommendations() {
           </TabsList>
         </Tabs>
 
-        <div className="min-w-[220px]">
+        <div className="w-full sm:w-[220px]">
           <Select
             value={category || '__all__'}
             onValueChange={(v) => setCategory(v === '__all__' ? '' : v)}
@@ -415,7 +422,7 @@ export default function Recommendations() {
             <SelectTrigger>
               <SelectValue />
             </SelectTrigger>
-            <SelectContent>
+            <SelectContent className="max-w-[calc(100vw-2rem)] [overflow-wrap:anywhere]">
               <SelectItem value="__all__">{t('recommendations.allCategories')}</SelectItem>
               {CATEGORIES.map((c) => (
                 <SelectItem key={c} value={c}>
@@ -442,10 +449,12 @@ export default function Recommendations() {
         />
       )}
 
-      {!aiUnavailable && items.length === 0 && !listQuery.isLoading && (
+      {listQuery.isError && <QueryError message={t('common.error')} retry={listQuery.refetch} />}
+      {!aiUnavailable && items.length === 0 && listQuery.isSuccess && (
         <Card>
           <CardContent className="py-12 text-center text-muted-foreground">
-            {t('recommendations.empty')}
+            {t(`recommendations.empty.${status}`)}
+            {(category || listAccountId) && <p>{t('recommendations.emptyFilters')}</p>}
           </CardContent>
         </Card>
       )}
@@ -453,6 +462,7 @@ export default function Recommendations() {
       <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
         {items.map((rec) => (
           (() => {
+            const age = ageInDays(rec.generated_at)
             const scopedAccountId = getScopedAccountId(rec)
             const scopedAsins = getScopedAsins(rec.context)
             const accountLabel = scopedAccountId
@@ -461,9 +471,9 @@ export default function Recommendations() {
             const isGlobalScope = !scopedAccountId && scopedAsins.length === 0
 
             return (
-              <Card key={rec.id}>
+              <Card key={rec.id} className="min-w-0 [overflow-wrap:anywhere]">
                 <CardHeader className="space-y-2">
-                  <div className="flex items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <Badge variant="outline" className="gap-1">
                       {categoryIcon(rec.category)}
                       {t(`recommendations.category.${rec.category}`)}
@@ -482,7 +492,14 @@ export default function Recommendations() {
                   </div>
                   <CardTitle className="text-base leading-snug">{rec.title}</CardTitle>
                   <div className="space-y-2 text-xs text-muted-foreground">
-                    <div>{formatDate(rec.generated_at)}</div>
+                    <div>{formatDate(rec.generated_at)}
+                      {rec.generated_by === 'weekly_inventory_rule' && (it ? ' · Regola settimanale sulle scorte' : ' · Weekly inventory rule')}
+                      {rec.generated_by === 'ai_analysis' && (it ? ' · Analisi AI' : ' · AI analysis')}
+                    </div>
+                    {rec.status === 'pending' && age >= 30 && <p className="font-medium text-amber-800 dark:text-amber-300">
+                      {it ? 'Generata ' + age + ' giorni fa. Verifica i dati attuali prima di applicarla.'
+                        : 'Generated ' + age + ' days ago. Check current data before acting.'}
+                    </p>}
                     <div className="flex flex-wrap gap-2">
                       {isGlobalScope ? (
                         <Badge variant="secondary">
@@ -526,7 +543,7 @@ export default function Recommendations() {
                     </div>
                   )}
                   {rec.status === 'pending' && (
-                    <div className="flex gap-2 pt-2">
+                    <div className="flex flex-wrap gap-2 pt-2 [&>button]:h-auto [&>button]:min-h-9 [&>button]:max-w-full [&>button]:whitespace-normal">
                       <Button
                         size="sm"
                         onClick={() =>

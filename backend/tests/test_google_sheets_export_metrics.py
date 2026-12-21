@@ -20,15 +20,16 @@ def currency_scope():
         connection.exec_driver_sql("CREATE TABLE products (account_id TEXT, asin TEXT, sku TEXT, title TEXT)")
         connection.exec_driver_sql("CREATE TABLE sales_data (account_id TEXT, date DATE, asin TEXT, sku TEXT, currency TEXT, "
                                    "ordered_product_sales REAL, shipped_revenue REAL, units_ordered INT, shipped_units INT, total_order_items INT, asin_report_at TEXT, asin_revision_at TEXT)")
-        connection.exec_driver_sql("CREATE TABLE advertising_campaigns (id TEXT, account_id TEXT, campaign_type TEXT)")
+        connection.exec_driver_sql("CREATE TABLE advertising_campaigns (id TEXT, account_id TEXT, campaign_type TEXT, state TEXT)")
         connection.exec_driver_sql("CREATE TABLE advertising_metrics (campaign_id TEXT, date DATE, clicks INT, impressions INT, cost REAL, "
-                                   "attributed_sales_7d REAL, attributed_sales_14d REAL, attributed_units_ordered_7d INT, attributed_units_ordered_14d INT)")
+                                   "attributed_sales_7d REAL, attributed_sales_14d REAL, attributed_units_ordered_7d INT, attributed_units_ordered_14d INT, "
+                                   "attributed_orders INT, attributed_orders_14d INT)")
         connection.exec_driver_sql("CREATE TABLE advertising_report_requests (id TEXT,account_id TEXT,profile_id TEXT,report_type TEXT,start_date DATE,end_date DATE,status TEXT,requested_at TEXT)")
         for country, currency, revenue, spend in [("GB", "GBP", 29, 0.4), ("DE", "EUR", 17, 1.2)]:
             account = uuid4().hex
             connection.exec_driver_sql("INSERT INTO amazon_accounts VALUES (?, ?, ?, 'SELLER', ?)", (account, country, country, account))
-            connection.exec_driver_sql("INSERT INTO advertising_campaigns VALUES (?, ?, 'SP')", (account, account))
-            connection.exec_driver_sql("INSERT INTO advertising_metrics VALUES (?, ?, 4, 1000, ?, 100, 100, 1, 1)", (account, day, spend))
+            connection.exec_driver_sql("INSERT INTO advertising_campaigns VALUES (?, ?, 'SP', 'enabled')", (account, account))
+            connection.exec_driver_sql("INSERT INTO advertising_metrics VALUES (?, ?, 4, 1000, ?, 100, 100, 1, 1, 1, NULL)", (account, day, spend))
             for asin in [DAILY_TOTAL_ASIN, "TESTASIN"]:
                 connection.exec_driver_sql("INSERT INTO sales_data VALUES (?, ?, ?, 'ABC', ?, ?, NULL, 2, NULL, 1, ?, NULL)", (account, day, asin, currency, revenue, "2026-08-03" if country == "DE" and asin == DAILY_TOTAL_ASIN else None))
         yield GoogleSheetsService(SimpleNamespace(execute=AsyncMock(side_effect=connection.execute))), select(AmazonAccount.id), day, connection

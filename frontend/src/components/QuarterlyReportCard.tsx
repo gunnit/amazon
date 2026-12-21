@@ -336,7 +336,7 @@ export function QuarterlyReportCard({ initialAccountIds = [] }: { initialAccount
               <AccountCountryFilter option={option} ids={accountIds} onChange={changeAccounts} />
             </div>
           ))}
-          <p className="text-xs text-muted-foreground">{t('quarterlyReport.accountsHint')}</p>
+          {!accountIds.length && <p className="text-xs text-muted-foreground">{t('quarterlyReport.accountsHint')}</p>}
         </div> : hasGroup ? <div className="flex flex-wrap gap-3">
           <SingleProfilePicker options={options} label="Account"
             placeholder={it ? 'Seleziona un account' : 'Choose an account'}
@@ -454,7 +454,7 @@ export function QuarterlyReportCard({ initialAccountIds = [] }: { initialAccount
         </div>
       </CardContent>
     </Card>
-    <ScheduledReportsPanel deck={standard ? scope : undefined} />
+    <ScheduledReportsPanel deck={standard ? scope : undefined} accountIds={accountIds} reportLanguage={reportLanguage} />
     </>
   )
 }

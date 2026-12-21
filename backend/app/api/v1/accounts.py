@@ -351,6 +351,8 @@ async def list_accounts(
         .order_by(AmazonAccount.created_at.desc())
     )
     accounts = [_account_to_response(a, organization) for a in result.scalars().all()]
+    from app.services.ads_freshness import attach_ads_freshness
+    await attach_ads_freshness(db, accounts)
     _apply_reporting_group(organization, accounts)
     return accounts
 

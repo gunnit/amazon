@@ -284,3 +284,30 @@ test('custom date download and recurring PowerPoint use the same selected produc
   expect(saved[0]).toMatchObject({ format: 'pptx', recipients: [], account_ids: [accountId],
     parameters: filters, frequency: 'monthly' })
 })
+
+test('a new schedule inherits the current report and only broadens scope explicitly', async ({ page }) => {
+  await page.addInitScript(id => {
+    sessionStorage.setItem('inthezon-filters', JSON.stringify({ state: { accountIds: [id] }, version: 0 }))
+  }, accountId)
+  await page.route('**/api/v1/auth/organization', route => route.fulfill({ json: {
+    id: accountId, name: 'QA', role: 'admin', timezone: 'Europe/Rome',
+  } }))
+  await page.goto('/performance?tab=export')
+  await expect(page.getByRole('checkbox', { name: 'Vendor QA (IT)' })).toBeChecked()
+  await page.getByRole('button', { name: 'Nuova schedulazione' }).click()
+  const dialog = page.getByRole('dialog')
+  const customer = dialog.getByRole('checkbox', { name: 'Vendor QA (IT)' })
+  const all = dialog.getByRole('checkbox', { name: /Includi tutti gli account/ })
+  const create = dialog.getByRole('button', { name: 'Crea schedulazione' })
+  await expect(customer).toBeChecked()
+  await expect(all).not.toBeChecked()
+  await expect(dialog.getByRole('status')).toContainText('Italiano · 09:00 · Europe/Rome')
+  await dialog.getByLabel('Nome schedulazione').fill('Scope test')
+  await dialog.getByLabel('Destinatari').fill('qa@example.com')
+  await expect(create).toBeEnabled()
+  await customer.uncheck()
+  await expect(create).toBeDisabled()
+  await all.check()
+  await expect(create).toBeEnabled()
+  await expect(customer).toBeDisabled()
+})

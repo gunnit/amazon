@@ -183,6 +183,15 @@ export interface BrandIntelligenceSchedule {
 }
 
 export interface AmazonAccount {
+  ads_refresh?: {
+    window_end: string
+    completed: number
+    expected: number
+    pending: number
+    missing: string[]
+    latest_common_end: string | null
+    completed_at: string | null
+  } | null
   id: string
   organization_id: string
   account_name: string
@@ -531,7 +540,7 @@ export type ReturnCoverage = 'none' | 'partial' | 'full'
 
 export interface ReturnsSummary {
   total_returns: number | null
-  seller_report_days?: { expected: number; fba: number; mfn: number; both: number } | null
+  seller_report_days?: { expected: number; fba: number; mfn: number; both: number; last_fba?: string | null; last_mfn?: string | null } | null
   total_ordered_units: number | null
   coverage?: ReturnCoverage
   missing_marketplaces?: string[]
@@ -1095,6 +1104,7 @@ export interface MarketResearchReport {
 
 export interface MarketResearchListItem {
   id: string
+  account_id?: string | null
   title: string | null
   source_asin: string
   status: 'pending' | 'processing' | 'completed' | 'failed'
@@ -1257,8 +1267,16 @@ export interface BrandAnalysisListItem {
 
 // Alert types
 export type AlertType = 'low_stock' | 'bsr_drop' | 'price_change' | 'sync_failure' | 'product_trend'
+  | 'brand_analysis_ready' | 'brand_analysis_failed' | 'brand_intelligence_ready'
 export type AlertSeverity = 'info' | 'warning' | 'critical'
 export type AlertStatus = 'all' | 'read' | 'unread'
+
+export interface AlertScope {
+  account_ids?: string[]
+  severity?: AlertSeverity
+  status?: AlertStatus
+  type?: AlertType
+}
 
 export interface AlertRule {
   id: string
@@ -1270,6 +1288,7 @@ export interface AlertRule {
   applies_to_asins: string[] | null
   notification_channels: string[] | null
   notification_emails: string[] | null
+  effective_notification_emails?: string[]
   webhook_url: string | null
   is_enabled: boolean
   last_triggered_at: string | null
@@ -1291,6 +1310,7 @@ export interface Alert {
   last_seen_at: string
   resolved_at: string | null
   notification_status: string
+  delivery?: { channel: 'email' | 'webhook'; ordinal: number; status: 'sent' | 'failed' | 'pending' | 'skipped' }[]
   last_notification_attempt_at: string | null
   notification_sent_at: string | null
   notification_error: string | null

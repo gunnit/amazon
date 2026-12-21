@@ -3160,7 +3160,18 @@ def brand_deck_for_download(
     """
     if not metrics or metrics.get("prospect") or not metrics.get("brand_name"):
         return artifact
-    if (metrics.get("pptx_fingerprint") or {}).get("layout_version") == 2:
+    version = (metrics.get("pptx_fingerprint") or {}).get("layout_version")
+    if version == 3:
+        return artifact
+    # Version 2 clipped product names to 34 characters without an identifier.
+    # Rebuild only reports whose original chart would be ambiguous.
+    from app.services.brand_analysis.deck.format import product_label
+
+    items = (metrics.get("top_5_asins") or [])[:5]
+    names = [product_label(item.get("product_name") or item.get("asin"), metrics["brand_name"], 34)
+             for item in items]
+    collision = len(names) != len(set(names))
+    if version == 2 and not collision:
         return artifact
 
     from pptx import Presentation
@@ -3171,7 +3182,8 @@ def brand_deck_for_download(
         # Ignore matching phrases inside customer content and tables.
         labels = [s.text.strip() for s in slide.shapes if s.has_text_frame and s.text.strip()]
         if (len(labels) >= 3 and labels[1].isdigit()
-                and labels[2] in {"Catalog Health", "Salute del catalogo"}):
+                and (labels[2] in {"Catalog Health", "Salute del catalogo"}
+                     or (collision and labels[2] in {"Top Performing ASINs", "ASIN più performanti"}))):
             refreshed = build_brand_analysis_pptx(metrics, narrative or {}, language=language)
             validate_pptx_bytes(refreshed)
             return refreshed
@@ -3284,7 +3296,7 @@ def _emit_terminal_notification_factory(session_factory):
     the job.
     """
 
-    async def _emit(*, organization_id, account_id, brand_name: str, status: str, language: str = "it") -> None:
+    async def _emit(*, organization_id, account_id, job_id, brand_name: str, status: str, language: str = "it") -> None:
         from app.models.alert import Alert
 
         it = str(language or "").lower().startswith("it")
@@ -3307,7 +3319,11 @@ def _emit_terminal_notification_factory(session_factory):
         else:
             return
 
-        dedup_key = f"{alert_type}:{organization_id}:{brand_name}:{status}"
+        # Distinct attempts for one brand can end differently. Match each
+        # notification to its own report, including retries of older failures.
+        message += (" Elaborazione #" if it else " Run #") + str(job_id)[:8]
+        details = {"brand_name": brand_name, "status": status, "brand_analysis_job_id": str(job_id)}
+        dedup_key = f"{alert_type}:{organization_id}:{job_id}:{status}"
         now = datetime.utcnow()
         try:
             async with session_factory() as ndb:
@@ -3322,6 +3338,7 @@ def _emit_terminal_notification_factory(session_factory):
                 alert = existing.scalars().first()
                 if alert is not None:
                     alert.message = message
+                    alert.details = details
                     alert.severity = severity
                     alert.is_read = False
                     alert.last_seen_at = now
@@ -3335,7 +3352,7 @@ def _emit_terminal_notification_factory(session_factory):
                             event_kind=alert_type,
                             dedup_key=dedup_key,
                             message=message,
-                            details={"brand_name": brand_name, "status": status},
+                            details=details,
                             severity=severity,
                             is_read=False,
                             triggered_at=now,
@@ -3858,7 +3875,7 @@ def _process_brand_analysis_job(job_id: str) -> None:
                         f"Generated Brand Analysis deck failed validation: {pptx_exc}"
                     ) from pptx_exc
                 metrics["pptx_fingerprint"] = {
-                    "layout_version": 2,
+                    "layout_version": 3,
                     "slide_count": pptx_fingerprint.get("slide_count"),
                 }
                 filename = f"brand_analysis_{_safe_filename_part(job.brand_name)}_{datetime.utcnow().date().isoformat()}.pptx"
@@ -3916,6 +3933,7 @@ def _process_brand_analysis_job(job_id: str) -> None:
                 await db.commit()
 
                 await _emit_terminal_notification(
+                    job_id=job.id,
                     organization_id=job.organization_id,
                     account_id=job.account_id,
                     brand_name=job.brand_name,
@@ -3942,6 +3960,7 @@ def _process_brand_analysis_job(job_id: str) -> None:
                             failed_job.error_message = str(exc)[:1000]
                             failed_job.progress_step = "Failed"
                             notify_args = {
+                                "job_id": failed_job.id,
                                 "organization_id": failed_job.organization_id,
                                 "account_id": failed_job.account_id,
                                 "brand_name": failed_job.brand_name,

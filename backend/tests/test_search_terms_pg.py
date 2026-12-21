@@ -1,12 +1,14 @@
 """Product search visibility uses the selected account's own catalog and complete BA weeks."""
 from datetime import date, timedelta
 import os
+from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 import pytest
 import pytest_asyncio
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.api import deps
@@ -15,11 +17,33 @@ from app.models.amazon_account import AccountType, AmazonAccount
 from app.models.brand_search_term import BrandSearchTerm
 from app.models.product import Product
 from app.models.user import Organization
+from app.services.product_search_terms import product_search_terms
 
 START = date(2026, 12, 6)
 END = START + timedelta(days=6)
 ASIN = "B0TEST0001"
 OTHER = "B0TEST0002"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("include_inactive", [False, True])
+async def test_search_status_filter_keeps_catalog_join_account_scoped(include_inactive):
+    account_id = uuid4()
+    result = Mock()
+    result.mappings.return_value.all.return_value = [{
+        "account_id": account_id, "marketplace_country": "IT", "is_active": not include_inactive,
+        "week_start": START, "week_end": END, "department": "Casa", "search_term": "Luce",
+        "search_frequency_rank": 3, "asin": ASIN, "rank": 1, "click_share": "0.1",
+        "conversion_share": None, "total": 1,
+    }]
+    db = Mock(execute=AsyncMock(return_value=result))
+    response = await product_search_terms(
+        db, [account_id], START, END, None, None, 0, 15, include_inactive=include_inactive,
+    )
+    query = str(db.execute.await_args.args[0].compile(dialect=postgresql.dialect()))
+    assert "products.account_id = brand_search_terms.account_id" in query
+    assert ("products.is_active IS true" in query) == (not include_inactive)
+    assert response.items[0].is_active is not include_inactive
 
 
 @pytest_asyncio.fixture
@@ -38,7 +62,7 @@ async def api():
             db.add_all([it, de, foreign])
             await db.flush()
             db.add_all([Product(account_id=a.id, asin=ASIN) for a in (it, de, foreign)])
-            db.add(Product(account_id=de.id, asin=OTHER))
+            db.add(Product(account_id=de.id, asin=OTHER, is_active=False))
 
             def term(account, text, clicked, frequency=42, dept="Casa", weeks=0):
                 shift = timedelta(weeks=weeks)
@@ -82,7 +106,7 @@ async def test_only_owned_clicks_and_complete_weeks_with_normalized_shares(api):
     data = result.json()
     assert data["total"] == 2
     first, other = data["items"]
-    assert first == dict(account_id=it, marketplace_country="IT", week_start=str(START), week_end=str(END),
+    assert first == dict(account_id=it, is_active=True, marketplace_country="IT", week_start=str(START), week_end=str(END),
                          department="Casa", search_term="Luce 10%", search_frequency_rank=42, asin=ASIN,
                          rank=2, click_share=18.25, conversion_share=0)
     assert other["department"] == "All" and other["search_frequency_rank"] is None
@@ -104,6 +128,9 @@ async def test_pagination_keeps_accounts_products_and_weeks_distinct(api):
     assert [(r["asin"], r["click_share"]) for r in rows if r["account_id"] == de] == [
         (OTHER, 100), (ASIN, 18.25)
     ]
+    assert next(row for row in rows if row["asin"] == OTHER)["is_active"] is False
+    active = (await get(**query, include_inactive=False, account_ids=[it, de])).json()
+    assert active == {"items": [row for row in rows if row["asin"] != OTHER], "total": 5}
     for offset in (0, 2, 4, 6):
         result = await get(**query, account_ids=[de, it], offset=offset, limit=2)
         assert result.json() == {"items": rows[offset:offset + 2], "total": 6}

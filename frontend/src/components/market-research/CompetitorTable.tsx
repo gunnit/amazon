@@ -1,3 +1,4 @@
+import { formatNumber } from '@/lib/utils'
 import { useTranslation } from '@/i18n'
 import { Badge } from '@/components/ui/badge'
 import { isUsablePrice } from '@/lib/market-research'
@@ -12,7 +13,7 @@ interface CompetitorTableProps {
 
 function formatValue(val: number | null | undefined): string {
   if (val == null) return '—'
-  return val.toLocaleString()
+  return formatNumber(val)
 }
 
 type CompareResult = 'better' | 'worse' | 'neutral'
@@ -60,7 +61,7 @@ export default function CompetitorTable({ product, competitors, metricsOnly }: C
   const productPrice = usablePriceOf(product)
 
   return (
-    <div className="overflow-x-auto">
+    <div className="min-w-0 max-w-full overflow-x-auto">
       <table className="w-full text-sm">
         <thead>
           <tr className="border-b">

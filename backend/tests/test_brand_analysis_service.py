@@ -1039,3 +1039,34 @@ def test_search_term_competitor_annotation_marks_own_vs_competitor_asins():
     assert terms["pan set"]["top_click_is_competitor"] is True
     assert market["terms_with_competitor_top_click"] == 1
     assert market["search_terms_total"] == 2
+
+
+def test_brand_download_refreshes_ambiguous_v2_chart_labels(monkeypatch):
+    from app.services.brand_analysis.deck import charts
+    from app.services.brand_analysis.deck.blocks import performance
+
+    metrics = _metrics()
+    rows = metrics["top_5_asins"]
+    for index, item in enumerate(rows):
+        item["asin"] = f"B0DEMO{index:04d}"
+        item["product_name"] = f"Acme Premium stainless steel kitchen and dining set {index}"
+    metrics["pptx_fingerprint"] = {"layout_version": 2}
+    narrative = build_fallback_narrative(metrics)
+
+    with monkeypatch.context() as old:
+        old.setattr(performance, "_product_bar_label", lambda item, brand: item["product_name"][:34])
+        legacy = build_brand_analysis_pptx(metrics, narrative, language="it")
+    captured = []
+    render = charts.hbar
+
+    def capture(labels, *args, **kwargs):
+        captured.extend(labels)
+        return render(labels, *args, **kwargs)
+
+    monkeypatch.setattr(charts, "hbar", capture)
+    refreshed = brand_deck_for_download(legacy, metrics, narrative, "it")
+    assert refreshed != legacy
+    assert validate_pptx_bytes(refreshed)["slide_count"] == validate_pptx_bytes(legacy)["slide_count"]
+    assert all(any(label.startswith(item["asin"]) for label in captured) for item in rows)
+    metrics["pptx_fingerprint"]["layout_version"] = 3
+    assert brand_deck_for_download(refreshed, metrics, narrative, "it") is refreshed

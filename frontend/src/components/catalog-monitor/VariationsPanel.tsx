@@ -22,6 +22,7 @@ import { ScanButton } from './ScanButton'
 
 interface Props extends TabProps {
   onOpenApprovals: (batchId?: string | null) => void
+  onOpenProtection: () => void
 }
 
 const FAMILY_CLASS: Record<VariationFamilyStatus, string> = {
@@ -206,6 +207,9 @@ export function VariationsPanel(props: Props) {
         {query.data && families.length === 0 && (
           <p className="rounded-md border border-dashed p-6 text-center text-sm text-muted-foreground">
             {t('cm.variations.empty')}
+            <Button variant="link" className="h-auto whitespace-normal" onClick={props.onOpenProtection}>
+              {language === 'it' ? 'Verifica i contenuti di riferimento' : 'Review protected content'}
+            </Button>
           </p>
         )}
 

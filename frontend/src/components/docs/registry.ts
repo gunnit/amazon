@@ -8,12 +8,12 @@ export const DOC_GROUPS = [
   {
     key: 'docs.group.guide',
     slugs: [
-      'secret-rotation',
+      'dashboard-guide',
       'connect-account',
       'account-errors',
       'manage-users',
       'email-reports',
-      'dashboard-guide',
+      'secret-rotation',
       'quality-rules',
       'content-protection',
       'variations',

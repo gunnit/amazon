@@ -52,6 +52,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import { useToast } from '@/components/ui/use-toast'
 import { forecastsApi, accountsApi, exportsApi } from '@/services/api'
 import { formatCurrency, formatDate, downloadBlob } from '@/lib/utils'
+import { forecastChart, forecastWindow, validOptionalAsin } from '@/lib/forecastWindow'
 import { CHART_PRIMARY } from '@/lib/chart-theme'
 import { useTranslation } from '@/i18n'
 import { translateProgressStep } from '@/lib/progressSteps'
@@ -113,6 +114,7 @@ const DATA_QUALITY_NOTE_KEYS: Record<string, string> = {
   'High variance detected': 'forecasts.note.highVariance',
   'Using simplified model due to limited history': 'forecasts.note.simpleModel',
   'Historical validation error is high': 'forecasts.note.highValidationError',
+  'Monthly data — values represent calendar months, not days': 'forecasts.note.monthlyData',
   'Monthly vendor data — values represent calendar months, not days': 'forecasts.note.monthlyData',
   'Short history — fewer than 12 months limits reliability': 'forecasts.note.shortMonthlyHistory',
   'Less than 24 months of history': 'forecasts.note.lessThan24Months',
@@ -130,16 +132,6 @@ const INSUFFICIENT_DATA_NOTES = new Set<string>([
   'Less than 28 days of data',
   'High variance detected',
 ])
-
-function isMonthlyForecast(forecast?: Forecast | null): boolean {
-  if (!forecast || forecast.predictions.length < 2) {
-    return forecast?.model_used === 'monthly'
-  }
-  const a = new Date(`${forecast.predictions[0].date}T00:00:00`)
-  const b = new Date(`${forecast.predictions[1].date}T00:00:00`)
-  const gapDays = Math.abs((b.getTime() - a.getTime()) / 86_400_000)
-  return gapDays >= 20 || forecast.model_used === 'monthly'
-}
 
 function getForecastConfidenceLevel(forecast?: Forecast | null): ForecastConfidenceLevel | null {
   if (!forecast) return null
@@ -222,7 +214,9 @@ function ForecastExportModal({
   const { language: appLang } = useLanguageStore()
   const [language, setLanguage] = useState<'en' | 'it'>(appLang)
   const [selectedTemplate, setSelectedTemplate] = useState<TemplateType>('corporate')
-  const [includeInsights, setIncludeInsights] = useState(false)
+  const period = forecastWindow(forecast, new Date().toISOString().slice(0, 10))
+  const [wantInsights, setIncludeInsights] = useState(false)
+  const includeInsights = wantInsights && !period.expired
   const [isExporting, setIsExporting] = useState(false)
   const [activeJobId, setActiveJobId] = useState<string | null>(null)
   const [hasDownloadedPackage, setHasDownloadedPackage] = useState(false)
@@ -421,14 +415,14 @@ function ForecastExportModal({
                 id="forecast-export-insights"
                 checked={includeInsights}
                 onCheckedChange={(checked) => setIncludeInsights(checked === true)}
-                disabled={isExporting}
+                disabled={isExporting || period.expired}
               />
               <div className="space-y-1">
                 <label htmlFor="forecast-export-insights" className="text-sm font-medium cursor-pointer">
                   {t('forecasts.exportWithInsights')}
                 </label>
                 <p className="text-xs text-muted-foreground">
-                  {t('forecasts.exportWithInsightsDesc')}
+                  {t(period.expired ? 'forecasts.needsFresh' : 'forecasts.exportWithInsightsDesc')}
                 </p>
               </div>
             </div>
@@ -448,10 +442,10 @@ function ForecastExportModal({
               <p><span className="font-medium text-foreground">ASIN:</span> {forecast.asin}</p>
             )}
             <p><span className="font-medium text-foreground">{t('forecasts.model')}:</span> {forecast.model_used}</p>
-            <p><span className="font-medium text-foreground">{t('forecasts.horizonLabel')}:</span> {isMonthlyForecast(forecast)
+            <p><span className="font-medium text-foreground">{t('forecasts.horizonLabel')}:</span> {period.monthly
               ? t(monthsKey(Math.max(1, Math.round((forecast.horizon_days ?? 30) / 30))), { months: Math.max(1, Math.round((forecast.horizon_days ?? 30) / 30)) })
-              : t('forecasts.byAsin.daysValue', { days: forecast.horizon_days })}</p>
-            <p><span className="font-medium text-foreground">{t('forecasts.predictedTotal')}:</span> {formatCurrency(forecast.predictions.reduce((s, p) => s + p.predicted_value, 0))}</p>
+              : t(forecast.horizon_days === 1 ? 'forecasts.byAsin.dayValue' : 'forecasts.byAsin.daysValue', { days: forecast.horizon_days })}</p>
+            <p><span className="font-medium text-foreground">{t(period.expired ? 'forecasts.expired' : 'forecasts.remaining')}:</span> {period.total == null ? '—' : formatCurrency(period.total)} · {period.first} – {period.last}</p>
           </div>
 
           {progressVisible && (
@@ -507,6 +501,8 @@ export default function Forecasts() {
   const [showAllPredictions, setShowAllPredictions] = useState(false)
   const [showConfidenceBands, setShowConfidenceBands] = useState(true)
   const [pastedAsin, setPastedAsin] = useState('')
+  const invalidAsin = !validOptionalAsin(pastedAsin)
+  const today = new Date().toISOString().slice(0, 10)
   const { accountIds: globalAccountIds } = useFilterStore()
 
   const { data: accounts } = useQuery<AmazonAccount[]>({
@@ -516,17 +512,18 @@ export default function Forecasts() {
 
   // Follow the global account switcher so the page never shows another
   // account's forecasts under the selected one.
-  const globalAccount = globalAccountIds[0]
+  const globalAccount = globalAccountIds.length === 1 ? globalAccountIds[0] : ''
   useEffect(() => {
-    if (!globalAccount) return
     setSelectedAccount(globalAccount)
+    setDisplayedForecastId(null)
     setSelectedAsin(ALL_ASINS_VALUE)
     setPastedAsin('')
   }, [globalAccount])
 
-  const { data: forecasts, isLoading } = useQuery<Forecast[]>({
-    queryKey: ['forecasts', globalAccountIds],
-    queryFn: () => forecastsApi.list(globalAccountIds.length > 0 ? globalAccountIds : undefined),
+  const scope = selectedAccount ? [selectedAccount] : globalAccountIds
+  const { data: forecasts, isLoading, isError, refetch } = useQuery<Forecast[]>({
+    queryKey: ['forecasts', scope],
+    queryFn: () => forecastsApi.list(scope.length > 0 ? scope : undefined),
   })
 
   const { data: products, isLoading: productsLoading } = useQuery<ForecastProductOption[]>({
@@ -538,9 +535,9 @@ export default function Forecasts() {
   const generateMutation = useMutation({
     mutationFn: (params: { account_id: string; horizon_days: number; asin?: string }) =>
       forecastsApi.generate(params),
-    onSuccess: () => {
+    onSuccess: (created) => {
       queryClient.invalidateQueries({ queryKey: ['forecasts'] })
-      setDisplayedForecastId(null)
+      setDisplayedForecastId(created.id)
       toast({ title: t('forecasts.generateSuccess') })
     },
     onError: (error) => {
@@ -567,7 +564,7 @@ export default function Forecasts() {
     // A pasted ASIN overrides the dropdown so users can forecast a product that
     // is not (yet) in the eligible list.
     const typedAsin = pastedAsin.trim().toUpperCase()
-    if (typedAsin && !/^[A-Z0-9]{10}$/.test(typedAsin)) {
+    if (invalidAsin) {
       toast({ variant: 'destructive', title: t('forecasts.asinInvalid') })
       return
     }
@@ -598,7 +595,9 @@ export default function Forecasts() {
     () => latestForecast?.data_quality_notes ?? [],
     [latestForecast?.data_quality_notes]
   )
-  const isMonthly = useMemo(() => isMonthlyForecast(latestForecast), [latestForecast])
+  const period = useMemo(() => latestForecast && forecastWindow(latestForecast, today), [latestForecast, today])
+  const isMonthly = period?.monthly
+  const account = accounts?.find(a => a.id === latestForecast?.account_id)
   const monthsCount = useMemo(
     () => Math.max(1, Math.round((latestForecast?.horizon_days ?? 30) / 30)),
     [latestForecast?.horizon_days]
@@ -610,58 +609,15 @@ export default function Forecasts() {
     [rawNotes]
   )
   const showInsufficientState = confidenceLevel === 'low' && insufficientReasons.length > 0
-  const visiblePredictions = useMemo(
-    () =>
-      latestForecast
-        ? (showAllPredictions ? latestForecast.predictions : latestForecast.predictions.slice(0, 30))
-        : [],
-    [latestForecast, showAllPredictions]
-  )
+  const visiblePredictions = period ? (showAllPredictions ? period.points : period.points.slice(0, 30)) : []
 
   useEffect(() => {
     setPredictionTableOpen(false)
     setShowAllPredictions(false)
   }, [latestForecast?.id])
 
-  // Combine historical + prediction data for the chart
-  const chartData = useMemo(() => {
-    if (!latestForecast) return []
-
-    const historical = (latestForecast.historical_data || []).map((h) => ({
-      date: h.date,
-      historical_value: h.value,
-      predicted_value: null as number | null,
-      ci_base: null as number | null,
-      ci_range: null as number | null,
-      upper_bound: null as number | null,
-      lower_bound: null as number | null,
-    }))
-
-    const predictions = latestForecast.predictions.map((p) => ({
-      date: p.date,
-      historical_value: null as number | null,
-      predicted_value: p.predicted_value,
-      ci_base: p.lower_bound,
-      ci_range: p.upper_bound - p.lower_bound,
-      upper_bound: p.upper_bound,
-      lower_bound: p.lower_bound,
-    }))
-
-    // Connect the two series at the transition point
-    if (historical.length > 0 && predictions.length > 0) {
-      const lastHist = historical[historical.length - 1]
-      predictions[0].historical_value = lastHist.historical_value
-    }
-
-    return [...historical, ...predictions]
-  }, [latestForecast])
-
-  // Find the transition date for the ReferenceLine
-  const transitionDate = useMemo(() => {
-    if (!latestForecast?.historical_data?.length) return null
-    const hist = latestForecast.historical_data
-    return hist[hist.length - 1].date
-  }, [latestForecast])
+  const chartData = useMemo(() => latestForecast ? forecastChart(latestForecast) : [], [latestForecast])
+  const transitionDate = chartData.some(point => point.date === today) ? today : null
 
   // Custom tooltip component
   const CustomTooltip = ({ active, payload, label }: TooltipProps<number, string>) => {
@@ -704,12 +660,7 @@ export default function Forecasts() {
     )
   }
 
-  // Adaptive Y-axis formatter
-  const yAxisFormatter = (value: number) => {
-    if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(1)}M`
-    if (value >= 1_000) return `${(value / 1_000).toFixed(0)}k`
-    return `${value}`
-  }
+  const axis = new Intl.NumberFormat(appLang === 'it' ? 'it-IT' : 'en-US', { maximumFractionDigits: 2 })
 
   const formatPredictionDate = (value: string) => {
     const locale = appLang === 'it' ? 'it-IT' : 'en-US'
@@ -750,11 +701,12 @@ export default function Forecasts() {
                 value={selectedAccount}
                 onValueChange={(value) => {
                   setSelectedAccount(value)
+                  setDisplayedForecastId(null)
                   setSelectedAsin(ALL_ASINS_VALUE)
                   setPastedAsin('')
                 }}
               >
-                <SelectTrigger className="w-[200px]">
+                <SelectTrigger aria-label={t('forecasts.account')} className="w-[200px]">
                   <SelectValue placeholder={t('forecasts.selectAccount')} />
                 </SelectTrigger>
                 <SelectContent>
@@ -782,7 +734,7 @@ export default function Forecasts() {
                 onValueChange={setSelectedAsin}
                 disabled={!selectedAccount || productsLoading}
               >
-                <SelectTrigger className="w-[280px]">
+                <SelectTrigger aria-label={t('forecasts.asinOptional')} className="w-[280px]">
                   {productsLoading ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null}
                   <SelectValue placeholder={t('forecasts.selectAsin')} />
                 </SelectTrigger>
@@ -838,6 +790,8 @@ export default function Forecasts() {
                 id="forecast-asin-paste"
                 type="text"
                 value={pastedAsin}
+                aria-invalid={invalidAsin}
+                aria-describedby="forecast-asin-help"
                 onChange={(e) => setPastedAsin(e.target.value)}
                 placeholder={t('forecasts.asinPastePlaceholder')}
                 spellCheck={false}
@@ -845,14 +799,14 @@ export default function Forecasts() {
                 disabled={!selectedAccount}
                 className="flex h-10 w-[180px] rounded-md border border-input bg-background px-3 py-2 font-mono text-sm uppercase ring-offset-background placeholder:text-muted-foreground placeholder:font-sans placeholder:normal-case focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
               />
-              <p className="text-xs text-muted-foreground max-w-[180px]">
-                {t('forecasts.asinPasteHint')}
+              <p id="forecast-asin-help" aria-live="polite" className={`max-w-[180px] text-xs ${invalidAsin ? 'text-destructive' : 'text-muted-foreground'}`}>
+                {t(invalidAsin ? 'forecasts.asinInvalid' : 'forecasts.asinPasteHint')}
               </p>
             </div>
             <div className="space-y-2">
               <label className="text-sm font-medium">{t('forecasts.horizon')}</label>
               <Select value={forecastHorizon} onValueChange={setForecastHorizon}>
-                <SelectTrigger className="w-[150px]">
+                <SelectTrigger aria-label={t('forecasts.horizon')} className="w-[150px]">
                   <Calendar className="mr-2 h-4 w-4" />
                   <SelectValue />
                 </SelectTrigger>
@@ -865,7 +819,7 @@ export default function Forecasts() {
             </div>
             <Button
               onClick={handleGenerate}
-              disabled={generateMutation.isPending || !selectedAccount}
+              disabled={generateMutation.isPending || !selectedAccount || invalidAsin}
             >
               {generateMutation.isPending ? (
                 <Loader2 className="mr-2 h-4 w-4 animate-spin" />
@@ -883,6 +837,11 @@ export default function Forecasts() {
         <div className="flex items-center justify-center h-64">
           <Loader2 className="h-8 w-8 animate-spin text-primary" />
         </div>
+      ) : isError ? (
+        <Alert variant="destructive">
+          <AlertDescription>{t('forecasts.loadFailed')}</AlertDescription>
+          <Button variant="outline" size="sm" onClick={() => void refetch()}>{t('common.retry')}</Button>
+        </Alert>
       ) : latestForecast ? (
         <div className="grid gap-4 md:grid-cols-3">
           <div className="space-y-4 md:col-span-2">
@@ -892,18 +851,23 @@ export default function Forecasts() {
                 <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
                   <div className="space-y-2">
                     <div className="flex flex-wrap items-center gap-2">
-                      <CardTitle>{t('forecasts.salesForecast')}</CardTitle>
+                      <CardTitle id="forecast-detail" tabIndex={-1}>
+                        {t('forecasts.salesForecast')} {latestForecast.asin}
+                      </CardTitle>
+                      {account && <Badge variant="outline">{account.account_name} · {account.account_type === 'vendor' ? 'Vendor' : 'Seller'}</Badge>}
+                      {period?.expired && <Badge variant="destructive">{t('forecasts.expired')}</Badge>}
                       {isMonthly && (
                         <Badge variant="outline">{t('forecasts.monthlyCadence')}</Badge>
                       )}
                     </div>
                     <CardDescription>
+                      {period && <span className="block">{t('forecasts.savedPeriod')} {period.points[0]?.date} – {period.points[period.points.length - 1]?.date}</span>}
                       {isMonthly
                         ? t('forecasts.predictionDescMonthly', {
                             months: monthsCount,
                             model: latestForecast.model_used,
                           })
-                        : t('forecasts.predictionDesc', {
+                        : t(latestForecast.horizon_days === 1 ? 'forecasts.predictionDescOne' : 'forecasts.predictionDesc', {
                             days: latestForecast.horizon_days,
                             model: latestForecast.model_used,
                           })}
@@ -962,15 +926,15 @@ export default function Forecasts() {
                           const locale = appLang === 'it' ? 'it-IT' : 'en-US'
                           return new Date(value + 'T00:00:00').toLocaleDateString(locale, {
                             month: 'short',
-                            day: 'numeric',
+                            ...(isMonthly ? { year: 'numeric' } : { day: 'numeric' }),
                           })
                         }}
                         tick={{ fontSize: 12 }}
                       />
                       <YAxis
-                        tickFormatter={yAxisFormatter}
+                        tickFormatter={(value) => axis.format(value)}
                         tick={{ fontSize: 12 }}
-                        width={50}
+                        width={80}
                       />
                       <Tooltip content={<CustomTooltip />} />
                       {showConfidenceBands && (
@@ -1007,7 +971,7 @@ export default function Forecasts() {
                         dataKey="predicted_value"
                         stroke={CHART_PRIMARY}
                         strokeWidth={2}
-                        dot={false}
+                        dot={isMonthly ? { r: 3 } : false}
                         connectNulls={false}
                       />
                       {transitionDate && (
@@ -1116,7 +1080,12 @@ export default function Forecasts() {
                           <TableBody>
                             {visiblePredictions.map((prediction) => (
                               <TableRow key={prediction.date}>
-                                <TableCell>{formatPredictionDate(prediction.date)}</TableCell>
+                                <TableCell>
+                                  {formatPredictionDate(prediction.date)}
+                                  {period && !period.included(prediction.date) && (
+                                    <span className="ml-2 text-xs text-muted-foreground">{t('forecasts.elapsed')}</span>
+                                  )}
+                                </TableCell>
                                 <TableCell className="text-right font-medium">
                                   {formatCurrency(prediction.predicted_value)}
                                 </TableCell>
@@ -1159,7 +1128,7 @@ export default function Forecasts() {
                     <span>
                       {isMonthly
                         ? t(monthsKey(monthsCount), { months: monthsCount })
-                        : t('forecasts.byAsin.daysValue', { days: latestForecast.horizon_days })}
+                        : t(latestForecast.horizon_days === 1 ? 'forecasts.byAsin.dayValue' : 'forecasts.byAsin.daysValue', { days: latestForecast.horizon_days })}
                     </span>
                   </div>
                   <div className="flex items-center justify-between text-sm">
@@ -1174,19 +1143,15 @@ export default function Forecasts() {
               <CardHeader>
                 <CardTitle className="text-sm font-medium flex items-center gap-2">
                   <TrendingUp className="h-4 w-4" />
-                  {t('forecasts.predictedTotal')}
+                  {t(period?.expired ? 'forecasts.archivedTotal' : 'forecasts.remaining')}
                 </CardTitle>
               </CardHeader>
               <CardContent>
                 <div className="text-3xl font-bold">
-                  {formatCurrency(
-                    latestForecast.predictions.reduce((sum, p) => sum + p.predicted_value, 0)
-                  )}
+                  {period?.total == null ? '—' : formatCurrency(period.total)}
                 </div>
                 <p className="text-sm text-muted-foreground mt-1">
-                  {isMonthly
-                    ? t(monthsCount === 1 ? 'forecasts.nextMonthsOne' : 'forecasts.nextMonths', { months: monthsCount })
-                    : t('forecasts.nextDays', { days: latestForecast.horizon_days })}
+                  {period?.first} – {period?.last}
                 </p>
               </CardContent>
             </Card>
@@ -1208,10 +1173,12 @@ export default function Forecasts() {
         forecasts={forecasts ?? []}
         availableProducts={availableProducts}
         selectedAccount={selectedAccount}
+        accounts={accounts ?? []}
         onRowClick={(forecast) => {
           setDisplayedForecastId(forecast.id)
-          if (forecast.asin) setSelectedAsin(forecast.asin)
-          window.scrollTo({ top: 0, behavior: 'smooth' })
+          if (forecast.asin && selectedAccount) setSelectedAsin(forecast.asin)
+          setPastedAsin('')
+          requestAnimationFrame(() => document.getElementById('forecast-detail')?.focus())
         }}
         t={t}
       />
@@ -1238,12 +1205,14 @@ function PerAsinForecastTable({
   forecasts,
   availableProducts,
   selectedAccount,
+  accounts,
   onRowClick,
   t,
 }: {
   forecasts: Forecast[]
   availableProducts: ForecastProductOption[]
   selectedAccount: string
+  accounts: AmazonAccount[]
   onRowClick: (forecast: Forecast) => void
   t: (key: string, vars?: Record<string, string | number>) => string
 }) {
@@ -1264,9 +1233,10 @@ function PerAsinForecastTable({
     // Keep the most recent forecast per ASIN.
     const latestByAsin = new Map<string, Forecast>()
     for (const f of filtered) {
-      const existing = latestByAsin.get(f.asin as string)
+      const key = f.account_id + '/' + f.asin
+      const existing = latestByAsin.get(key)
       if (!existing || new Date(f.generated_at) > new Date(existing.generated_at)) {
-        latestByAsin.set(f.asin as string, f)
+        latestByAsin.set(key, f)
       }
     }
     return Array.from(latestByAsin.values()).sort(
@@ -1296,10 +1266,8 @@ function PerAsinForecastTable({
             </TableHeader>
             <TableBody>
               {rows.map((forecast) => {
-                const predictedTotal = forecast.predictions.reduce(
-                  (acc, p) => acc + (p.predicted_value || 0),
-                  0,
-                )
+                const period = forecastWindow(forecast, new Date().toISOString().slice(0, 10))
+                const accountName = accounts.find(a => a.id === forecast.account_id)?.account_name
                 const title = titleByAsin.get(forecast.asin as string)
                 return (
                   <TableRow
@@ -1307,17 +1275,25 @@ function PerAsinForecastTable({
                     className="cursor-pointer hover:bg-muted/60"
                     onClick={() => onRowClick(forecast)}
                   >
-                    <TableCell className="font-mono text-xs">{forecast.asin}</TableCell>
+                    <TableCell>
+                      <button type="button" className="rounded font-mono text-xs text-primary underline focus-visible:ring-2"
+                        aria-label={[t('forecasts.predictionTableForAsin', { asin: forecast.asin ?? '' }), accountName].filter(Boolean).join(' · ')}
+                        onClick={event => { event.stopPropagation(); onRowClick(forecast) }}>
+                        {forecast.asin}
+                      </button>
+                      {!selectedAccount && <span className="block text-xs text-muted-foreground">{accountName}</span>}
+                    </TableCell>
                     <TableCell className="max-w-[280px] truncate">{title ?? '—'}</TableCell>
                     <TableCell className="text-right">
-                      {isMonthlyForecast(forecast)
+                      {period.monthly
                         ? t(monthsKey(Math.max(1, Math.round((forecast.horizon_days ?? 30) / 30))), {
                             months: Math.max(1, Math.round((forecast.horizon_days ?? 30) / 30)),
                           })
-                        : t('forecasts.byAsin.daysValue', { days: forecast.horizon_days })}
+                        : t(forecast.horizon_days === 1 ? 'forecasts.byAsin.dayValue' : 'forecasts.byAsin.daysValue', { days: forecast.horizon_days })}
                     </TableCell>
                     <TableCell className="text-right tabular-nums">
-                      {formatCurrency(predictedTotal)}
+                      {period.expired ? t('forecasts.expired') : period.total == null ? '—' : formatCurrency(period.total)}
+                      <span className="block whitespace-nowrap text-xs text-muted-foreground">{period.first} – {period.last}</span>
                     </TableCell>
                     <TableCell className="text-right text-sm text-muted-foreground">
                       {formatDate(forecast.generated_at)}

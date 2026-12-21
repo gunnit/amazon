@@ -1,4 +1,4 @@
-# Configuration
+# Configurazione
 > Generated from the source by `backend/scripts/gen_tech_docs.py`. Re-run it after changing the code; do not edit this page by hand.
 
 Every setting on `Settings` in `app/config.py`. Secrets show `—` instead of a default. `required` means there is no default and the environment must provide it.
@@ -31,6 +31,9 @@ Every setting on `Settings` in `app/config.py`. Secrets show `—` instead of a 
 | `AMAZON_SP_API_ROLE_ARN` | `Optional[str]` | `None` |
 | `SP_API_REPORT_POLL_INTERVAL_SECONDS` | `int` | `15` |
 | `SP_API_REPORT_POLL_MAX_ATTEMPTS` | `int` | `40` |
+| `ADS_AUTOMATION_REVIEW` | `bool` | `False` |
+| `ADS_EXECUTION_ENABLED` | `bool` | `False` |
+| `ADS_EXECUTION_GRANTS` | `str` | `'[]'` |
 | `AMAZON_ADS_CLIENT_ID` | `Optional[str]` | `None` |
 | `AMAZON_ADS_CLIENT_SECRET` | `Optional[str]` | `—` |
 | `AMAZON_ADS_PROFILE_ID` | `Optional[str]` | `None` |
@@ -88,6 +91,7 @@ Every setting on `Settings` in `app/config.py`. Secrets show `—` instead of a 
 | `PTD_CACHE_DAYS` | `int` | `7` |
 | `DEV_FIXTURE_AMAZON_DIR` | `Optional[str]` | `None` |
 | `BRAND_ANALYSIS_RECOVERY_INTERVAL_MINUTES` | `int` | `10` |
+| `ENABLE_WEEKLY_BRAND_INTELLIGENCE` | `bool` | `False` |
 | `CORS_ORIGINS` | `List[str]` | `['http://localhost:5173', 'http://localhost:3000']` |
 | `SENTRY_DSN` | `Optional[str]` | `None` |
 | `SENTRY_TRACES_SAMPLE_RATE` | `float` | `0.1` |

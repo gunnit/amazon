@@ -1,19 +1,23 @@
 # Data model
 > Generated from the source by `backend/scripts/gen_tech_docs.py`. Re-run it after changing the code; do not edit this page by hand.
 
-53 tables, read from the SQLAlchemy metadata.
+63 tables, read from the SQLAlchemy metadata.
 
 ## Tables
 
 | Table | Columns | References |
 | --- | --- | --- |
+| `ads_history_batches` | 15 | `organizations` |
+| `ads_review_events` | 9 | `ads_reviews` |
+| `ads_reviews` | 9 | `amazon_accounts` |
 | `advertising_campaigns` | 9 | `amazon_accounts` |
 | `advertising_keyword_metrics` | 13 | `advertising_campaigns` |
 | `advertising_metrics` | 21 | `advertising_campaigns` |
 | `advertising_metrics_by_asin` | 19 | `advertising_campaigns`, `amazon_accounts` |
 | `advertising_report_requests` | 11 | `amazon_accounts` |
-| `alert_rules` | 13 | `organizations` |
-| `alerts` | 18 | `alert_rules`, `amazon_accounts`, `organizations` |
+| `advertising_report_retries` | 7 | `amazon_accounts` |
+| `alert_rules` | 14 | `organizations` |
+| `alerts` | 19 | `alert_rules`, `amazon_accounts`, `organizations` |
 | `amazon_accounts` | 33 | `organizations` |
 | `asin_economics` | 17 | `amazon_accounts` |
 | `asin_offer_snapshots` | 15 | `amazon_accounts`, `organizations` |
@@ -24,6 +28,7 @@
 | `brand_intelligence_schedules` | 9 | `amazon_accounts`, `organizations` |
 | `brand_search_terms` | 10 | `amazon_accounts` |
 | `bsr_history` | 6 | `products` |
+| `campaign_period_archives` | 9 | `amazon_accounts` |
 | `catalog_anomalies` | 12 | `amazon_accounts` |
 | `catalog_api_capabilities` | 5 | `amazon_accounts` |
 | `catalog_change_log` | 12 | `amazon_accounts`, `organizations`, `users` |
@@ -38,7 +43,7 @@
 | `google_sheets_syncs` | 20 | `google_sheets_connections`, `organizations`, `users` |
 | `helium10_refresh_grants` | 4 | `organizations` |
 | `image_checks` | 9 | — |
-| `inventory_data` | 13 | `amazon_accounts` |
+| `inventory_data` | 14 | `amazon_accounts` |
 | `listing_content_baselines` | 7 | `amazon_accounts`, `users` |
 | `listing_content_versions` | 7 | `amazon_accounts` |
 | `listing_quality_rules` | 10 | `organizations`, `users` |
@@ -51,8 +56,9 @@
 | `price_snapshots` | 12 | `amazon_accounts` |
 | `product_type_definitions_cache` | 6 | — |
 | `products` | 19 | `amazon_accounts` |
-| `returns_data` | 11 | `amazon_accounts` |
-| `sales_data` | 19 | `amazon_accounts` |
+| `returns_data` | 12 | `amazon_accounts` |
+| `revoked_tokens` | 2 | — |
+| `sales_data` | 20 | `amazon_accounts` |
 | `scheduled_report_runs` | 21 | `organizations`, `scheduled_reports` |
 | `scheduled_reports` | 18 | `organizations`, `users` |
 | `seller_asin_periods` | 5 | `amazon_accounts` |
@@ -60,10 +66,14 @@
 | `sync_jobs` | 11 | `amazon_accounts` |
 | `users` | 8 | — |
 | `variation_family_baselines` | 7 | `amazon_accounts` |
+| `vendor_insights` | 14 | `amazon_accounts` |
+| `vendor_inventory_report_requests` | 12 | `amazon_accounts` |
+| `vendor_reconnect_candidates` | 27 | `amazon_accounts`, `organizations`, `users` |
+| `vendor_sales_report_requests` | 18 | `amazon_accounts`, `vendor_reconnect_candidates` |
 
 ## Migrations
 
-45 revisions, applied on deploy by `alembic upgrade head` in the start command.
+61 revisions, applied on deploy by `alembic upgrade head` in the start command.
 
 - `001_initial_schema`
 - `002_align_schema`
@@ -110,3 +120,19 @@
 - `040_seller_asin_periods`
 - `041_ads_report_requests`
 - `042_brand_search_departments`
+- `043_vendor_sales_report_requests`
+- `044_vendor_reconnect`
+- `045_vendor_inventory_provenance`
+- `046_vendor_return_evidence`
+- `047_vendor_sales_proof`
+- `048_revoked_tokens`
+- `049_asin_revision`
+- `050_ads_retry`
+- `051_vendor_inventory_requests`
+- `052_vendor_insights`
+- `053_history_evidence`
+- `054_ads_review`
+- `055_campaign_periods`
+- `056_ads_native_windows`
+- `057_ads_history_batches`
+- `058_alert_delivery`

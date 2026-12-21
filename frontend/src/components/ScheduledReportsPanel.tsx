@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { AlertTriangle, Download, History, Loader2, Mail, Pencil, Play, Plus, Trash2 } from 'lucide-react'
 
@@ -68,6 +68,7 @@ type FormState = {
   format: ScheduledReportFormat
   timezone: string
   account_ids: string[]
+  organizationWide: boolean
   recipientsText: string
   sendDeckByEmail: boolean
   parameters: ScheduledReportParameters & Partial<Omit<DeckScope, 'account_ids'>>
@@ -92,17 +93,18 @@ const WEEKDAY_VALUES = [
   { value: '6', key: 'scheduledReports.sunday' },
 ]
 
-function buildDefaultForm(timezone: string): FormState {
+function buildDefaultForm(timezone: string, language: 'it' | 'en', accountIds: string[]): FormState {
   return {
     name: '',
     report_types: ['sales', 'inventory'],
     frequency: 'weekly',
     format: 'excel',
     timezone,
-    account_ids: [],
+    account_ids: accountIds,
+    organizationWide: false,
     recipientsText: '',
     sendDeckByEmail: false,
-    parameters: { ...DEFAULT_PARAMETERS },
+    parameters: { ...DEFAULT_PARAMETERS, language },
     schedule_config: { weekday: 0, day_of_month: 1, hour: 9, minute: 0 },
     is_enabled: true,
   }
@@ -117,6 +119,7 @@ function buildFormFromSchedule(schedule: ScheduledReport): FormState {
     format: schedule.format,
     timezone: schedule.timezone,
     account_ids: schedule.account_ids,
+    organizationWide: !schedule.account_ids.length,
     recipientsText: schedule.recipients.join(', '),
     sendDeckByEmail: schedule.format === 'pptx' && schedule.recipients.length > 0,
     parameters: { ...DEFAULT_PARAMETERS, ...schedule.parameters },
@@ -175,30 +178,23 @@ function deliveryBadgeVariant(status: string | null): BadgeVariant {
   return 'secondary'
 }
 
-export function ScheduledReportsPanel({ deck }: { deck?: DeckScope }) {
+export function ScheduledReportsPanel({ deck, accountIds, reportLanguage }: { deck?: DeckScope; accountIds: string[]; reportLanguage: 'it' | 'en' }) {
   const { t, language } = useTranslation()
   const it = language === 'it'
   const locale = language === 'it' ? 'it-IT' : 'en-US'
   const { toast } = useToast()
   const queryClient = useQueryClient()
   const organization = useAuthStore((state) => state.organization)
-  const defaultTimezone = organization?.timezone || 'UTC'
+  const defaultTimezone = organization?.timezone || Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'
 
   const [dialogOpen, setDialogOpen] = useState(false)
   const [historyOpen, setHistoryOpen] = useState(false)
   const [editingSchedule, setEditingSchedule] = useState<ScheduledReport | null>(null)
   const [historySchedule, setHistorySchedule] = useState<ScheduledReport | null>(null)
   const [scheduleToDelete, setScheduleToDelete] = useState<ScheduledReport | null>(null)
-  const [formState, setFormState] = useState<FormState>(() => buildDefaultForm(defaultTimezone))
+  const [formState, setFormState] = useState<FormState>(() => buildDefaultForm(defaultTimezone, reportLanguage, accountIds))
   const isDeck = formState.format === 'pptx'
   const downloadOnly = isDeck && !formState.sendDeckByEmail
-
-  useEffect(() => {
-    if (!dialogOpen) {
-      setEditingSchedule(null)
-      setFormState(buildDefaultForm(defaultTimezone))
-    }
-  }, [dialogOpen, defaultTimezone])
 
   const timezoneOptions = useMemo(() => getTimezoneOptions(formState.timezone), [formState.timezone])
 
@@ -225,6 +221,15 @@ export function ScheduledReportsPanel({ deck }: { deck?: DeckScope }) {
     queryFn: () => accountsApi.list(),
   })
 
+  const selectedAccounts = formState.account_ids.map(id => accounts.find(account => account.id === id))
+  const allAccounts = !isDeck && formState.organizationWide
+  const scopeReady = accounts.length > 0 && (allAccounts ||
+    (selectedAccounts.length > 0 && selectedAccounts.every(Boolean)))
+  const accountSummary = allAccounts
+    ? (it ? 'Tutti gli account, inclusi quelli futuri' : 'All accounts, including future accounts')
+    : selectedAccounts.map(account => account
+      ? account.account_name + ' (' + account.marketplace_country + ')'
+      : t('comparison.valueNotAvailable')).join(', ')
   const { data: runs = [], isLoading: runsLoading } = useQuery<ScheduledReportRun[]>({
     queryKey: ['scheduled-report-runs', historySchedule?.id],
     queryFn: () => reportsApi.listScheduleRuns(historySchedule!.id),
@@ -242,6 +247,7 @@ export function ScheduledReportsPanel({ deck }: { deck?: DeckScope }) {
 
   const saveMutation = useMutation({
     mutationFn: async () => {
+      if (!scopeReady) throw new Error(t('quarterlyReport.accountsHint'))
       const recipients = downloadOnly ? [] : parseRecipients(formState.recipientsText)
       const payload = {
         name: formState.name.trim(),
@@ -249,7 +255,7 @@ export function ScheduledReportsPanel({ deck }: { deck?: DeckScope }) {
         frequency: formState.frequency,
         format: formState.format,
         timezone: formState.timezone,
-        account_ids: formState.account_ids,
+        account_ids: allAccounts ? [] : formState.account_ids,
         recipients,
         parameters: isDeck ? {
           ...formState.parameters,
@@ -333,7 +339,7 @@ export function ScheduledReportsPanel({ deck }: { deck?: DeckScope }) {
 
   const openCreateDialog = () => {
     setEditingSchedule(null)
-    setFormState(buildDefaultForm(defaultTimezone))
+    setFormState(buildDefaultForm(defaultTimezone, reportLanguage, accountIds))
     setDialogOpen(true)
   }
 
@@ -342,7 +348,7 @@ export function ScheduledReportsPanel({ deck }: { deck?: DeckScope }) {
     const { account_ids, ...params } = deck
     setEditingSchedule(null)
     setFormState({
-      ...buildDefaultForm(defaultTimezone), account_ids, frequency: 'monthly', format: 'pptx',
+      ...buildDefaultForm(defaultTimezone, reportLanguage, accountIds), account_ids, frequency: 'monthly', format: 'pptx',
       report_types: ['quarterly_review'], parameters: { ...DEFAULT_PARAMETERS, ...params },
     })
     setDialogOpen(true)
@@ -357,7 +363,7 @@ export function ScheduledReportsPanel({ deck }: { deck?: DeckScope }) {
   const setFrequency = (frequency: ScheduledReportFrequency) => {
     setFormState((current) => {
       if (frequency !== 'quarterly' || current.format === 'pptx') return { ...current, frequency }
-      return { ...current, frequency, format: 'pptx', report_types: ['quarterly_review'],
+      return { ...current, frequency, format: 'pptx', organizationWide: false, report_types: ['quarterly_review'],
         parameters: { ...DEFAULT_PARAMETERS, language: current.parameters.language }, sendDeckByEmail: false }
     })
   }
@@ -377,7 +383,7 @@ export function ScheduledReportsPanel({ deck }: { deck?: DeckScope }) {
   return (
     <>
       <Card>
-        <CardHeader className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <CardHeader className="flex flex-col flex-wrap gap-3 sm:flex-row sm:items-center sm:justify-between">
           <div>
             <CardTitle>{t('scheduledReports.title')}</CardTitle>
             <CardDescription>{t('scheduledReports.subtitle')}</CardDescription>
@@ -557,7 +563,7 @@ export function ScheduledReportsPanel({ deck }: { deck?: DeckScope }) {
                   value={formState.format}
                   onValueChange={(value: ScheduledReportFormat) =>
                     setFormState((current) => ({
-                      ...current, format: value,
+                      ...current, format: value, organizationWide: value === 'pptx' ? false : current.organizationWide,
                       report_types: value === 'pptx' ? ['quarterly_review'] : current.format === 'pptx' ? ['sales', 'inventory'] : current.report_types,
                       parameters: value === 'pptx' || current.format === 'pptx'
                         ? { ...DEFAULT_PARAMETERS, language: current.parameters.language } : current.parameters,
@@ -680,12 +686,14 @@ export function ScheduledReportsPanel({ deck }: { deck?: DeckScope }) {
               )}
 
               <div className="grid gap-2">
-                <Label>{t('scheduledReports.time')}</Label>
+                <Label htmlFor="scheduled-report-time">{t('scheduledReports.time')}</Label>
                 <Input
+                  id="scheduled-report-time"
                   type="time"
                   value={`${String(formState.schedule_config.hour).padStart(2, '0')}:${String(formState.schedule_config.minute).padStart(2, '0')}`}
                   onChange={(event) => {
-                    const [hour, minute] = event.target.value.split(':').map((value) => Number(value))
+                    if (!event.target.value) return
+                    const [hour, minute] = event.target.value.split(':').map(Number)
                     setFormState((current) => ({
                       ...current,
                       schedule_config: { ...current.schedule_config, hour, minute },
@@ -696,12 +704,12 @@ export function ScheduledReportsPanel({ deck }: { deck?: DeckScope }) {
             </div>
 
             <div className="grid gap-2">
-              <Label>{t('scheduledReports.timezone')}</Label>
+              <Label htmlFor="scheduled-report-timezone">{t('scheduledReports.timezone')}</Label>
               <Select
                 value={formState.timezone}
                 onValueChange={(value) => setFormState((current) => ({ ...current, timezone: value }))}
               >
-                <SelectTrigger>
+                <SelectTrigger id="scheduled-report-timezone">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -716,11 +724,18 @@ export function ScheduledReportsPanel({ deck }: { deck?: DeckScope }) {
 
             <div className="grid gap-2">
               <Label>{t('scheduledReports.accounts')}</Label>
+              {!isDeck && <label className="flex items-center gap-2 text-sm font-medium">
+                <Checkbox checked={allAccounts} onCheckedChange={checked => setFormState(current => ({
+                  ...current, organizationWide: checked === true,
+                }))} />
+                {it ? 'Includi tutti gli account dell’organizzazione, anche quelli futuri' : 'Include all organization accounts, including future accounts'}
+              </label>}
               <div className="grid max-h-44 gap-2 overflow-y-auto rounded-lg border p-3 sm:grid-cols-2">
                 {accounts.map((account) => (
                   <label key={account.id} className="flex items-center gap-2 text-sm">
                     <Checkbox
-                      checked={formState.account_ids.includes(account.id)}
+                      checked={allAccounts || formState.account_ids.includes(account.id)}
+                      disabled={allAccounts}
                       onCheckedChange={() =>
                         setFormState((current) => ({
                           ...current,
@@ -734,7 +749,7 @@ export function ScheduledReportsPanel({ deck }: { deck?: DeckScope }) {
                   </label>
                 ))}
               </div>
-              <p className="text-xs text-muted-foreground">{t(isDeck ? 'quarterlyReport.accountsHint' : 'scheduledReports.accountsHint')}</p>
+              {!scopeReady && <p role="status" className="text-xs text-muted-foreground">{t(isDeck ? 'quarterlyReport.accountsHint' : 'scheduledReports.accountsHint')}</p>}
             </div>
 
             <div className="grid gap-2">
@@ -852,6 +867,12 @@ export function ScheduledReportsPanel({ deck }: { deck?: DeckScope }) {
             </div>
           </div>
 
+          <div role="status" className="space-y-1 break-words rounded-md bg-muted p-3 text-sm">
+            {accountSummary && <p className="font-medium">{accountSummary}</p>}
+            <p>{formState.parameters.language === 'it' ? 'Italiano' : 'English'} · {String(formState.schedule_config.hour).padStart(2, '0')}:{String(formState.schedule_config.minute).padStart(2, '0')} · {formState.timezone}</p>
+            {!downloadOnly && (emailStatusError || warnings.length > 0) &&
+              <p className="text-amber-800 dark:text-amber-300">{emailStatusError ? t('scheduledReports.statusUnavailable') : warnings.join(' ')}</p>}
+          </div>
           <DialogFooter>
             <Button variant="outline" onClick={() => setDialogOpen(false)}>
               {t('common.cancel')}
@@ -859,7 +880,7 @@ export function ScheduledReportsPanel({ deck }: { deck?: DeckScope }) {
             <Button
               onClick={() => saveMutation.mutate()}
               disabled={saveMutation.isPending || !formState.name.trim() || formState.report_types.length === 0 ||
-                (isDeck && !formState.account_ids.length) ||
+                !scopeReady ||
                 (!downloadOnly && parseRecipients(formState.recipientsText).length === 0)}
             >
               {saveMutation.isPending ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null}

@@ -1,3 +1,4 @@
+import { AdsRefresh } from '@/components/AdsRefresh'
 import { Link, useNavigate } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import {
@@ -330,6 +331,7 @@ export default function Advertising() {
         </FilterBar>
       </div>
 
+      <AdsRefresh accounts={scopedAccounts} />
       {data?.campaigns?.some(row => row.sales == null || row.orders == null) &&
         <Alert><AlertDescription>{t('analytics.incompleteAttribution')}</AlertDescription></Alert>}
       {data?.coverage === 'partial' && <Alert><AlertDescription>{t('analytics.adsCoverage.partial')}</AlertDescription></Alert>}

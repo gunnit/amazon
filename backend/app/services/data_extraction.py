@@ -272,6 +272,7 @@ class DataExtractionService:
     def __init__(self, db: AsyncSession):
         self.db = db
         self.catalog_details_missing = 0
+        self._ads_deferred = set()
         self.seller_returns_partial = False
         # Each backfill reuses its extraction service across 15-day windows.
         self._sourcing_only_sales_accounts: set[UUID] = set()
@@ -2549,6 +2550,7 @@ class DataExtractionService:
             if retry_only and retry is None:
                 return None
             if retry is not None and retry.retry_at > now:
+                self._ads_deferred.add(report_type)
                 return None
             if retry is not None:
                 await journal.delete(retry)
@@ -2603,6 +2605,7 @@ class DataExtractionService:
                         journal.add(Retry(account_id=account.id, profile_id=profile_id, report_type=report_type,
                                           start_date=start_date, end_date=end_date, attempts=attempts,
                                           retry_at=datetime.now(timezone.utc) + timedelta(seconds=delay)))
+                        self._ads_deferred.add(report_type)
                         logger.warning("Deferred Ads submission %s for account %s", report_type, account.id)
                         return None
                 logger.warning("Ads submission retries stopped for %s on account %s", report_type, account.id)
@@ -2777,6 +2780,9 @@ class DataExtractionService:
                     logger.warning("Advertising recovery for %s on account %s: %s", receipt.report_type,
                                    account.id, getattr(exc, "error_code", None) or type(exc).__name__)
                 # Release this receipt's scope lock before checking another format.
+                await self.db.commit()
+            from app.services.ads_freshness import reconcile_recovered_ads
+            if await reconcile_recovered_ads(self.db, account.id, profile_id):
                 await self.db.commit()
         finally:
             client.close()
@@ -3103,6 +3109,7 @@ class DataExtractionService:
         if start_date is None:
             start_date = end_date - timedelta(days=ADS_REPORT_MAX_WINDOW_DAYS - 1)
 
+        self._ads_deferred.clear()
         report_types = [report for reports in ADS_REPORTS_BY_PRODUCT.values() for report in reports]
         try:
             campaigns = client.list_campaigns(profile_id)
@@ -3119,6 +3126,12 @@ class DataExtractionService:
         finally:
             client.close()
 
+        if failed and len(failed) == len(report_types) and set(failed) == self._ads_deferred:
+            raise AmazonAPIError(
+                f"Advertising reports deferred for {account.account_name} "
+                f"({start_date}..{end_date}): {', '.join(failed)}",
+                error_code="ADS_REPORTS_DEFERRED",
+            )
         if failed and len(failed) == len(report_types):
             # Partial failures are tolerable (upserts are idempotent and the
             # next sync re-covers the window); all reports failing means no

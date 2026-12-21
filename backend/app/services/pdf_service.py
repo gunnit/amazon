@@ -4,6 +4,8 @@ from __future__ import annotations
 import base64
 import io
 import math
+import textwrap
+from xml.sax.saxutils import escape
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
@@ -87,7 +89,7 @@ def _fmt_number(value: Optional[int | float], decimals: int = 0) -> str:
     if value is None:
         return "—"
     if decimals == 0:
-        return f"{int(value):,}"
+        return f"{value:,.0f}"
     return f"{value:,.{decimals}f}"
 
 
@@ -167,6 +169,10 @@ class MarketResearchPdfBuilder:
         self.ai: dict = _winansi_safe(report.ai_analysis or {})
         self.is_market_search = (report.title or "").startswith("Market Search:")
         self.title = _winansi_safe(report.title or "")
+        if not self.is_market_search:
+            # Saved report titles may be a hard cut of a longer product title.
+            name = self.product.get("title") or self.title.removeprefix("Market Research: ")
+            self.title = textwrap.shorten(name, width=56, placeholder="…")
         self.search_query = self._extract_search_query(report.title)
         self._styles = self._build_styles()
 
@@ -327,7 +333,7 @@ class MarketResearchPdfBuilder:
         canvas.setStrokeColor(DIVIDER)
         canvas.setLineWidth(0.3)
         canvas.line(MARGIN, MARGIN - 10, PAGE_W - MARGIN, MARGIN - 10)
-        footer = f"{self._t('footer_confidential')}  |  {self._t('footer_generated_by')}  |  {datetime.utcnow().strftime('%Y-%m-%d')}"
+        footer = f"{self._t('footer_confidential')}  |  {self._t('footer_generated_by')}  |  {self._t('footer_export_date')} {datetime.utcnow().strftime('%Y-%m-%d')}"
         canvas.setFont("Helvetica", 7)
         canvas.setFillColor(TEXT_MUTED)
         canvas.drawCentredString(PAGE_W / 2, MARGIN - 22, footer)
@@ -376,7 +382,7 @@ class MarketResearchPdfBuilder:
 
         # Title
         title = self.title or "Market Research Report"
-        elements.append(Paragraph(title, s["cover_title"]))
+        elements.append(Paragraph(escape(title), s["cover_title"]))
         elements.append(Spacer(1, 1 * cm))
 
         # Metadata
@@ -501,18 +507,20 @@ class MarketResearchPdfBuilder:
         # Market Overview (metric cards). A market of one product is not a
         # market: without competitors the averages would just echo the product
         # back at itself, so both sections are skipped entirely.
-        all_products = [self.product] + self.competitors if self.product else self.competitors
-        if all_products and self.competitors:
-            prices = _usable_prices([_row_price(p) for p in all_products])
-            ranked = [p for p in all_products if p.get("bsr") is not None]
+        if self.competitors:
+            prices = _usable_prices([_row_price(p) for p in self.competitors])
+            ranked = [p for p in self.competitors if p.get("bsr") is not None]
             departments = {p.get("bsr_category") for p in ranked}
-            bsrs = [p["bsr"] for p in ranked] if len(departments) == 1 and None not in departments else []
-            brands = set(p.get("brand") for p in all_products if p.get("brand"))
+            category = self.product.get("bsr_category") if self.product else (
+                next(iter(departments)) if len(departments) == 1 else None
+            )
+            bsrs = [p["bsr"] for p in ranked if category and p.get("bsr_category") == category]
+            brands = set(p.get("brand") for p in self.competitors if p.get("brand"))
 
             avg_price = sum(prices) / len(prices) if prices else None
             avg_bsr = sum(bsrs) / len(bsrs) if bsrs else None
 
-            cards = [self._metric_card(self._t("exec_total_products"), str(len(all_products)))]
+            cards = [self._metric_card(self._t("exec_total_products"), str(len(self.competitors)))]
             if prices:
                 price_range = (
                     f"{self._format_price(min(prices))} – {self._format_price(max(prices))}"
@@ -520,12 +528,12 @@ class MarketResearchPdfBuilder:
                     else ""
                 )
                 cards.append(self._metric_card(
-                    self._t("exec_avg_price"),
+                    f"{self._t('exec_avg_price')} (n={len(prices)})",
                     self._format_price(avg_price),
                     f"{self._t('exec_price_range')}: {price_range}" if price_range else "",
                 ))
             if bsrs:
-                cards.append(self._metric_card(self._t("exec_avg_bsr"), _fmt_number(avg_bsr)))
+                cards.append(self._metric_card(f"{self._t('exec_avg_bsr')} (n={len(bsrs)})", _fmt_number(avg_bsr)))
             if brands:
                 cards.append(self._metric_card(self._t("exec_unique_brands"), str(len(brands))))
 
@@ -536,7 +544,7 @@ class MarketResearchPdfBuilder:
                 ("RIGHTPADDING", (0, 0), (-1, -1), 3),
             ]))
             elements.append(KeepTogether([
-                Paragraph(self._t("exec_market_overview"), s["h2"]),
+                Paragraph(self._t("exec_competitor_overview" if self.product else "exec_market_overview"), s["h2"]),
                 card_table,
                 Spacer(1, SPACE_LG),
             ]))
@@ -555,18 +563,15 @@ class MarketResearchPdfBuilder:
                 avg_reviews = sum(comp_reviews) / len(comp_reviews) if comp_reviews else None
                 avg_rating = sum(comp_ratings) / len(comp_ratings) if comp_ratings else None
 
-                comp_prices = _usable_prices([_row_price(p) for p in self.competitors])
-                comp_bsrs = [p["bsr"] for p in self.competitors if p.get("bsr") is not None
-                             and p.get("bsr_category") and p["bsr_category"] == self.product.get("bsr_category")]
                 metrics = [
-                    ("exec_price", _row_price(self.product), sum(comp_prices) / len(comp_prices) if comp_prices else None, True),  # lower is better
-                    ("exec_bsr", self.product.get("bsr"), sum(comp_bsrs) / len(comp_bsrs) if comp_bsrs else None, True),
-                    ("exec_reviews", self.product.get("review_count"), avg_reviews, False),
-                    ("exec_rating", self.product.get("rating"), avg_rating, False),
+                    ("exec_price", _row_price(self.product), avg_price, len(prices), True),
+                    ("exec_bsr", self.product.get("bsr"), avg_bsr, len(bsrs), True),
+                    ("exec_reviews", self.product.get("review_count"), avg_reviews, len(comp_reviews), False),
+                    ("exec_rating", self.product.get("rating"), avg_rating, len(comp_ratings), False),
                 ]
 
                 position_cards = []
-                for label_key, prod_val, avg_val, lower_is_better in metrics:
+                for label_key, prod_val, avg_val, sample_size, lower_is_better in metrics:
                     if prod_val is None or avg_val is None:
                         continue
                     diff_text, tone = _fmt_pct_diff(float(prod_val), float(avg_val))
@@ -591,7 +596,7 @@ class MarketResearchPdfBuilder:
 
                     sub = f"{diff_text} ({tone_label})" if diff_text != "—" else self._t("exec_no_data")
                     position_cards.append(
-                        self._metric_card(self._t(label_key), val_str, sub)
+                        self._metric_card(f"{self._t(label_key)} (n={sample_size})", val_str, sub)
                     )
 
                 if position_cards:
@@ -604,8 +609,11 @@ class MarketResearchPdfBuilder:
                     elements.append(KeepTogether([
                         Paragraph(self._t("exec_market_position"), s["h2"]),
                         pos_table,
+                        Paragraph(self._t("exec_comparison_basis"), s["caption"]),
                     ]))
 
+        if not self.ai:
+            elements.append(Paragraph(self._t("ai_no_analysis"), s["body_muted"]))
         elements.append(PageBreak())
         return elements
 
@@ -793,10 +801,6 @@ class MarketResearchPdfBuilder:
         s = self._styles
         elements.append(Paragraph(self._t("ai_title"), s["h1"]))
 
-        if not self.ai:
-            elements.append(Paragraph(self._t("ai_no_analysis"), s["body_muted"]))
-            return elements
-
         # Strengths
         strengths = self.ai.get("strengths", [])
         if strengths:
@@ -948,7 +952,10 @@ class MarketResearchPdfBuilder:
             story.extend(self._comparison_page())
 
         # AI Analysis page
-        story.extend(self._ai_analysis_page())
+        if any(self.ai.get(key) for key in ("strengths", "weaknesses", "recommendations")):
+            story.extend(self._ai_analysis_page())
+        elif isinstance(story[-1], PageBreak):
+            story.pop()
 
         doc.build(story)
         return buf.getvalue()

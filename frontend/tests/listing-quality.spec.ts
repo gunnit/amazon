@@ -61,6 +61,8 @@ async function setup(page: Page, language = 'it', savedSummary?: Record<string, 
   })
   await page.goto('/catalog')
   await page.getByRole('tab', { name: language === 'it' ? 'Qualità listing' : 'Listing quality' }).click()
+  await page.getByRole('combobox').click()
+  await page.getByRole('option', { name: /First/ }).click()
   await expect(page.getByRole('row').filter({ hasText: asin })).toBeVisible()
   return state
 }

@@ -1,6 +1,6 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { QueryError } from '@/components/QueryError'
-import { useNavigate } from 'react-router-dom'
+import { Link, useLocation, useNavigate } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import { ArrowDown, ArrowUp, ChevronLeft, ChevronRight, Loader2, Search } from 'lucide-react'
 import { Button } from '@/components/ui/button'
@@ -23,7 +23,7 @@ import {
 } from '@/components/ui/table'
 import { analyticsApi } from '@/services/api'
 import { SellerReportCoverage } from './SellerReportCoverage'
-import { formatCurrency, formatNumber } from '@/lib/utils'
+import { formatCurrency, formatDecimal, formatNumber } from '@/lib/utils'
 import { resolveProductCode } from '@/lib/productCode'
 import { useVendorProductCodes } from './useVendorProductCodes'
 import { productAdRatio } from '@/lib/adMetrics'
@@ -36,17 +36,37 @@ interface Props {
   enabled: boolean
 }
 
+type ProductTableView = {
+  scope: string
+  offset: number
+  limit: number
+  sortBy: PerProductSortKey
+  sortDir: 'asc' | 'desc'
+  search: string
+  term: string
+}
+
 const PAGE_SIZES = [25, 50, 100, 200]
 
 export function PerProductPerformanceTable({ dateRange, accountIds, enabled }: Props) {
   const { t } = useTranslation()
   const navigate = useNavigate()
-  const [offset, setOffset] = useState(0)
-  const [limit, setLimit] = useState(50)
-  const [sortBy, setSortBy] = useState<PerProductSortKey>('revenue')
-  const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc')
-  const [searchInput, setSearchInput] = useState('')
-  const [search, setSearch] = useState('')
+  const location = useLocation()
+  // Store the applied filters on this history entry, so both browser Back
+  // and the detail page's return link restore the same SKU, sort and page.
+  const scope = JSON.stringify([dateRange.start, dateRange.end, accountIds])
+  const saved = location.state?.productTable as ProductTableView | undefined
+  const view = useMemo<ProductTableView>(() => saved?.scope === scope ? saved : {
+    scope, offset: 0, limit: 50, sortBy: 'revenue', sortDir: 'desc', search: '', term: '',
+  }, [scope, saved])
+  const { offset, limit, sortBy, sortDir, search } = view
+  const [searchInput, setSearchInput] = useState(view.term)
+  const updateView = useCallback((changes: Partial<ProductTableView>) => {
+    navigate({ search: location.search }, {
+      replace: true, state: { ...location.state, productTable: { ...view, ...changes } },
+    })
+  }, [navigate, location.search, location.state, view])
+  const detailState = { productTable: view }
 
   const query = useQuery({
     queryKey: [
@@ -83,8 +103,7 @@ export function PerProductPerformanceTable({ dateRange, accountIds, enabled }: P
     const term = searchInput.trim()
     const live = Object.entries(listingCodes).filter(([, sku]) => sku?.toUpperCase() === term.toUpperCase())
     const historical = Object.entries(poData?.identifiers ?? {}).find(([, sku]) => sku.toUpperCase() === term.toUpperCase())
-    setSearch(live.length === 1 ? live[0][0] : historical?.[0] ?? term)
-    setOffset(0)
+    updateView({ term, search: live.length === 1 ? live[0][0] : historical?.[0] ?? term, offset: 0 })
   }
   const currency = query.data?.currency
   const money = (value: string | number | null | undefined) =>
@@ -103,27 +122,27 @@ export function PerProductPerformanceTable({ dateRange, accountIds, enabled }: P
   const lastPage = total === 0 ? 1 : Math.ceil(total / limit)
 
   useEffect(() => {
-    if (query.isSuccess && page > lastPage) setOffset((lastPage - 1) * limit)
-  }, [query.isSuccess, page, lastPage, limit])
+    if (query.isSuccess && page > lastPage) updateView({ offset: (lastPage - 1) * limit })
+  }, [query.isSuccess, page, lastPage, limit, updateView])
 
   const toggleSort = (key: PerProductSortKey) => {
-    if (sortBy === key) {
-      setSortDir((d) => (d === 'desc' ? 'asc' : 'desc'))
-    } else {
-      setSortBy(key)
-      setSortDir(key === 'acos' ? 'asc' : 'desc')
-    }
-    setOffset(0)
+    updateView({
+      sortBy: key,
+      sortDir: sortBy === key ? (sortDir === 'desc' ? 'asc' : 'desc') : (key === 'acos' ? 'asc' : 'desc'),
+      offset: 0,
+    })
   }
 
-  const sortIcon = (key: PerProductSortKey) =>
-    sortBy === key ? (
-      sortDir === 'desc' ? (
-        <ArrowDown className="ml-1 inline h-3 w-3" />
-      ) : (
-        <ArrowUp className="ml-1 inline h-3 w-3" />
-      )
-    ) : null
+  const sortableHeader = (key: PerProductSortKey, label: string) => (
+    <TableHead className="text-right" aria-sort={sortBy === key ? (sortDir === 'desc' ? 'descending' : 'ascending') : undefined}>
+      <button type="button" className="w-full select-none text-right" onClick={() => toggleSort(key)}>
+        {label}
+        {sortBy === key && (sortDir === 'desc'
+          ? <ArrowDown aria-hidden className="ml-1 inline h-3 w-3" />
+          : <ArrowUp aria-hidden className="ml-1 inline h-3 w-3" />)}
+      </button>
+    </TableHead>
+  )
 
   return (
     <Card>
@@ -207,8 +226,7 @@ export function PerProductPerformanceTable({ dateRange, accountIds, enabled }: P
             <Select
               value={String(limit)}
               onValueChange={(val) => {
-                setLimit(Number(val))
-                setOffset(0)
+                updateView({ limit: Number(val), offset: 0 })
               }}
             >
               <SelectTrigger>
@@ -232,50 +250,14 @@ export function PerProductPerformanceTable({ dateRange, accountIds, enabled }: P
                 <TableHead>ASIN</TableHead>
                 <TableHead>{t('analytics.perProduct.col.title')}</TableHead>
                 {codeColumns.map(type => <TableHead key={type}>{type}</TableHead>)}
-                <TableHead
-                  className="text-right cursor-pointer select-none"
-                  onClick={() => toggleSort('units')}
-                >
-                  {t('analytics.perProduct.col.units')}
-                  {sortIcon('units')}
-                </TableHead>
-                <TableHead
-                  className="text-right cursor-pointer select-none"
-                  onClick={() => toggleSort('revenue')}
-                >
-                  {t('analytics.perProduct.col.revenue')}
-                  {sortIcon('revenue')}
-                </TableHead>
-                {showOrders && <TableHead
-                  className="text-right cursor-pointer select-none"
-                  onClick={() => toggleSort('orders')}
-                >
-                  {t('analytics.perProduct.col.orders')}
-                  {sortIcon('orders')}
-                </TableHead>}
-                <TableHead
-                  className="text-right cursor-pointer select-none"
-                  onClick={() => toggleSort('ad_spend')}
-                >
-                  {t('analytics.perProduct.col.adSpend')}
-                  {sortIcon('ad_spend')}
-                </TableHead>
+                {sortableHeader('units', t('analytics.perProduct.col.units'))}
+                {sortableHeader('revenue', t('analytics.perProduct.col.revenue'))}
+                {showOrders && sortableHeader('orders', t('analytics.perProduct.col.orders'))}
+                {sortableHeader('ad_spend', t('analytics.perProduct.col.adSpend'))}
                 <TableHead className="text-right">{t('campaign.sales')}</TableHead>
                 <TableHead className="text-right">{t('campaign.orders')}</TableHead>
-                <TableHead
-                  className="text-right cursor-pointer select-none"
-                  onClick={() => toggleSort('acos')}
-                >
-                  ACoS
-                  {sortIcon('acos')}
-                </TableHead>
-                <TableHead
-                  className="text-right cursor-pointer select-none"
-                  onClick={() => toggleSort('roas')}
-                >
-                  ROAS
-                  {sortIcon('roas')}
-                </TableHead>
+                {sortableHeader('acos', 'ACoS')}
+                {sortableHeader('roas', 'ROAS')}
                 {showBsr && <TableHead className="text-right">BSR</TableHead>}
                 {showRating && <TableHead className="text-right">
                   {t('analytics.perProduct.col.rating')}
@@ -309,9 +291,12 @@ export function PerProductPerformanceTable({ dateRange, accountIds, enabled }: P
                 <TableRow
                   key={item.asin}
                   className="cursor-pointer hover:bg-muted/40"
-                  onClick={() => navigate(`/analytics/product/${item.asin}`)}
+                  onClick={() => navigate('/analytics/product/' + encodeURIComponent(item.asin), { state: detailState })}
                 >
-                  <TableCell className="font-mono text-xs">{item.asin}</TableCell>
+                  <TableCell className="font-mono text-xs">
+                    <Link to={'/analytics/product/' + encodeURIComponent(item.asin)} state={detailState}
+                      className="underline underline-offset-2" onClick={event => event.stopPropagation()}>{item.asin}</Link>
+                  </TableCell>
                   <TableCell className="max-w-[280px] truncate" title={item.title ?? item.asin}>
                     {item.title ? (
                       item.title
@@ -332,10 +317,10 @@ export function PerProductPerformanceTable({ dateRange, accountIds, enabled }: P
                     </TableCell>
                   ))}
                   <TableCell className="text-right tabular-nums">
-                    {item.total_units.toLocaleString()}
+                    {formatNumber(item.total_units)}
                     {showEstimates && item.estimated_units != null && item.estimated_units > 0 &&
                       <div className="text-xs text-muted-foreground">{t('analytics.perProduct.orderEstimate', {
-                        amount: item.estimated_units.toLocaleString(),
+                        amount: formatNumber(item.estimated_units),
                       })}</div>}
                   </TableCell>
                   <TableCell className="text-right tabular-nums">
@@ -346,7 +331,7 @@ export function PerProductPerformanceTable({ dateRange, accountIds, enabled }: P
                       })}</div>}
                   </TableCell>
                   {showOrders && <TableCell className="text-right tabular-nums">
-                    {item.total_orders?.toLocaleString() ?? '-'}
+                    {item.total_orders != null ? formatNumber(item.total_orders) : '-'}
                   </TableCell>}
                   <TableCell className="text-right tabular-nums">
                     {money(item.ad_spend)}
@@ -355,7 +340,7 @@ export function PerProductPerformanceTable({ dateRange, accountIds, enabled }: P
                     {money(item.ad_sales)}
                   </TableCell>
                   <TableCell className="text-right tabular-nums">
-                    {item.ad_orders?.toLocaleString() ?? '—'}
+                    {item.ad_orders != null ? formatNumber(item.ad_orders) : '—'}
                   </TableCell>
                   <TableCell className={item.ad_sales === 0 ? 'text-right text-xs text-muted-foreground' : 'text-right tabular-nums'}>
                     {productAdRatio(item, 'acos', t)}
@@ -364,11 +349,11 @@ export function PerProductPerformanceTable({ dateRange, accountIds, enabled }: P
                     {productAdRatio(item, 'roas', t)}
                   </TableCell>
                   {showBsr && <TableCell className="text-right tabular-nums">
-                    {item.current_bsr != null ? item.current_bsr.toLocaleString() : '—'}
+                    {item.current_bsr != null ? formatNumber(item.current_bsr) : '—'}
                   </TableCell>}
                   {showRating && <TableCell className="text-right tabular-nums whitespace-nowrap">
                     {item.rating != null
-                      ? `${item.rating.toFixed(1)} ★${item.review_count != null ? ` (${item.review_count.toLocaleString()})` : ''}`
+                      ? `${formatDecimal(item.rating, 1)} ★${item.review_count != null ? ` (${formatNumber(item.review_count)})` : ''}`
                       : '—'}
                   </TableCell>}
                   {showBuyBox && <TableCell className="text-center">
@@ -388,7 +373,7 @@ export function PerProductPerformanceTable({ dateRange, accountIds, enabled }: P
                   {showMargin && <TableCell className="text-right tabular-nums whitespace-nowrap">
                     {item.net_margin_pct != null ? (
                       <span title={t('analytics.perProduct.marginActual')}>
-                        {item.net_margin_pct.toFixed(1)}%
+                        {formatDecimal(item.net_margin_pct, 1)}%
                       </span>
                     ) : item.estimated_fees != null ? (
                       <span className="text-muted-foreground">
@@ -420,7 +405,7 @@ export function PerProductPerformanceTable({ dateRange, accountIds, enabled }: P
               size="sm"
               aria-label={t('alerts.previousPage')}
               disabled={offset === 0 || query.isFetching}
-              onClick={() => setOffset(Math.max(0, offset - limit))}
+              onClick={() => updateView({ offset: Math.max(0, offset - limit) })}
             >
               <ChevronLeft className="h-4 w-4" />
             </Button>
@@ -432,7 +417,7 @@ export function PerProductPerformanceTable({ dateRange, accountIds, enabled }: P
               size="sm"
               aria-label={t('alerts.nextPage')}
               disabled={offset + limit >= total || query.isFetching}
-              onClick={() => setOffset(offset + limit)}
+              onClick={() => updateView({ offset: offset + limit })}
             >
               <ChevronRight className="h-4 w-4" />
             </Button>

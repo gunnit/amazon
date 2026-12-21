@@ -127,6 +127,13 @@ class ActiveInactiveBlock(BaseBlock):
         return BlockResult(rendered=True)
 
 
+def _product_bar_label(item, brand: str) -> str:
+    """Keep the distinct identifier visible even when names share a long prefix."""
+    asin = str(item.get("asin") or "").strip()
+    name = fmt.product_label(item.get("product_name"), brand, 21 if asin else 34)
+    return f"{asin}  {name}".strip() if name != asin else asin
+
+
 class TopPerformersBlock(BaseBlock):
     id = "top_performers"
     section = Section.PERFORMANCE
@@ -143,8 +150,7 @@ class TopPerformersBlock(BaseBlock):
         deck.chrome(slide, page)
         deck.heading(slide, ctx.t("top_performers_title"), ctx.t("top_performers_subtitle"))
         items = (ctx.m("top_5_asins") or [])[:5]
-        labels = [fmt.product_label(item.get("product_name") or item.get("asin"), ctx.brand, 34)
-                  for item in items]
+        labels = [_product_bar_label(item, ctx.brand) for item in items]
         values = [float(item.get("revenue_2025") or 0) for item in items]
         png = charts.hbar(labels, values, value_fmt=lambda v: ctx.fmt.currency(v), w_in=11.0, h_in=3.6)
         deck.picture(slide, png, DeckTheme.MARGIN, 1.95, 11.4, 3.8)

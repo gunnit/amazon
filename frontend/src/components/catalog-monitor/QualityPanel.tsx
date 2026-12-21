@@ -234,6 +234,7 @@ export function QualityPanel(props: TabProps) {
           </div>
         )}
 
+        <p className="text-sm">{t('cm.quality.internalScore')}</p>
         {/* Summary strip: four counts, click to filter */}
         <div
           className="grid grid-cols-2 gap-2 md:grid-cols-4"
@@ -260,7 +261,7 @@ export function QualityPanel(props: TabProps) {
                     {data ? data.summary[s] : '—'}
                   </span>
                   <span className="mt-1 block text-xs text-muted-foreground">
-                    {stateLabel(t, s)}
+                    {s === 'grey' ? t('cm.quality.noChecks') : stateLabel(t, s)}
                   </span>
                 </span>
               </button>
@@ -274,13 +275,14 @@ export function QualityPanel(props: TabProps) {
         )}
         {unverified.length > 0 && (
           <div className="space-y-2 text-xs">
+            <p className="font-medium">{t('cm.quality.missingChecks', { count: unverified.length })}</p>
             <p className="text-muted-foreground">{t('cm.quality.unverified')}</p>
             <div className="flex flex-wrap gap-2">
               {unverified.map(key => {
                 const active = rule === key && state === 'grey'
                 return (
                   <Button key={key} type="button" size="sm" variant={active ? 'secondary' : 'outline'}
-                    className="h-8 text-xs" aria-pressed={active} onClick={() => {
+                    className="h-auto min-h-8 max-w-full whitespace-normal text-xs" aria-pressed={active} onClick={() => {
                       setRule(active ? '' : key)
                       setState(active ? '' : 'grey')
                       setMandatoryOnly(false)
@@ -496,7 +498,7 @@ export function QualityPanel(props: TabProps) {
                         state={item.state}
                         label={`${t('cm.quality.col.overall')}: ${stateLabel(t, item.state)}`}
                       />
-                      <span className="text-xs font-semibold tabular-nums">{item.score}</span>
+                      <span className="text-xs font-semibold tabular-nums">{item.state === 'grey' ? '—' : item.score}</span>
                     </div>
                   </TableCell>
                   <TableCell className="text-xs"><ListingHealthSummary health={item.listing_health} /></TableCell>

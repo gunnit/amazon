@@ -17,6 +17,7 @@ interface Props {
 
 interface SearchTerm {
   account_id: string
+  is_active: boolean
   marketplace_country: string
   week_start: string
   week_end: string
@@ -44,11 +45,13 @@ function WeeklyTerms({ accountIds, dateRange, asin }: Props) {
   const filter = it ? 'Filtra per termine di ricerca' : 'Filter by search term'
   const [draft, setDraft] = useState('')
   const [q, setQuery] = useState('')
+  const [includeInactive, setIncludeInactive] = useState(Boolean(asin))
   const [offset, setOffset] = useState(0)
   const { data: accounts = [] } = useQuery({ queryKey: ['accounts'], queryFn: accountsApi.list })
   const names = new Map(accounts.map(account => [account.id, account.account_name]))
   const params = {
     start_date: dateRange.start, end_date: dateRange.end,
+    include_inactive: includeInactive,
     account_ids: accountIds.length ? accountIds : undefined, asin, q: q || undefined, offset, limit,
   }
   const query = useQuery({
@@ -76,6 +79,13 @@ function WeeklyTerms({ accountIds, dateRange, asin }: Props) {
           : 'Amazon Brand Analytics shows searches where a catalog ASIN was among the three most clicked products. The report covers full weeks from Sunday to Saturday. Automatic imports are currently available for Seller accounts only.'}</CardDescription>
       </CardHeader>
       <CardContent className="space-y-4">
+        <label className="flex items-center gap-2 text-sm">
+          <input type="checkbox" checked={includeInactive} onChange={event => {
+            setIncludeInactive(event.target.checked)
+            setOffset(0)
+          }} />
+          {it ? 'Includi i prodotti oggi inattivi' : 'Include currently inactive products'}
+        </label>
         <form className="flex flex-wrap items-center gap-2" onSubmit={event => {
           event.preventDefault()
           setQuery(draft.trim())
@@ -106,6 +116,7 @@ function WeeklyTerms({ accountIds, dateRange, asin }: Props) {
                   <tr className="[&>th]:px-3 [&>th]:py-3 [&>th]:font-medium">
                     <th scope="col" className="text-left">{it ? 'Termine di ricerca' : 'Search term'}</th>
                     <th scope="col" className="text-left">Account</th>
+                    <th scope="col" className="text-left">{it ? 'Stato attuale' : 'Current listing'}</th>
                     <th scope="col" className="text-left">{it ? 'Settimana' : 'Week'}</th>
                     {!asin && <th scope="col" className="text-left">ASIN</th>}
                     <th scope="col">{it ? 'Posizione per frequenza' : 'Search frequency rank'}</th>
@@ -124,6 +135,10 @@ function WeeklyTerms({ accountIds, dateRange, asin }: Props) {
                       <td className="max-w-40 break-words text-left">
                         {names.get(row.account_id)}
                         <span className="block text-xs text-muted-foreground">{row.marketplace_country}</span>
+                      </td>
+                      <td className="text-left">
+                        {row.is_active == null ? t('comparison.valueNotAvailable') :
+                          t(row.is_active ? 'catalog.products.active' : 'catalog.products.inactive')}
                       </td>
                       <td className="whitespace-nowrap text-left text-xs">
                         <time dateTime={row.week_start}>{date.format(new Date(row.week_start))}</time>
