@@ -43,7 +43,7 @@ from sqlalchemy import func, select
 
 from app.config import settings
 from app.core.exceptions import AmazonAPIError
-from app.models.amazon_account import AmazonAccount
+from app.models.amazon_account import AccountType, AmazonAccount
 from app.models.listing_quality import ListingQualitySnapshot
 from app.models.product import Product
 from app.services.catalog_monitor.baselines import SOURCE_LIVE
@@ -203,6 +203,7 @@ class _Run:
     images: dict[str, ImageAnalysis] = field(default_factory=dict)
     batch_skus: dict[str, str] = field(default_factory=dict)
     lookup_reason: Optional[str] = None
+    temporary_vendor: bool = False
     required: dict[str, Optional[list[str]]] = field(default_factory=dict)
 
 
@@ -333,6 +334,16 @@ class CatalogScanService:
         for start in range(0, len(products), CATALOG_BATCH_SIZE):
             batch = products[start:start + CATALOG_BATCH_SIZE]
             await self.db.commit()
+            if start == 0 and capability is None and account.account_type == AccountType.VENDOR:
+                # Resolve at most once, outside any transaction. An unchecked
+                # account can score listings without enabling edits or restores.
+                try:
+                    run.seller_id = client.resolve_vendor_code()
+                    run.temporary_vendor = bool(run.seller_id)
+                    if not run.seller_id:
+                        run.lookup_reason = "missing_identity"
+                except Exception as exc:
+                    run.lookup_reason = _read_reason(exc)
             cached = self._fetch_batch(run, batch)
             run.batch_skus = self._listing_codes(run, batch)
             for product in batch:
@@ -524,7 +535,7 @@ class CatalogScanService:
 
         listing_fetched = False
         sku = product.sku or run.batch_skus.get(asin)
-        listings_reason = (run.lookup_reason or "missing_sku") if not sku else "missing_identity"
+        listings_reason = run.lookup_reason or ("missing_sku" if not sku else "missing_identity")
         listing = None
         if run.seller_id and sku:
             listings_reason = "incomplete"
@@ -532,7 +543,7 @@ class CatalogScanService:
                 listing = run.client.get_listing(run.seller_id, sku)
                 if listing:
                     summaries = listing.get("summaries") or []
-                    if not product.sku and (listing.get("sku") != sku or not any(
+                    if (run.temporary_vendor or not product.sku) and (listing.get("sku") != sku or not any(
                         s.get("marketplaceId") == run.marketplace_id and s.get("asin") == asin for s in summaries
                     )):
                         raise LookupError("Unconfirmed listing identity")
@@ -549,7 +560,7 @@ class CatalogScanService:
         # An ASIN lookup is read-only evidence. It cannot establish a SKU
         # for an approval, a content restore, or a saved version.
         merged = merge_listing(content, listing) if listing_fetched else content
-        listing_for_version = listing_fetched and bool(product.sku)
+        listing_for_version = listing_fetched and bool(product.sku) and not run.temporary_vendor
         if listing_for_version:
             content = merged
         quality_content = quality_from_listing(merged, listing, run.marketplace_id)
