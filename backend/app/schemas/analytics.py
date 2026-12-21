@@ -108,6 +108,7 @@ class ReturnReasonBreakdown(BaseModel):
 
 class ReturnAsinMetric(BaseModel):
     """Per-ASIN returns aggregate."""
+    marketplace_countries: list[str] = Field(default_factory=list)
     asin: str
     title: Optional[str] = None
     sku: Optional[str] = None
@@ -460,6 +461,21 @@ class CampaignKeyword(CampaignMetrics):
     keyword: str
     match_type: str
     observed_days: int
+
+
+class CampaignSearchTerm(BaseModel):
+    term: str
+    clicks: int
+    spend: Decimal
+    sales: Decimal
+    orders: int
+
+
+class CampaignSearchReport(BaseModel):
+    status: Literal["pending", "ready", "unavailable", "expired", "busy"]
+    items: list[CampaignSearchTerm] = Field(default_factory=list)
+    total: int = 0
+    currency: str | None = None
 
 
 class CampaignDetail(BaseModel):

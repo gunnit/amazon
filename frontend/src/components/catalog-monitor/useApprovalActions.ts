@@ -13,6 +13,7 @@ export type ApprovalAction = 'approve' | 'reject' | 'submit' | 'markUploaded'
 export interface ActionReport {
   title: string
   lines: string[]
+  failed?: boolean
   skipped: Array<{ id: string; label: string; reason: string }>
 }
 
@@ -46,19 +47,26 @@ export function useApprovalActions({ accountId, requests, t, toast, onDone }: Op
       reason,
     }))
     const lines: string[] = []
+    let completed = ids.length - skipped.length
+    let failure = ''
     if (action === 'submit') {
       const sent = res.requests.filter((r) => !(r.id in res.skipped))
       const count = (s: ChangeRequestStatus) => sent.filter((r) => r.status === s).length
       if (count('accepted')) lines.push(t('cm.approvals.result.accepted', { count: count('accepted') }))
-      if (count('failed')) lines.push(t('cm.approvals.result.failed', { count: count('failed') }))
+      completed = count('accepted') + count('submitted')
+      if (count('failed')) {
+        failure = t('cm.approvals.result.failed', { count: count('failed') })
+        lines.push(failure)
+      }
       if (count('submitted')) lines.push(t('cm.approvals.result.submitted', { count: count('submitted') }))
     }
-    const title = t(`cm.approvals.done.${action}`, { count: ids.length - skipped.length })
-    setReport({ title, lines, skipped })
+    const title = t(`cm.approvals.done.${action}`, { count: completed })
+    setReport({ title, lines, skipped, failed: Boolean(failure) })
     // the report sits above the list: the toast makes the outcome visible wherever the operator is
     toast({
       title,
-      description: skipped.length > 0 ? t('cm.approvals.skippedToast', { count: skipped.length }) : undefined,
+      description: failure || (skipped.length > 0 ? t('cm.approvals.skippedToast', { count: skipped.length }) : undefined),
+      variant: failure ? 'destructive' : 'default',
     })
     onDone()
     refresh()

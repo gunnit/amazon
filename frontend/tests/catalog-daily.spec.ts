@@ -1,3 +1,4 @@
+import { readFile } from 'node:fs/promises'
 import { expect, test } from '@playwright/test'
 
 const account = '10000000-0000-4000-8000-000000000001'
@@ -109,4 +110,76 @@ test('bulk variation restoration prepares eligible families, reports errors and 
   await page.getByRole('button', { name: /ripristino di 2 famiglie/ }).click()
   await expect(page.getByRole('alert').filter({ hasText: 'P2' })).toBeVisible()
   expect(requested).toEqual([1, 2].map(n => ({ account_id: account, parent_asin: 'P' + n, child_asins: ['C' + n] })))
+})
+
+test('catalogue separates barcodes from SKUs in the product view and download', async ({ page }) => {
+  const errors: string[] = []
+  page.on('pageerror', e => errors.push(e.message))
+  await page.route('**/catalog/products?**', route => route.fulfill({ json: [
+    { id: 'item1', account_id: account, account_type: 'vendor', asin, sku: '0036000291452',
+      title: 'Brodo vegetale', category: 'Brodi', current_bsr: 81, is_active: true },
+    { id: 'item2', account_id: account, account_type: 'vendor', asin: 'B0TEST0002', sku: 'ART-01',
+      title: 'Pasta', is_active: true },
+    { id: 'item3', account_id: account, account_type: 'vendor', asin: 'B0TEST0003', sku: null,
+      title: 'Riso', is_active: true },
+  ] }))
+  await page.goto('/catalog')
+  await expect(page).toHaveTitle(/Inthezon/)
+  const first = page.getByRole('row').filter({ hasText: asin })
+  await expect(first).toContainText('EAN 0036000291452')
+  await expect(page.getByRole('row').filter({ hasText: 'Pasta' })).toContainText('SKU ART-01')
+  const file = page.waitForEvent('download')
+  await page.getByRole('button', { name: 'Esporta', exact: true }).click()
+  const csv = await readFile(await (await file).path(), 'utf8')
+  expect(csv).toContain('ASIN,SKU,EAN,')
+  expect(csv).toContain(asin + ',,0036000291452,Brodo vegetale')
+  expect(csv).toContain('B0TEST0002,ART-01,,Pasta')
+  await page.getByRole('row').filter({ hasText: 'Riso' }).click()
+  const dialog = page.getByRole('dialog')
+  await expect(dialog).toBeVisible()
+  await expect(dialog.getByText('SKU', { exact: true })).toHaveCount(0)
+  await page.keyboard.press('Escape')
+  await first.click()
+  await expect(dialog.getByText('EAN', { exact: true })).toBeVisible()
+  await expect(dialog).toContainText('0036000291452')
+  await expect(dialog).toContainText('Brodi')
+  await expect(dialog.getByRole('link', { name: /Apri su Amazon/ })).toHaveAttribute('href', 'https://www.amazon.it/dp/' + asin)
+  await expect(page.locator('vite-error-overlay')).toHaveCount(0)
+  expect(errors).toEqual([])
+})
+
+test('approvals hold file-only updates out of submissions and count only successful changes', async ({ page }) => {
+  const requests: unknown[] = []
+  const common = { account_id: account, batch_id: 'batch', status: 'approved', kind: 'content_restore',
+    created_at: '2026-12-15T05:10:00Z', validation_issues: [] }
+  const manual = { ...common, id: 'manual', asin, sku: 'ART-01', product_type: 'FOOD', file_only: true }
+  const excluded = { ...manual, id: 'excluded', batch_id: 'another', asin: 'B0TEST0003', sku: null }
+  const api = { ...common, id: 'api', asin: 'B0TEST0002', file_only: false }
+  await page.route('**/catalog-monitor/changes?**', route => route.fulfill({ json: [manual, api, excluded] }))
+  await page.route('**/catalog-monitor/changes/submit', route => {
+    requests.push(route.request().postDataJSON())
+    return route.fulfill({ json: { requests: [{ ...api, status: 'failed' }], skipped: {} } })
+  })
+  await page.goto('/catalog')
+  await page.getByRole('tab', { name: /Approvazioni/ }).click()
+  const submit = page.getByRole('button', { name: 'Invia ad Amazon', exact: true })
+  const fileRow = page.getByRole('row').filter({ hasText: asin })
+  await fileRow.getByRole('checkbox').check()
+  await expect(fileRow).not.toContainText('Nessun problema')
+  const missing = page.getByRole('region').filter({ hasText: excluded.asin })
+  await expect(missing).toContainText('esclusa dal file')
+  await expect(missing.getByRole('button', { name: /Scarica file|Segna come caricato/ })).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'Scarica file per Vendor Central' })).toBeEnabled()
+  await expect(submit).toBeDisabled()
+  await expect(page.getByRole('button', { name: 'Approva', exact: true })).toBeDisabled()
+  await page.getByRole('row').filter({ hasText: api.asin }).getByRole('checkbox').check()
+  await submit.click()
+  const dialog = page.getByRole('alertdialog')
+  await expect(dialog).toContainText('Le altre richieste selezionate (1)')
+  expect(requests).toEqual([])
+  await dialog.getByRole('button', { name: 'Invia ad Amazon' }).click()
+  const alert = page.getByRole('alert').filter({ hasText: 'Richieste inviate ad Amazon' })
+  await expect(alert).toContainText('Richieste inviate ad Amazon: 0')
+  await expect(alert).toContainText('Non riuscite: 1')
+  expect(requests).toEqual([{ ids: ['api'] }])
 })

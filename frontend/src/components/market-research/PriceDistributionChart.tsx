@@ -26,7 +26,7 @@ function buildBuckets(prices: number[], marketplace: string | null): { label: st
   const max = Math.max(...prices)
 
   if (min === max) {
-    return [{ label: formatMarketPrice(Math.round(min), marketplace), count: prices.length, midpoint: min }]
+    return [{ label: formatMarketPrice(min, marketplace), count: prices.length, midpoint: min }]
   }
 
   const range = max - min
@@ -38,10 +38,10 @@ function buildBuckets(prices: number[], marketplace: string | null): { label: st
     const lo = min + i * bucketSize
     const hi = min + (i + 1) * bucketSize
     const count = prices.filter((p) =>
-      i === bucketCount - 1 ? p >= lo && p <= hi : p >= lo && p < hi
+      p >= lo && (i === bucketCount - 1 || p < hi)
     ).length
     buckets.push({
-      label: `${formatMarketPrice(Math.round(lo), marketplace)}-${formatMarketPrice(Math.round(hi), marketplace)}`,
+      label: `${formatMarketPrice(lo, marketplace)}-${formatMarketPrice(hi, marketplace)}`,
       count,
       midpoint: (lo + hi) / 2,
     })
@@ -71,7 +71,7 @@ export default function PriceDistributionChart({ results }: PriceDistributionCha
             <CartesianGrid strokeDasharray="3 3" className="opacity-30" />
             <XAxis
               dataKey="label"
-              tick={{ fontSize: 11 }}
+              tick={{ fontSize: 10 }}
               tickLine={false}
               axisLine={false}
             />

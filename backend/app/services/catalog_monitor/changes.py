@@ -291,6 +291,15 @@ class ListingsFeed:
     marketplace_id: str  # the marketplace the feed must be created for
 
 
+def feed_item_skip_reason(request: CatalogChangeRequest) -> Optional[str]:
+    """Required identifiers for a message included in a manual or API feed."""
+    if not _clean(request.sku):
+        return "no_sku"
+    if not _clean(request.product_type):
+        return "no_product_type"
+    return None
+
+
 def build_listings_feed(
     requests: Iterable[CatalogChangeRequest], seller_id: str, marketplace_id: str
 ) -> ListingsFeed:
@@ -299,11 +308,9 @@ def build_listings_feed(
     message_ids: dict[UUID, int] = {}
     skipped: dict[UUID, str] = {}
     for request in requests:
-        if not _clean(request.sku):
-            skipped[request.id] = "no_sku"
-            continue
-        if not _clean(request.product_type):
-            skipped[request.id] = "no_product_type"
+        reason = feed_item_skip_reason(request)
+        if reason:
+            skipped[request.id] = reason
             continue
         payload = request.payload or {}
         put = request.operation == "PUT"

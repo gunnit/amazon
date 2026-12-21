@@ -152,3 +152,39 @@ async def test_explicit_product_preview_only_looks_up_the_requested_asin(market)
     assert (item.price, item.review_count, item.rating) == (16.9, 112, 4.6)
     assert not (await search(opt=False, reference_only=True)).results[0].rating
     assert len(client.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_related_vendor_results_use_dated_local_data_and_no_extra_paid_lookups(monkeypatch, market):
+    client, product, search = market
+    product.update(title="Acme Brodo vegetale", brand="Acme", category="Brodo")
+    client.search_catalog_by_keyword = lambda *args, **kwargs: [
+        {"asin": ASIN, "title": "Source"},
+        {"asin": "B0WRONG001", "title": "Acme Contenitore per brodo", "category": "Barattoli"},
+        {"asin": "B0WRONG002", "title": "Acme Batteria", "brand": "Acme"},
+        {"asin": "B0RELATED1", "title": "Dado vegetale", "category": "brodo"},
+        {"asin": "B0RELATED1", "title": "Duplicate", "category": "Brodo"},
+    ]
+
+    async def saved(db, account, items):
+        if len(items) == 1 and items[0]["asin"] == "B0RELATED1":
+            items[0].update(price=3.4, rating=4.5, review_count=0,
+                            metric_sources={"price": "competitor_history"})
+
+    monkeypatch.setattr("app.services.market_search_evidence.fill_saved_market_rows", saved)
+    source, peer = (await search()).results
+    assert source.asin == ASIN
+    assert (peer.asin, peer.price, peer.rating, peer.review_count) == ("B0RELATED1", 3.4, 4.5, 0)
+    assert peer.price_unavailable_reason is None and peer.missing_data == ["bsr"]
+    assert client.calls == [(ASIN, "IT", True)]
+
+
+@pytest.mark.asyncio
+async def test_provider_estimates_are_optional_and_require_no_new_request(market):
+    client, _, search = market
+    client.payload["data"]["seed_data"].update(estimated_monthly_sales=844, estimated_revenue=19342.1)
+    selected, other = (await search()).results
+    assert (selected.estimated_monthly_sales, selected.estimated_revenue) == (844, 19342.1)
+    assert {"estimated_monthly_sales", "estimated_revenue"}.issubset(selected.helium10_fields)
+    assert other.estimated_monthly_sales is other.estimated_revenue is None
+    assert len(client.calls) == 1

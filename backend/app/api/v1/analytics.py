@@ -32,7 +32,7 @@ from app.schemas.analytics import (
     PaginatedProductPerformance, ProductPerformance, ProductSearchTerms, TopPerformers,
     VendorListingIdentifiers, VendorListingSelection,
     AdvertisingInsights, AdvertisingRecommendation, CampaignDetail, HourlyOrdersData, ProductTrendsResponse,
-    CampaignDay, CampaignKeywordSelection, CampaignProductSelection,
+    CampaignDay, CampaignKeywordSelection, CampaignProductSelection, CampaignSearchReport,
     ProductTrendInsightsResponse, ProductTrendItem,
     ReturnAsinMetric, ReturnReasonBreakdown, ReturnsAnalyticsResponse, ReturnsSummary,
     ReturnsTrendPoint,
@@ -1005,14 +1005,18 @@ async def get_returns_analysis(
         )
     ).all()
 
+    return_code = func.nullif(func.trim(ReturnData.sku), "")
     returns_asin_rows = (
         await db.execute(
             select(
                 ReturnData.asin,
-                func.max(func.nullif(ReturnData.sku, "")).label("sku"),
+                case((func.count(func.distinct(return_code)) == 1, func.min(return_code))).label("sku"),
+                func.array_agg(func.distinct(AmazonAccount.marketplace_country)).label("marketplace_countries"),
                 func.max(func.nullif(func.trim(Product.title), "")).label("title"),
                 func.sum(ReturnData.quantity).label("quantity_returned"),
             )
+            .select_from(ReturnData)
+            .join(AmazonAccount, AmazonAccount.id == ReturnData.account_id)
             .outerjoin(Product, and_(Product.account_id == ReturnData.account_id, Product.asin == ReturnData.asin))
             .where(
                 *returns_filters,
@@ -1042,6 +1046,7 @@ async def get_returns_analysis(
             asin=row.asin,
             sku=row.sku,
             title=row.title,
+            marketplace_countries=sorted(row.marketplace_countries),
             quantity_returned=quantity_returned,
             ordered_units=ordered_units,
             return_rate=_return_rate_percent(quantity_returned, ordered_units) if row.asin in metrics.rate_asins else None,
@@ -2035,6 +2040,30 @@ async def get_campaign_detail(
     if detail is None:
         raise HTTPException(status_code=404, detail="Campaign not found")
     return detail
+
+
+@router.post("/advertising/campaigns/{campaign_id}/search-terms", response_model=CampaignSearchReport)
+async def get_campaign_search_terms(
+    campaign_id: str,
+    organization: CurrentOrganization,
+    db: DbSession,
+    account_id: UUID,
+    start_date: date,
+    end_date: date,
+    submit: bool = False,
+) -> CampaignSearchReport:
+    """Explicitly request or check an Amazon Ads report for this campaign."""
+    from app.services.campaign_search_terms import campaign_search_terms
+
+    _validate_period(start_date, end_date, "campaign period")
+    if (end_date - start_date).days >= 120:
+        raise HTTPException(status_code=422, detail="Select at most 120 days")
+    result = await campaign_search_terms(
+        db, organization, account_id, campaign_id, start_date, end_date, submit,
+    )
+    if result is None:
+        raise HTTPException(status_code=404, detail="Campaign not found")
+    return result
 
 
 @router.post("/advertising/campaigns/{campaign_id}/history", response_model=list[CampaignDay])

@@ -15,6 +15,7 @@ import ProductMetrics from './ProductMetrics'
 import type { MarketSearchResult } from '@/types'
 
 interface ProductDetailDialogProps {
+  demo?: boolean
   product: MarketSearchResult | null
   rows: MarketSearchResult[]
   open: boolean
@@ -49,6 +50,7 @@ function formatDiff(
 
 export default function ProductDetailDialog({
   product,
+  demo,
   rows,
   open,
   onClose,
@@ -73,7 +75,7 @@ export default function ProductDetailDialog({
 
   return (
     <Dialog open={open} onOpenChange={(o) => { if (!o) onClose() }}>
-      <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-lg">
+      <DialogContent aria-describedby={undefined} className="max-h-[90vh] overflow-y-auto sm:max-w-lg">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
             <Target className="h-5 w-5 text-primary" />
@@ -133,7 +135,7 @@ export default function ProductDetailDialog({
               <Target className="mr-2 h-4 w-4" />
               {t('marketTracker.selectAsReference')}
             </Button>}
-            {store && /^[A-Z0-9]{10}$/i.test(product.asin) && <Button
+            {!demo && store && /^[A-Z0-9]{10}$/i.test(product.asin) && <Button
               variant="outline"
               asChild
             >

@@ -3,7 +3,7 @@ import type {
   User, AuthTokens, Organization,
   AmazonAccount, AccountSummary, AccountType, AdvertisingProfile, AdvertisingProfilesRequest, VendorReconnectCandidate,
   DashboardKPIs, TrendData, SalesAggregated, ComparisonResponse, TodayMetrics,
-  AdsVsOrganicResponse, AdvertisingInsights, CampaignDetail,
+  AdsVsOrganicResponse, AdvertisingInsights, CampaignDetail, CampaignSearchReport,
   HourlyOrdersData, ProductTrendsResponse, ProductTrendInsightsResponse, ReturnsAnalyticsResponse, TopPerformersResponse,
   PaginatedProductPerformance, PerProductSortKey,
   Forecast, Product,
@@ -807,6 +807,18 @@ export const analyticsApi = {
     return response.data
   },
 
+  getCampaignSearchTerms: async (campaignId: string, params: {
+    account_id: string
+    start_date: string
+    end_date: string
+    submit: boolean
+  }, signal: AbortSignal): Promise<CampaignSearchReport> => {
+    const response = await api.post<CampaignSearchReport>(
+      `/analytics/advertising/campaigns/${encodeURIComponent(campaignId)}/search-terms`, null, { params, signal },
+    )
+    return response.data
+  },
+
   getCampaignDetail: async (campaignId: string, params: {
     account_id: string
     start_date: string
@@ -1470,7 +1482,7 @@ export const marketResearchApi = {
     return response.data
   },
 
-  list: async (params?: { limit?: number; offset?: number }): Promise<MarketResearchListItem[]> => {
+  list: async (params?: { account_id?: string; limit?: number; offset?: number }): Promise<MarketResearchListItem[]> => {
     const response = await api.get('/market-research', { params })
     return response.data
   },

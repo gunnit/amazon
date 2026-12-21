@@ -58,8 +58,8 @@ async def test_returns_endpoint_aggregates_counts_and_rates(monkeypatch):
             SimpleNamespace(reason="No Longer Needed", quantity=2),
         ]),
         FakeResult(rows=[
-            SimpleNamespace(asin="B001TEST", sku="SKU-1", title=None, quantity_returned=4),
-            SimpleNamespace(asin="B002TEST", sku="SKU-2", title=None, quantity_returned=2),
+            SimpleNamespace(asin="B001TEST", sku="SKU-1", title=None, marketplace_countries=["IT", "ES"], quantity_returned=4),
+            SimpleNamespace(asin="B002TEST", sku="SKU-2", title=None, marketplace_countries=["DE"], quantity_returned=2),
         ]),
         FakeResult(rows=[
             SimpleNamespace(asin="B001TEST", reason="Damaged", disposition="SELLABLE", quantity=4),
@@ -89,6 +89,7 @@ async def test_returns_endpoint_aggregates_counts_and_rates(monkeypatch):
     assert response.return_rate_over_time[1].return_rate == 10.0
     assert response.reason_breakdown[0].share_percent == pytest.approx(66.6667, rel=1e-4)
     assert response.top_asins_by_returns[0].asin == "B001TEST"
+    assert response.top_asins_by_returns[0].marketplace_countries == ["ES", "IT"]
     assert response.top_asins_by_returns[0].primary_reason == "Damaged"
     assert response.top_asins_by_returns[0].return_rate == 8.0
     assert response.top_asins_by_return_rate[0].asin == "B001TEST"
@@ -104,7 +105,7 @@ async def test_returns_endpoint_gracefully_falls_back_without_order_data(monkeyp
             SimpleNamespace(reason="Unknown", quantity=3),
         ]),
         FakeResult(rows=[
-            SimpleNamespace(asin="B009TEST", sku="SKU-9", title=None, quantity_returned=3),
+            SimpleNamespace(asin="B009TEST", sku="SKU-9", title=None, marketplace_countries=["IT"], quantity_returned=3),
         ]),
         FakeResult(rows=[
             SimpleNamespace(asin="B009TEST", reason="Unknown", disposition="SELLABLE", quantity=3),

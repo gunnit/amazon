@@ -1,7 +1,7 @@
 # API surface
 > Generated from the source by `backend/scripts/gen_tech_docs.py`. Re-run it after changing the code; do not edit this page by hand.
 
-215 endpoints across 21 routers, all under `/api/v1`.
+216 endpoints across 21 routers, all under `/api/v1`.
 
 ## accounts
 
@@ -95,6 +95,7 @@ Prefix `/analytics`.
 | GET | `/analytics/orders-by-hour` |
 | GET | `/analytics/advertising` |
 | GET | `/analytics/advertising/campaigns/{campaign_id}` |
+| POST | `/analytics/advertising/campaigns/{campaign_id}/search-terms` |
 | POST | `/analytics/advertising/campaigns/{campaign_id}/history` |
 | GET | `/analytics/admin/data-health` |
 | GET | `/analytics/today` |

@@ -55,7 +55,7 @@ export function ApprovalBatch({
   )
   const kinds = [...new Set(allInBatch.map((r) => kindLabel(t, r.kind)))].join(', ')
   const [confirmMark, setConfirmMark] = useState(false)
-  // approved file-only requests only; those missing their parent SKU never go into the file
+  // Only records with the required feed identifiers can be downloaded or marked as uploaded.
   const fileReady = allInBatch.some(inFeedFile)
   const toMark = allInBatch.filter(awaitsManualUpload).map((r) => r.id)
   const feedIds = [

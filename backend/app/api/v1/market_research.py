@@ -31,6 +31,7 @@ from app.services.market_research_service import (
     _detect_sentinel_prices,
     _metric_value,
     _flag_sentinel_prices,
+    related_catalog_rows,
 )
 from app.config import settings
 from workers.tasks.market_research import process_market_research
@@ -208,10 +209,11 @@ async def list_reports(
     db: DbSession,
     limit: int = 20,
     offset: int = 0,
+    account_id: Optional[UUID] = None,
 ):
     """List market research reports for the organization."""
     service = MarketResearchService(db)
-    reports = await service.list_reports(organization.id, limit, offset)
+    reports = await service.list_reports(organization.id, limit, offset, account_id)
 
     return [
         MarketResearchListItem(
@@ -260,7 +262,7 @@ async def refresh_report(
     from app.models.amazon_account import AmazonAccount
     from app.models.market_research import MarketResearchReport
     from app.services.market_research_service import _fetch_product_data
-    from app.services.market_research_service import _backfill_missing_prices_from_catalog
+    from app.services.market_search_evidence import fill_saved_market_rows
 
     result = await db.execute(
         sa_select(MarketResearchReport)
@@ -351,7 +353,7 @@ async def refresh_report(
     product_snapshot = dict(report.product_snapshot or {})
     all_snapshots = ([product_snapshot] if product_snapshot else []) + refreshed_competitors
     _backfill_missing_prices(client, all_snapshots)
-    await _backfill_missing_prices_from_catalog(db, report.account_id, all_snapshots)
+    await fill_saved_market_rows(db, account, all_snapshots)
     _flag_sentinel_prices(all_snapshots)
     if product_snapshot:
         report.product_snapshot = product_snapshot
@@ -459,8 +461,14 @@ def _fill_reference_from_helium(item: dict, organization_id: UUID, country: str)
             item[key] = value
             item.setdefault("metric_sources", {})[key] = "helium10"
             filled.append(key)
+    # Optional modeled estimates can arrive alongside the same strict
+    # listing response. No additional requests or sales extrapolation.
+    for key in ("estimated_monthly_sales", "estimated_revenue"):
+        if item.get(key) is None and metrics.get(key) is not None:
+            item[key] = metrics[key]
+            filled.append(key)
     if filled:
-        item["helium10_fields"] = sorted(filled)
+        item["helium10_fields"] = sorted(set(item.get("helium10_fields") or []) | set(filled))
     if any(item.get(k) is None for k in _REFERENCE_FIELDS):
         item["enrichment_status"] = "no_data"
 
@@ -512,7 +520,7 @@ async def market_search(
     from app.core.amazon.sp_api_client import SPAPIClient, resolve_marketplace
     from app.core.amazon.credentials import resolve_credentials
     from app.models.user import Organization
-    from app.models.product import Product
+    from app.services.market_search_evidence import fill_saved_market_rows
 
     reference = _reference_asin(data)
 
@@ -549,28 +557,6 @@ async def market_search(
             detail=f"Failed to connect to Amazon SP-API: {e}",
         )
 
-    async def _load_internal_price_fallbacks(asins: List[str]) -> dict[str, float]:
-        """Return saved account catalog prices for ASINs already known internally."""
-        normalized = list(dict.fromkeys(asin.upper() for asin in asins if asin))
-        if not normalized or account.account_type.value != "seller":
-            return {}
-
-        result = await db.execute(
-            sa_select(Product.asin, Product.current_price)
-            .where(
-                Product.account_id == account.id,
-                Product.asin.in_(normalized),
-                Product.is_active.is_(True),
-                Product.current_price.is_not(None),
-            )
-        )
-        prices: dict[str, float] = {}
-        for asin, current_price in result.all():
-            price = _coerce_positive_price(current_price)
-            if price is not None:
-                prices[str(asin).upper()] = price
-        return prices
-
     async def _priced_results(items: List[dict], limit: int, *, selected=False) -> List[dict]:
         """Return up to ``limit`` catalog results, enriching with Pricing API data when possible.
 
@@ -601,13 +587,6 @@ async def market_search(
                 )
                 price_map = {}
 
-        still_missing = [
-            asin
-            for asin in missing_price_asins
-            if price_map.get(str(asin).upper()) is None
-        ]
-        internal_price_map = {} if selected else await _load_internal_price_fallbacks(still_missing)
-
         enriched_items: List[dict] = []
         for item in items[:limit]:
             enriched = dict(item)
@@ -615,10 +594,6 @@ async def market_search(
                 price = price_map.get(str(enriched.get("asin", "")).upper())
                 if price is not None:
                     enriched["price"] = float(price)
-            if enriched.get("price") is None:
-                price = internal_price_map.get(str(enriched.get("asin", "")).upper())
-                if price is not None:
-                    enriched["price"] = price
 
             if enriched.get("price") is None:
                 _mark_missing_price(
@@ -642,6 +617,14 @@ async def market_search(
         if selected:
             await _complete_reference(db, account, enriched_items[0], data.enrich_asin)
             return enriched_items
+        # Also use dated, marketplace-scoped observations for related rows,
+        # even on Vendor accounts without the seller-only Pricing API.
+        await fill_saved_market_rows(db, account, enriched_items)
+        for item in enriched_items:
+            if item.get("price") is not None:
+                item.pop("price_unavailable_reason", None)
+            item["missing_data"] = [k for k in (*_REFERENCE_FIELDS, "bsr") if item.get(k) is None] or None
+
         # A single-ASIN search must never fan out to paid related lookups.
         if reference:
             return enriched_items
@@ -696,7 +679,7 @@ async def market_search(
                 except Exception as exc:
                     logger.warning("Related product lookup unavailable (%s)", type(exc).__name__)
                     related = []
-                related = [r for r in related if r.get("asin") and r["asin"].upper() != reference]
+                related = related_catalog_rows(product, related)
                 results.extend(await _priced_results(related, limit=MARKET_SEARCH_RESULT_LIMIT - 1))
         else:
             # keyword or brand search

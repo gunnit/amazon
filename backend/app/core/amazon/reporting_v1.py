@@ -55,6 +55,8 @@ def _predicate(field, value):
 class ReportingV1:
     """Resolve a saved regional profile to exactly one authorized advertiser."""
 
+    reports = REPORTS
+
     def __init__(self, client, account_type):
         self.client = client
         self.country = _country(client.marketplace_country)
@@ -116,7 +118,7 @@ class ReportingV1:
         return self.advertiser
 
     def query(self, kind):
-        _check(kind in REPORTS, "INVALID_REPORT_TYPE")
+        _check(kind in self.reports, "INVALID_REPORT_TYPE")
         product, grain = kind.split("_", 1)
         fields = [
             "date.value", "advertiserAccount.id", "campaign.country", "adProduct.value",
@@ -156,7 +158,7 @@ class ReportingV1:
         return success[0]["report"]
 
     def submit(self, profile, kind, start, end):
-        _check(isinstance(kind, str) and kind in REPORTS, "INVALID_REPORT_TYPE")
+        _check(isinstance(kind, str) and kind in self.reports, "INVALID_REPORT_TYPE")
         _check(0 <= (end - start).days < 120, "INVALID_DATE_RANGE")
         with _LOCK:
             wait = _COOLDOWN.get(self.client.client_id, 0) - time.monotonic()
@@ -183,7 +185,7 @@ class ReportingV1:
 
     def retrieve(self, profile, receipt):
         items = receipt.split(":")
-        _check(len(items) == 4 and items[0] == "v1" and items[1] in REPORTS
+        _check(len(items) == 4 and items[0] == "v1" and items[1] in self.reports
                and re.fullmatch(r"[0-9a-f]{16}", items[2]) and re.fullmatch(r"[a-zA-Z0-9_.-]+", items[3]))
         _, kind, _, report_id = items
         self.resolve(profile)
@@ -208,10 +210,9 @@ class ReportingV1:
         self.client.report_creation_times[receipt] = created
         return report
 
-    def normalize(self, profile, kind, row):
-        """Return one scheduler row. Only the one native SP window is populated."""
+    def _validate_scope(self, profile, kind, row):
         advertiser = self.resolve(profile)
-        product, grain = kind.split("_", 1)
+        product = kind.split("_", 1)[0]
         _check(isinstance(row, dict) and row.get("advertiserAccount.id") == advertiser
                and row.get("campaign.country") == self.country
                and str(row.get("adProduct.value")).upper().replace(" ", "_") == PRODUCTS[product]
@@ -221,6 +222,11 @@ class ReportingV1:
             _check(date.fromisoformat(row["date.value"]).isoformat() == row["date.value"])
         except ValueError as exc:
             raise AmazonAPIError("Invalid Ads report date", error_code="INCOMPLETE_ADS_REPORT") from exc
+
+    def normalize(self, profile, kind, row):
+        """Return one scheduler row. Only the one native SP window is populated."""
+        self._validate_scope(profile, kind, row)
+        product, grain = kind.split("_", 1)
         result = {"_reporting_v1": True, "date": row["date.value"], "campaignId": str(row["campaign.id"])}
         if grain == "campaigns":
             result.update(campaignName=row.get("campaign.name"), campaignStatus=row.get("campaign.deliveryStatus"))

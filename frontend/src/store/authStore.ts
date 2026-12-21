@@ -1,8 +1,27 @@
+import { isAxiosError } from 'axios'
 import { create } from 'zustand'
 import { persist } from 'zustand/middleware'
 import type { User } from '@/types'
 import { authApi } from '@/services/api'
 import type { OrganizationWithRole } from '@/services/api'
+
+// A short network interruption or a service restart can affect just one of
+// these two GETs. Retry that check only, without reissuing login or rotation.
+async function verifySessionRead<T>(read: () => Promise<T>): Promise<T> {
+  try {
+    return await read()
+  } catch (error) {
+    if (!isAxiosError(error)) throw error
+    const transient = error.response
+      ? [408, 502, 503, 504].includes(error.response.status)
+      : ['ERR_NETWORK', 'ECONNABORTED', 'ETIMEDOUT'].includes(error.code ?? '')
+    const token = localStorage.getItem('access_token')
+    if (!transient || !token) throw error
+    await new Promise(resolve => setTimeout(resolve, 600))
+    if (localStorage.getItem('access_token') !== token) throw error
+    return read()
+  }
+}
 
 interface AuthState {
   user: User | null
@@ -41,8 +60,8 @@ export const useAuthStore = create<AuthState>()(
           // /auth/me works, we authenticate and let the dashboard refetch org
           // data lazily.
           const [userResult, orgResult] = await Promise.allSettled([
-            authApi.getCurrentUser(),
-            authApi.getOrganization(),
+            verifySessionRead(authApi.getCurrentUser),
+            verifySessionRead(authApi.getOrganization),
           ])
 
           if (userResult.status === 'rejected') {
@@ -100,7 +119,7 @@ export const useAuthStore = create<AuthState>()(
         set({ isLoading: true })
         try {
           const [user, organization] = await Promise.all([
-            authApi.getCurrentUser(), authApi.getOrganization(),
+            verifySessionRead(authApi.getCurrentUser), verifySessionRead(authApi.getOrganization),
           ])
           set({
             user,

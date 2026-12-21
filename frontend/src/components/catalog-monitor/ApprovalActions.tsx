@@ -22,20 +22,15 @@ function Spinner({ on, icon: Icon }: { on: boolean; icon: typeof Check }) {
   return on ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Icon className="mr-2 h-4 w-4" />
 }
 
-/**
- * Approva, Rifiuta and Invia ad Amazon on the selection. Sending always asks first,
- * also when the list says nothing is sendable: the list may be older than the server.
- */
+/** A confirmation covers only the exact IDs eligible when the dialog opens. */
 export function ApprovalActions({ chosen, pending, busy, onApprove, onReject, onSubmit, t }: Props) {
-  const [confirm, setConfirm] = useState(false)
+  const [confirmIds, setConfirmIds] = useState<string[]>([])
   const ids = chosen.map((r) => r.id)
-  const sendable = chosen.filter(willSubmit).length
-  const body =
-    sendable === 0
-      ? t('cm.approvals.confirmNone')
-      : sendable === 1
-        ? t('cm.approvals.confirmBodyOne')
-        : t('cm.approvals.confirmBody', { count: sendable })
+  const sendable = chosen.filter(willSubmit).map((r) => r.id)
+  const ready = confirmIds.filter(id => sendable.includes(id))
+  const body = ready.length === 1
+    ? t('cm.approvals.confirmBodyOne')
+    : t('cm.approvals.confirmBody', { count: ready.length })
 
   return (
     <div className="sticky top-0 z-10 flex flex-wrap items-center justify-between gap-3 rounded-md border bg-background px-4 py-2">
@@ -46,7 +41,7 @@ export function ApprovalActions({ chosen, pending, busy, onApprove, onReject, on
         <AdminButton
           adminOnlyTitle={t('cm.approvals.adminOnly')}
           onClick={() => onApprove(ids)}
-          disabled={chosen.length === 0 || busy}
+          disabled={!chosen.some(r => r.status === 'valid' || r.status === 'file_only') || busy}
         >
           <Spinner on={pending.approve} icon={Check} />
           {t('cm.approvals.approve')}
@@ -57,23 +52,23 @@ export function ApprovalActions({ chosen, pending, busy, onApprove, onReject, on
         </Button>
         <AdminButton
           adminOnlyTitle={t('cm.approvals.adminOnly')}
-          onClick={() => setConfirm(true)}
-          disabled={chosen.length === 0 || busy}
+          onClick={() => setConfirmIds(sendable)}
+          disabled={sendable.length === 0 || busy}
         >
           <Spinner on={pending.submit} icon={Send} />
           {t('cm.approvals.submit')}
         </AdminButton>
       </div>
       <ConfirmDialog
-        open={confirm}
-        onOpenChange={setConfirm}
+        open={ready.length > 0}
+        onOpenChange={open => { if (!open) setConfirmIds([]) }}
         title={t('cm.approvals.confirmTitle')}
         description={
           <>
             {body}
-            {sendable > 0 && chosen.length > sendable && (
+            {chosen.length > ready.length && (
               <span className="mt-2 block">
-                {t('cm.approvals.confirmSkipped', { count: chosen.length - sendable })}
+                {t('cm.approvals.confirmSkipped', { count: chosen.length - ready.length })}
               </span>
             )}
           </>
@@ -81,8 +76,8 @@ export function ApprovalActions({ chosen, pending, busy, onApprove, onReject, on
         confirmLabel={t('cm.approvals.submit')}
         cancelLabel={t('common.cancel')}
         onConfirm={() => {
-          setConfirm(false)
-          onSubmit(ids)
+          setConfirmIds([])
+          if (ready.length && !busy) onSubmit(ready)
         }}
       />
     </div>

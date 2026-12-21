@@ -376,11 +376,29 @@ test('login errors remain visible, preserve the email and distinguish a service 
   }
 })
 
-test('temporary auth failures can be retried without losing credentials', async ({ page }) => {
+test('a rolling restart retries only the unavailable check and preserves the report URL', async ({ page }) => {
   await localData(page)
+  const calls = { user: 0, org: 0 }
+  page.on('request', req => {
+    if (req.url().endsWith('/auth/me')) calls.user++
+    if (req.url().endsWith('/auth/organization')) calls.org++
+  })
   await page.route('**/auth/organization', route => route.fulfill({ status: 503, json: {} }), { times: 1 })
+  await page.goto('/performance?tab=inventory&account_id=' + id)
+  await expect(page.getByRole('tab', { name: 'Esportazione' })).toBeVisible()
+  await expect(page).toHaveURL(new RegExp('tab=inventory&account_id=' + id))
+  expect(calls.org).toBe(calls.user + 1)
+  expect(await page.evaluate(() => localStorage.getItem('refresh_token'))).toBe('fixture-refresh')
+})
+
+test('ongoing auth failure hides data until both checks succeed', async ({ page }) => {
+  await localData(page)
+  let recovering = false
+  await page.route('**/auth/organization', route => recovering
+    ? route.fallback() : route.fulfill({ status: 503, json: {} }))
   await page.goto('/accounts')
   await expect(page.getByRole('alert')).toContainText(/verificare la sessione/)
+  recovering = true
   await expect(page.locator('main')).not.toContainText('Vendor Test')
   expect(await page.evaluate(() => !!localStorage.getItem('refresh_token'))).toBe(true)
   await page.getByRole('button', { name: 'Riprova' }).click()

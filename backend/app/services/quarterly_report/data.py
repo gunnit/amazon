@@ -153,9 +153,6 @@ def presentation_figures(data: QuarterData) -> QuarterData:
     if data.currency_code is None:
         coverage_note += "\n" + t(scope.language, "presentation_currency")
 
-    catalogue = data.catalogue or {}
-    states = catalogue.get("states") or {}
-    anomalies = sum(int(n) for n in (catalogue.get("open_anomalies") or {}).values())
     allowed_metrics = {(key, data.currency_code or unit) if unit == "EUR" else (key, unit)
                        for key, unit, _ in KPI_SPECS}
     return QuarterData(
@@ -164,12 +161,7 @@ def presentation_figures(data: QuarterData) -> QuarterData:
               if (metric.key, metric.unit) in allowed_metrics and metric.provenance in {"actual", "estimated"}],
         monthly=[{key: row.get(key) for key in ("month", "revenue", "revenue_last_year", "label")}
                  for row in data.monthly],
-        catalogue={
-            "states": {state: int(states.get(state, 0)) for state in QUALITY_STATES},
-            "total": int(catalogue.get("total") or 0),
-            "as_of": catalogue.get("as_of"),
-            "open_anomalies": {"total": anomalies} if anomalies else {},
-        },
+        catalogue={},
         accounts=[{"country": country} for country in known_countries],
         coverage_note=coverage_note, top_asins=[], bottom_asins=[], search_terms=[], competitors=[], data_gaps=[],
         partial_ads_amounts=data.partial_ads_amounts, currency_code=data.currency_code,
@@ -731,7 +723,7 @@ def _kpi_gaps(lang: str, label: str, totals: PeriodTotals, filtered: bool) -> li
     return gaps
 
 
-async def collect_quarter_data(db, scope: QuarterScope) -> QuarterData:
+async def collect_quarter_data(db, scope: QuarterScope, *, include_catalogue: bool = False) -> QuarterData:
     """Every figure of the quarterly review for ``scope``.
 
     Raises ValueError for a quarter outside 1-4 or a scope without accounts.
@@ -801,18 +793,20 @@ async def collect_quarter_data(db, scope: QuarterScope) -> QuarterData:
     if currency is None:
         gaps.append(t(lang, "presentation_currency"))
 
-    snapshots = await fetch_quality_states(db, account_ids, scope_asins)
-    states = {state: 0 for state in QUALITY_STATES}
-    for row in snapshots:
-        states[_quality_state(row.components)] += 1
-    catalogue = {
-        "states": states,
-        "total": len(snapshots),
-        "as_of": max((row.snapshot_date for row in snapshots), default=None),
-        "open_anomalies": await fetch_open_anomalies(db, account_ids, scope_asins),
-    }
-    if not snapshots:
-        gaps.append(t(lang, "gap_catalogue_empty"))
+    # Current listing checks are an internal diagnostic, unrelated to historical sales.
+    # Skip the scans and anomaly queries on all client exports.
+    catalogue = {}
+    if include_catalogue:
+        snapshots = await fetch_quality_states(db, account_ids, scope_asins)
+        states = {state: 0 for state in QUALITY_STATES}
+        for row in snapshots:
+            states[_quality_state(row.components)] += 1
+        catalogue = {
+            "states": states,
+            "total": len(snapshots),
+            "as_of": max((row.snapshot_date for row in snapshots), default=None),
+            "open_anomalies": await fetch_open_anomalies(db, account_ids, scope_asins),
+        }
 
     kpis = build_kpis(totals["current"], totals["previous"], totals["last_year"])
     if currency:

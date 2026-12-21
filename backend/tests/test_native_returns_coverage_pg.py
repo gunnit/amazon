@@ -317,4 +317,7 @@ async def test_return_title_uses_the_returning_account_without_dropping_unlisted
         ("ITEM", "Biscotti al cacao", 4), ("UNLISTED", None, 2),
     ]
     assert (await analyze(scope, [seller])).top_asins_by_returns[0].title == "Galletas de cacao"
-    assert (await analyze(scope, [vendor, seller])).top_asins_by_returns[0].quantity_returned == 5
+    assert all(row.marketplace_countries == ["IT"] for row in vendor_rows)
+    combined = (await analyze(scope, [vendor, seller, empty])).top_asins_by_returns[0]
+    assert combined.quantity_returned == 5
+    assert combined.marketplace_countries == ["ES", "IT"]

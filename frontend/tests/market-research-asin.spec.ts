@@ -219,3 +219,29 @@ test('product lookups are discarded on ASIN and account changes, including a lat
   await preview.getByRole('button', { name: 'Genera Analisi' }).click()
   expect((await generate).postDataJSON()).toEqual({ source_asin: asin, account_id: 'account-uk', language: 'it' })
 })
+
+
+test('fills a selected competitor on demand without changing the sample or replacing measured values', async ({ page }) => {
+  const requests = await setup(page, [item, other], 'it', true)
+  await search(page, asin)
+  const second = page.getByRole('row').filter({ hasText: other.asin })
+  await second.getByRole('radio').click()
+  await page.route('**/api/v1/market-research/market-search', route => {
+    const body = route.request().postDataJSON()
+    requests.push(body)
+    return route.fulfill({ json: { results: [
+      item, { ...other, price: 17.90, review_count: 339, rating: 4.3, metric_sources: { rating: 'helium10' },
+        estimated_monthly_sales: 364, helium10_fields: ['rating', 'estimated_monthly_sales'] },
+    ] } })
+  })
+  const panel = page.getByRole('region', { name: 'Riferimento selezionato' })
+  await page.getByRole('button', { name: 'Completa dati ASIN' }).click()
+  await expect(second).toContainText(/4,3/)
+  await expect(second).toContainText('364 unità/mese')
+  await expect(panel).toContainText(/8,00\s*€/)
+  await expect(panel).toContainText('Helium 10')
+  await expect(panel.getByText('0', { exact: true })).toBeVisible()
+  await expect(page.getByRole('row').filter({ hasText: asin })).toContainText(/15,39\s*€/)
+  expect(requests).toHaveLength(2)
+  expect(requests[1]).toMatchObject({ query: other.asin, reference_only: true, enrich_asin: true })
+})

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { useIsMutating, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { DEMO_ACCOUNT, DEMO_ID } from '@/lib/demoAccount'
 import { useSearchParams } from 'react-router-dom'
 import {
   AlertCircle, AlertTriangle, ArrowRight, BarChart3, ChevronRight, Download, FileSpreadsheet,
@@ -394,6 +395,11 @@ export default function BrandAnalysis() {
           <h1 className="text-2xl font-semibold tracking-tight sm:text-3xl">{t('brandAnalysis.title')}</h1>
           <p className="mt-1.5 text-sm text-muted-foreground">{t('brandAnalysis.subtitle')}</p>
         </div>
+        {!selectedJobId && (
+          <Button type="button" variant="outline" disabled={busy} onClick={() => setSearch({ demo: '1' })}>
+            <Store className="mr-2 size-4" /> {DEMO_ACCOUNT.account_name}
+          </Button>
+        )}
         {selectedJobId && (
           <Button type="button" variant="outline" className={ghostButton} disabled={busy} onClick={() => openReport(null)}>
             <Plus className="size-4" /> {t('brandAnalysis.newAnalysis')}
@@ -451,12 +457,13 @@ export default function BrandAnalysis() {
                   <Label htmlFor="brand-account">{t('brandAnalysis.field.account')}</Label>
                   <Select value={dataSource === 'internal' ? selectedAccountObj?.id || 'none' : 'none'}
                     disabled={busy || !accounts?.length}
-                    onValueChange={id => { setAccountChoice(id); setFormError('') }}>
+                    onValueChange={id => { if (id === DEMO_ID) return setSearch({ demo: '1' }); setAccountChoice(id); setFormError('') }}>
                     <SelectTrigger id="brand-account" className="text-left [&>svg]:shrink-0">
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent className="max-w-[min(90vw,600px)]">
                       <SelectItem value="none">{t('brandAnalysis.field.accountPlaceholder')}</SelectItem>
+                      <SelectItem value={DEMO_ID}>{DEMO_ACCOUNT.account_name} · Vendor IT</SelectItem>
                       {accounts?.map(account => (
                         <SelectItem key={account.id} value={account.id}>
                           {account.account_name}

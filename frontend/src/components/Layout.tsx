@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useLayoutEffect, useState } from 'react'
 import * as Dialog from '@radix-ui/react-dialog'
 import { useQueryClient } from '@tanstack/react-query'
 import { useFilterStore } from '@/store/filterStore'
@@ -28,6 +28,7 @@ import {
 import { Button } from '@/components/ui/button'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { useAuthStore } from '@/store/authStore'
+import { DEMO_ACCOUNT, demoPaths, isDemoRoute } from '@/lib/demoAccount'
 import { cn } from '@/lib/utils'
 import { ChartGradients } from '@/lib/chart-theme'
 import { ThemeToggle } from '@/components/ThemeToggle'
@@ -93,7 +94,15 @@ export default function Layout() {
   const navigate = useNavigate()
   const { user, organization, logout, isLoading } = useAuthStore()
   const queryClient = useQueryClient()
-  const { t } = useTranslation()
+  const { t, language } = useTranslation()
+  const demo = isDemoRoute(location)
+  useLayoutEffect(() => {
+    if (demo) window.scrollTo(0, 0)
+  }, [demo, location.pathname])
+
+  const groups = demo ? navGroups.map(group => ({
+    ...group, items: group.items.filter(item => demoPaths.includes(item.href)),
+  })).filter(group => group.items.length) : navGroups
 
   const handleLogout = async () => {
     if (isLoading) return
@@ -122,7 +131,7 @@ export default function Layout() {
             </Dialog.Close>
           </div>
           <nav className="min-h-0 flex-1 overflow-y-auto px-3 py-4">
-            {navGroups.map((group, groupIndex) => (
+            {groups.map((group, groupIndex) => (
               <div key={group.key} className={cn(groupIndex > 0 && 'mt-6')}>
                 <p className="px-3 pb-1.5 font-mono text-[10px] font-semibold uppercase tracking-[0.18em] text-muted-foreground/70">
                   {t(group.key)}
@@ -133,7 +142,7 @@ export default function Layout() {
                     return (
                       <Link
                         key={item.key}
-                        to={item.href}
+                        to={demo ? item.href + '?demo=1' : item.href}
                         onClick={() => setSidebarOpen(false)}
                         aria-current={isActive ? 'page' : undefined}
                         className={cn(
@@ -164,13 +173,13 @@ export default function Layout() {
   )
 
   return (
-    <div className="min-h-screen bg-background">
+    <div className="min-h-screen bg-background" data-demo={demo || undefined}>
       <ChartGradients />
 
       {/* Desktop sidebar */}
       <div
         className={cn(
-          "hidden lg:fixed lg:inset-y-0 lg:flex lg:flex-col transition-[width] duration-300",
+          "hidden lg:fixed lg:inset-y-0 lg:flex lg:flex-col transition-[width] duration-300 print:!hidden",
           sidebarCollapsed ? "lg:w-16" : "lg:w-64"
         )}
       >
@@ -197,7 +206,7 @@ export default function Layout() {
             </Button>
           </div>
           <nav className={cn('min-h-0 flex-1 overflow-y-auto py-4', sidebarCollapsed ? 'px-2' : 'px-3')}>
-            {navGroups.map((group, groupIndex) => (
+            {groups.map((group, groupIndex) => (
               <div key={group.key} className={cn(groupIndex > 0 && 'mt-6')}>
                 {!sidebarCollapsed ? (
                   <p className="px-3 pb-1.5 font-mono text-[10px] font-semibold uppercase tracking-[0.18em] text-muted-foreground/70">
@@ -212,7 +221,7 @@ export default function Layout() {
                     return (
                       <Link
                         key={item.key}
-                        to={item.href}
+                        to={demo ? item.href + '?demo=1' : item.href}
                         title={sidebarCollapsed ? t(item.key) : undefined}
                         aria-current={isActive ? 'page' : undefined}
                         className={cn(
@@ -252,10 +261,10 @@ export default function Layout() {
               {!sidebarCollapsed && (
                 <div className="flex-1 min-w-0">
                   <p className="truncate text-xs font-medium text-foreground">
-                    {user?.full_name || user?.email}
+                    {demo ? DEMO_ACCOUNT.account_name : user?.full_name || user?.email}
                   </p>
                   <p className="mt-0.5 truncate font-mono text-[10px] uppercase tracking-[0.12em] text-muted-foreground">
-                    {organization?.name}
+                    {demo ? 'Vendor · IT' : organization?.name}
                   </p>
                 </div>
               )}
@@ -277,18 +286,27 @@ export default function Layout() {
       {/* Main content */}
       <div
         className={cn(
-          "lg:pl-64 transition-[padding] duration-300",
+          "lg:pl-64 transition-[padding] duration-300 print:!pl-0",
           sidebarCollapsed && "lg:pl-16"
         )}
       >
         {/* Top bar */}
-        <header className="sticky top-0 z-30 flex items-center h-16 px-4 bg-card border-b lg:px-8">
+        <header className="print:hidden sticky top-0 z-30 flex items-center h-16 px-4 bg-card border-b lg:px-8">
           {mobileNavigation}
           <div className="flex-1" />
           <div className="flex items-center gap-4">
-            <NotificationBell />
+            {demo ? (
+              <div className="flex items-center gap-3">
+                <span className="text-xs font-semibold text-teal-700 dark:text-teal-300">
+                  {language === 'it' ? 'Demo · Dati simulati' : 'Demo · Simulated data'}
+                </span>
+                <Link className="text-xs underline underline-offset-4" to={location.pathname}>
+                  {language === 'it' ? 'Esci dalla demo' : 'Exit demo'}
+                </Link>
+              </div>
+            ) : <NotificationBell />}
             <ThemeToggle />
-            <Popover>
+            {!demo && <Popover>
               <PopoverTrigger asChild>
                 <button className="hidden sm:flex items-center gap-2 text-sm rounded-md px-3 py-1.5 hover:bg-muted transition-colors">
                   <span className="text-muted-foreground">{t('nav.organization')}</span>
@@ -318,13 +336,13 @@ export default function Layout() {
                   {t('nav.logout')}
                 </button>
               </PopoverContent>
-            </Popover>
+            </Popover>}
           </div>
         </header>
 
         {/* Page content */}
         <main className="min-w-0 p-4 lg:p-8">
-          <Outlet />
+          <Outlet key={demo ? location.pathname : undefined} />
         </main>
       </div>
     </div>

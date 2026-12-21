@@ -498,3 +498,32 @@ async def test_incomplete_vendor_attribution_keeps_existing_report(report, field
     service._upsert_advertising_metrics.assert_not_awaited()
     service._upsert_advertising_asin_metrics.assert_not_awaited()
     service.db.execute.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_campaign_search_terms_recheck_account_ownership_and_support_before_provider(monkeypatch):
+    from app.services import campaign_search_terms as terms
+
+    thread = AsyncMock(return_value=object())
+    monkeypatch.setattr(terms, "run_in_threadpool", thread)
+    org = SimpleNamespace(id=uuid4())
+    with Session(campaign_engine()) as session:
+        db = SimpleNamespace(execute=AsyncMock(side_effect=session.execute))
+        account = AmazonAccount(organization_id=org.id, account_name="Demo", account_type=AccountType.SELLER,
+                                marketplace_id="IT", marketplace_country="IT", advertising_profile_id="1234",
+                                advertising_refresh_token_encrypted="fixture")
+        session.add(account)
+        session.flush()
+        session.add_all([AdvertisingCampaign(account_id=account.id, campaign_id=campaign, campaign_type=campaign)
+                         for campaign in ("sp", "sd")])
+        session.flush()
+        day = date(2026, 11, 1)
+        assert await terms.campaign_search_terms(db, SimpleNamespace(id=uuid4()), account.id, "sp", day, day, True) is None
+        assert await terms.campaign_search_terms(db, org, uuid4(), "sp", day, day, False) is None
+        assert (await terms.campaign_search_terms(db, org, account.id, "sd", day, day, True)).status == "unavailable"
+        thread.assert_not_awaited()
+        assert await terms.campaign_search_terms(db, org, account.id, "sp", day, day, True) is thread.return_value
+        thread.assert_awaited_once_with(terms._request, account, org, "sp", "sp_search_terms", day, day, True)
+        account.is_active = False
+        session.flush()
+        assert await terms.campaign_search_terms(db, org, account.id, "sp", day, day, False) is None

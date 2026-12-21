@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
-import { Link, useNavigate } from 'react-router-dom'
+import { demoDestination } from '@/lib/demoAccount'
+import { Link, useLocation, useNavigate } from 'react-router-dom'
 import { useForm } from 'react-hook-form'
 import { zodResolver } from '@hookform/resolvers/zod'
 import { z } from 'zod'
@@ -19,6 +20,7 @@ export default function Login() {
   const [showWarmupHint, setShowWarmupHint] = useState(false)
   const [failure, setFailure] = useState<string | null>(null)
   const navigate = useNavigate()
+  const location = useLocation()
   const { toast } = useToast()
   const { login } = useAuthStore()
   const { t } = useTranslation()
@@ -59,7 +61,7 @@ export default function Login() {
         description: t('login.successDesc'),
         duration: 2500,
       })
-      navigate('/')
+      navigate(demoDestination(location.state), { replace: true })
     } catch (error: unknown) {
       const status = isAxiosError(error) ? error.response?.status : undefined
       setFailure(status === 401 ? 'login.failedDesc'

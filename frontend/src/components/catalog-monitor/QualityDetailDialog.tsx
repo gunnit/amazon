@@ -14,6 +14,7 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { catalogMonitorApi } from '@/services/api'
 import { apiErrorDetail } from '@/lib/apiError'
+import { getProductCodeType } from '@/lib/productCode'
 import type { TabProps } from '@/components/catalog/types'
 import { QUALITY_RULE_KEYS } from '@/types'
 import { TrafficLight } from './TrafficLight'
@@ -72,7 +73,7 @@ export function QualityDetailDialog({ accountId, asin, onClose, t, toast }: Prop
           <DialogTitle className="pr-6">{detail?.title ?? asin}</DialogTitle>
           <DialogDescription className="font-mono">
             {asin}
-            {detail?.sku ? ` · ${detail.sku}` : ''}
+            {detail?.sku ? ` · ${getProductCodeType(detail.sku)} ${detail.sku}` : ''}
           </DialogDescription>
         </DialogHeader>
 

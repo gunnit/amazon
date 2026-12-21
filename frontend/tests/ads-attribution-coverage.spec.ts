@@ -76,12 +76,18 @@ for (const { ads, retail, priorAds, priorRetail, start, end } of cases) {
     const organic = page.getByText('Vendite organiche', { exact: true }).first().locator('..')
     const organicShare = page.getByText('% Organico', { exact: true }).locator('..')
     const chart = page.getByRole('heading', { name: 'Vendite Advertising vs Organiche' })
-    await expect(total).toContainText(retail === 'none' ? 'n/d' : /1[.,]000/)
-    await expect(spend).toContainText(ads === 'none' ? 'n/d' : /75,00/)
-    await expect(paid).toContainText(ads === 'none' ? 'n/d' : /200,00/)
+    if (retail === 'none') await expect(total).toHaveCount(0)
+    else await expect(total).toContainText(/1[.,]000/)
+    if (ads === 'none') {
+      await expect(spend).toHaveCount(0)
+      await expect(paid).toHaveCount(0)
+    } else {
+      await expect(spend).toContainText(/75,00/)
+      await expect(paid).toContainText(/200,00/)
+    }
     if (retail === 'partial') await expect(total).toContainText('Totale dei report disponibili')
     if (ads === 'partial') await expect(paid).toContainText('Totale dei report disponibili')
-    if (retail !== 'full' || priorRetail !== 'full') await expect(total).not.toContainText('+100')
+    if (retail !== 'none' && (retail !== 'full' || priorRetail !== 'full')) await expect(total).not.toContainText('+100')
     if (ads === 'full' && priorAds === 'full') await expect(spend).toContainText('+100')
 
     if (ads === 'full' && retail === 'full') {
@@ -93,9 +99,8 @@ for (const { ads, retail, priorAds, priorRetail, start, end } of cases) {
       }
       await expect(chart).toBeVisible()
     } else {
-      await expect(organicShare).toContainText('n/d')
-      await expect(organic).toContainText('n/d')
-      await expect(organicShare).not.toContainText('100%')
+      await expect(organicShare).toHaveCount(0)
+      await expect(organic).toHaveCount(0)
       await expect(page.getByText(/^La ripartizione non è disponibile/)).toBeVisible()
       await expect(chart).toHaveCount(0)
       if (retail === 'none') await expect(page.getByText(/non sono stati importati report sulle vendite Retail/)).toBeVisible()

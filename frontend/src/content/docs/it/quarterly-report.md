@@ -9,20 +9,17 @@ Le slide, nell'ordine:
 1. Copertina, con trimestre, paesi e filtri usati.
 2. Indicatori chiave: ricavi, unità vendute, spesa pubblicitaria, vendite da pubblicità, ROAS, ACoS, TACOS, tasso di reso. Ognuno è confrontato con il **trimestre precedente** e con lo **stesso trimestre dell'anno prima**.
 3. Andamento mensile dei ricavi, con grafico.
-4. ASIN migliori e peggiori: i 10 per ricavi e i maggiori cali.
-5. Salute del catalogo: la distribuzione dei semafori di Qualità listing e le anomalie aperte (Protezione contenuti e Variazioni).
-6. Termini di ricerca da Brand Analytics, una slide per paese.
-7. Concorrenti monitorati: prezzo e BSR.
-8. Insight e azioni.
-9. Note sui dati: cosa manca e quali sono le fonti.
-
-Una sezione senza dati ha comunque la sua slide, con il messaggio «Nessun dato disponibile».
+4. Ricavi per ASIN, con i dieci prodotti che generano più fatturato e quelli con il calo maggiore.
+5. Termini di ricerca da Brand Analytics per paese, quando disponibili.
+6. Prezzo e BSR dei concorrenti monitorati, se disponibili.
+7. Note sulla copertura dei dati e sulle fonti.
+8. Risultati e azioni suggerite, se supportati dai dati.
 
 ## Generarlo
 
 Da **Performance**, nel riquadro **Report trimestrale**: scegli anno, trimestre, lingua (italiano o inglese) e almeno un account; ogni account è un paese. I filtri facoltativi sono **Brand**, **Categoria** e un elenco di **ASIN** (fino a 500, uno per riga o separati da virgola). Con **Genera report trimestrale** scarichi il file. Anche la Dashboard ha ora i filtri per brand e categoria.
 
-Per proiettare i risultati con il cliente sotto alias, attiva **Modalità presentazione**. Il file con suffisso `-presentation.pptx` contiene quattro slide con periodo e paesi, KPI e copertura dati, andamento mensile e totali del catalogo. I filtri selezionati si applicano ai dati aggregati. I nomi dei clienti e gli identificativi dei prodotti sono esclusi dal file.
+Per proiettare i risultati con il cliente sotto alias, attiva **Modalità presentazione**. Il file con suffisso `-presentation.pptx` contiene tre slide con periodo e paesi, KPI e copertura dei dati, andamento mensile. I filtri selezionati si applicano ai dati aggregati. I nomi dei clienti e gli identificativi dei prodotti sono esclusi dal file.
 
 ## Programmarlo
 
@@ -34,7 +31,7 @@ Ogni cifra ha un'etichetta sulla fonte: **Dato effettivo** (report Amazon: Vendo
 
 ## Insight con l'intelligenza artificiale
 
-Gli insight sono scritti dall'intelligenza artificiale quando il servizio è disponibile. Quando i crediti sono finiti o il servizio non risponde, il report **non si ferma**: usa insight generati da regole sui dati (ricavi in calo, schede rosse, anomalie aperte, ASIN in calo, TACOS, concorrenti, termini di ricerca, resi). Il sottotitolo della slide dice quale dei due è stato usato.
+Quando il servizio è disponibile, l’intelligenza artificiale elabora i risultati del trimestre. Se il servizio non risponde o i crediti sono esauriti, il report applica regole ai dati disponibili su ricavi, variazioni per ASIN, TACoS, concorrenti, termini di ricerca e resi.
 
 ## Dati che possono mancare
 

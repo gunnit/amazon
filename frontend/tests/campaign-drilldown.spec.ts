@@ -274,3 +274,41 @@ test('a direct presentation link masks campaign identifiers on the first render 
   await expect(page.getByRole('heading', { name })).toBeVisible()
   await expect(page).not.toHaveURL(/presentation=1/)
 })
+
+test('search terms request one scoped Ads report on click and mask customer searches in presentation mode', async ({ page }) => {
+  const submits: string[] = []
+  await page.route('**/advertising/campaigns/*/search-terms?*', route => {
+    const url = new URL(route.request().url())
+    expect(route.request().method()).toBe('POST')
+    expect(url.searchParams.get('account_id')).toBe(account)
+    expect(url.searchParams.get('start_date')).toBe(start)
+    expect(url.searchParams.get('end_date')).toBe(end)
+    submits.push(url.searchParams.get('submit') || 'missing')
+    return route.fulfill({ json: submits.length === 1 ? { status: 'pending' } : {
+      status: 'ready', total: 1, currency: 'EUR',
+      items: [{ term: 'private customer search', clicks: 21, spend: '10.25', sales: '43.80', orders: 4 }],
+    } })
+  })
+  await page.goto(`/advertising/campaigns/${account}/${campaignId}?start_date=${start}&end_date=${end}&presentation=1`)
+  await page.getByRole('tab', { name: 'Termini di ricerca' }).click()
+  expect(submits).toEqual([])
+  await page.getByRole('button', { name: 'Richiedi report Amazon Ads' }).click()
+  await expect(page.getByRole('row', { name: /Ricerca 1/ })).toContainText('10,25 €', { timeout: 15000 })
+  expect(submits).toEqual(['true', 'false'])
+  expect(await page.locator('main').innerHTML()).not.toContain('private customer search')
+  await page.getByRole('switch', { name: 'Maschera identificativi campagna' }).click()
+  await expect(page.getByRole('row', { name: /private customer search/ })).toContainText('43,80 €')
+  expect(submits).toEqual(['true', 'false'])
+})
+
+test('unavailable Ads searches do not fall back to keywords or Brand Analytics', async ({ page }) => {
+  await page.route('**/advertising/campaigns/*/search-terms?*', route => route.fulfill({ json: { status: 'unavailable' } }))
+  await page.goto(`/advertising/campaigns/${account}/${campaignId}?start_date=${start}&end_date=${end}`)
+  await page.getByRole('tab', { name: 'Termini di ricerca' }).click()
+  await page.getByRole('button', { name: 'Richiedi report Amazon Ads' }).click()
+  await expect(page.getByText(/Report Amazon Ads non disponibile/)).toBeVisible()
+  await expect(page.getByText(keyword)).toHaveCount(0)
+  await page.goto(`/advertising/campaigns/${account}/2401?start_date=${start}&end_date=${end}`)
+  await expect(page.getByRole('tab', { name: 'Per giorno' })).toBeVisible()
+  await expect(page.getByRole('tab', { name: 'Termini di ricerca' })).toHaveCount(0)
+})

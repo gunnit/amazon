@@ -10,7 +10,6 @@ sys.path.insert(0, str(ROOT))
 
 from app.core.amazon.sp_api_client import SPAPIClient
 from app.services.market_research_service import (
-    _backfill_missing_prices_from_catalog,
     _detect_sentinel_prices,
     _fetch_product_data,
     _flag_sentinel_prices,
@@ -441,23 +440,45 @@ def test_flag_sentinel_prices_clears_stale_flag():
 
 @pytest.mark.asyncio
 async def test_backfill_missing_prices_from_saved_catalog():
+    from datetime import date
+    from app.models.amazon_account import AccountType
+    from app.services.market_search_evidence import fill_saved_market_rows
+
     class FakeResult:
         def all(self):
-            return [("B0KNOWN", Decimal("22.30"))]
+            return [
+                SimpleNamespace(asin="B0KNOWN", price=Decimal("22.30"), rating=4.7, review_count=0,
+                                source="catalog", observed=date.today()),
+                SimpleNamespace(asin="B0EXISTING", price=Decimal("34.00"), rating=4.2, review_count=123,
+                                source="competitor_history", observed=date.today()),
+            ]
 
     class FakeDb:
-        async def execute(self, _stmt):
+        calls = 0
+
+        async def execute(self, stmt):
+            self.calls += 1
+            # The batch SQL must resolve the competitor-history join.
+            assert "JOIN competitors" in str(stmt)
             return FakeResult()
 
     snapshots = [
         {"asin": "B0KNOWN", "price": None},
         {"asin": "B0EXISTING", "price": 12.99},
+        {"asin": "B0UNKNOWN"},
     ]
+    db = FakeDb()
+    account = SimpleNamespace(account_type=AccountType.SELLER, organization_id=uuid4(),
+                              id=uuid4(), marketplace_country="IT")
+    await fill_saved_market_rows(db, account, snapshots)
 
-    await _backfill_missing_prices_from_catalog(FakeDb(), uuid4(), snapshots)
-
+    assert db.calls == 1
     assert snapshots[0]["price"] == 22.3
     assert snapshots[1]["price"] == 12.99
+    assert snapshots[0]["review_count"] == 0
+    assert snapshots[1]["rating"] == 4.2
+    assert snapshots[1]["metric_sources"] == {"rating": "competitor_history", "review_count": "competitor_history"}
+    assert snapshots[2] == {"asin": "B0UNKNOWN"}
 
 
 def test_seed_market_search_snapshots_preserves_found_price():

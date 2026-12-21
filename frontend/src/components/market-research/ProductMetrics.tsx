@@ -58,8 +58,28 @@ export function MarketMetric({ product, rows = [product], field }: Props & { fie
   )
 }
 
+export function hasMarketEstimates(product: MarketSearchResult) {
+  return (['estimated_monthly_sales', 'estimated_revenue'] as const).some(
+    key => product.helium10_fields?.includes(key) && Number.isFinite(product[key]),
+  )
+}
+
+export function MarketEstimates({ product }: Props) {
+  const { language } = useTranslation()
+  const market = useContext(ResearchMarketplace)
+  const it = language === 'it'
+  const values = []
+  if (product.helium10_fields?.includes('estimated_monthly_sales') && product.estimated_monthly_sales != null) {
+    values.push(product.estimated_monthly_sales.toLocaleString(it ? 'it-IT' : 'en-US') + (it ? ' unità/mese' : ' units/month'))
+  }
+  if (product.helium10_fields?.includes('estimated_revenue') && product.estimated_revenue != null) {
+    values.push(formatMarketPrice(product.estimated_revenue, market) + (it ? ' di fatturato' : ' revenue'))
+  }
+  return <span className="text-xs tabular-nums">{values.join(' · ') || '—'}</span>
+}
+
 export default function ProductMetrics({ product, rows, priceNote, bsr }: Props & { priceNote?: ReactNode; bsr?: ReactNode }) {
-  const { t } = useTranslation()
+  const { t, language } = useTranslation()
   const priceReason = product.price_unavailable_reason
   const status = 'marketTracker.enrichment.' + product.enrichment_status
   const missing = fields.some(field => product[field] == null)
@@ -77,6 +97,11 @@ export default function ProductMetrics({ product, rows, priceNote, bsr }: Props 
         ))}
         {bsr}
       </dl>
+      {hasMarketEstimates(product) && (
+        <p className="text-xs text-muted-foreground">
+          {language === 'it' ? 'Stime Helium 10' : 'Helium 10 estimates'} · <MarketEstimates product={product} />
+        </p>
+      )}
       {product.price == null && priceReason && (
         <p className="text-xs text-muted-foreground">{t(priceHints[priceReason])}</p>
       )}

@@ -1,3 +1,6 @@
+import { useNavigate, useSearchParams } from 'react-router-dom'
+import { DEMO_ACCOUNT, DEMO_ID } from '@/lib/demoAccount'
+import MarketDemo from '@/components/market-research/MarketDemo'
 import { comparableRanks } from '@/lib/market-research'
 import { useEffect, useRef, useState } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
@@ -174,6 +177,12 @@ function opportunityMessage(
 }
 
 export default function MarketResearch() {
+  const [params] = useSearchParams()
+  return params.get('demo') === '1' ? <MarketDemo /> : <LiveMarketResearch />
+}
+
+function LiveMarketResearch() {
+  const navigate = useNavigate()
   // ── Shared state ──
   const { language } = useLanguageStore()
   const [selectedAccount, setSelectedAccount] = useState('')
@@ -223,8 +232,8 @@ export default function MarketResearch() {
   })
 
   const { data: reports, isLoading: reportsLoading } = useQuery<MarketResearchListItem[]>({
-    queryKey: ['market-research'],
-    queryFn: () => marketResearchApi.list(),
+    queryKey: ['market-research', 'list', selectedAccount],
+    queryFn: () => marketResearchApi.list({ account_id: selectedAccount || undefined }),
   })
 
   // ~15 minutes at one poll every 3s. A job that is still "processing" after
@@ -278,8 +287,9 @@ export default function MarketResearch() {
       search_query?: string
       search_type?: string
     }) => marketResearchApi.generate(params),
-    onSuccess: (data) => {
+    onSuccess: (data, params) => {
       queryClient.invalidateQueries({ queryKey: ['market-research'] })
+      if (params.account_id !== selectedAccount) return
       setPollTimedOut(false)
       setSelectedReportId(data.id)
       toast({ title: t('marketResearch.generateSuccess') })
@@ -307,6 +317,8 @@ export default function MarketResearch() {
     // Detach any pending lookup so a late response cannot attach to a new selection.
     productLookup.reset()
     setSelectedProductAsin(asin)
+    setExtraAsins([])
+    setShowAdvanced(false)
   }
 
   const handleGenerate = () => {
@@ -326,6 +338,12 @@ export default function MarketResearch() {
   }
 
   const handleAccountChange = (accountId: string) => {
+    if (accountId === DEMO_ID) {
+      navigate('/market-research?demo=1')
+      return
+    }
+    setSelectedReportId(null)
+    setHistoricalMarketDialogOpen(false)
     setSelectedAccount(accountId)
     selectProduct('')
     setMarketTrackerState({
@@ -368,8 +386,7 @@ export default function MarketResearch() {
   const catalogPreview = selectedProduct && (productSnapshot ?? productToSnapshot(selectedProduct))
   const searchAgain = () => {
     if (!selectedReport?.product_snapshot) return
-    setSelectedAccount(selectedReport.account_id)
-    selectProduct('')
+    handleAccountChange(selectedReport.account_id)
     setSelectedReportId(null)
     setMarketTrackerState({
       enrichAsin: marketTrackerState.enrichAsin,
@@ -460,6 +477,7 @@ export default function MarketResearch() {
                   <SelectValue placeholder={t('marketResearch.selectAccount')} />
                 </SelectTrigger>
                 <SelectContent>
+                  <SelectItem value={DEMO_ID}>{DEMO_ACCOUNT.account_name}</SelectItem>
                   {accounts?.map((account) => (
                     <SelectItem key={account.id} value={account.id}>
                       {account.account_name}
@@ -529,7 +547,7 @@ export default function MarketResearch() {
                   onValueChange={selectProduct}
                   disabled={!selectedAccount || productsLoading}
                 >
-                  <SelectTrigger className="w-[400px]">
+                  <SelectTrigger className="w-full max-w-[400px]">
                     {productsLoading ? (
                       <Loader2 className="h-4 w-4 animate-spin mr-2" />
                     ) : null}
@@ -657,7 +675,7 @@ export default function MarketResearch() {
 
         {/* ── Tab 3: Competitor Tracking ── */}
         <TabsContent value="competitor-tracking">
-          <CompetitorTracking selectedAccount={selectedAccount} products={products} />
+          <CompetitorTracking key={selectedAccount} selectedAccount={selectedAccount} products={products} />
         </TabsContent>
       </Tabs>
       </ResearchMarketplace.Provider>

@@ -16,7 +16,7 @@ import {
   YAxis,
 } from 'recharts'
 import { useQuery } from '@tanstack/react-query'
-import { ArrowLeft, ExternalLink, Loader2 } from 'lucide-react'
+import { ArrowLeft, Loader2 } from 'lucide-react'
 import { Link, useParams } from 'react-router-dom'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { accountsApi, analyticsApi } from '@/services/api'
@@ -40,38 +40,7 @@ import { SellerReportCoverage } from '@/components/analytics/SellerReportCoverag
 import { SearchTerms } from '@/components/analytics/SearchTerms'
 import ProductTrendSparkline from '@/components/analytics/ProductTrendSparkline'
 import TrendInsightsCard from '@/components/analytics/TrendInsightsCard'
-import { AMAZON_STORES } from '@/lib/amazonStores'
-
-function AmazonProductLinks({ asin, accountIds }: { asin: string; accountIds: string[] }) {
-  const { t } = useTranslation()
-  const { data: accounts = [] } = useQuery({ queryKey: ['accounts'], queryFn: accountsApi.list })
-  if (!/^[a-z0-9]{10}$/i.test(asin)) return null
-  const countries = new Set(accounts
-    .filter(account => account.is_active && (!accountIds.length || accountIds.includes(account.id)))
-    .map(account => account.marketplace_country?.toUpperCase()))
-  if (countries.has('GB')) countries.add('UK')
-  const stores = Object.entries(AMAZON_STORES).filter(([country]) => countries.has(country))
-  if (!stores.length) return null
-  const label = t('marketTracker.openOnAmazon')
-  return (
-    <div className="flex flex-wrap items-center gap-2 text-sm">
-      {stores.length > 1 && <span className="text-muted-foreground">{label}</span>}
-      {stores.map(([country, domain]) => (
-        <a
-          key={country}
-          href={`https://www.${domain}/dp/${asin.toUpperCase()}`}
-          target="_blank"
-          rel="noopener noreferrer"
-          aria-label={`${label} · ${country}`}
-          className="inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 font-medium text-primary hover:bg-accent"
-        >
-          {stores.length === 1 ? `${label} · ${country}` : country}
-          <ExternalLink aria-hidden="true" className="h-3.5 w-3.5" />
-        </a>
-      ))}
-    </div>
-  )
-}
+import { AmazonProductLinks } from '@/components/analytics/AmazonProductLinks'
 
 function getChartAxisMax(values: number[]): number {
   const maxValue = Math.max(...values, 0)
@@ -118,6 +87,10 @@ export default function ProductAnalytics() {
   const { datePreset, customStartDate, customEndDate, accountIds, resetDashboard } = useFilterStore()
   const dateRange = getFilterDateRange({ datePreset, customStartDate, customEndDate })
   const accountParam = accountIds.length > 0 ? accountIds : undefined
+  const { data: accounts = [] } = useQuery({ queryKey: ['accounts'], queryFn: accountsApi.list })
+  const countries = accounts
+    .filter(account => account.is_active && (!accountIds.length || accountIds.includes(account.id)))
+    .map(account => account.marketplace_country)
 
   const { data: kpiData, isLoading: kpiLoading, isError: salesError, refetch: retrySales } = useQuery({
     queryKey: ['product-kpi', asin, dateRange, accountIds],
@@ -236,7 +209,7 @@ export default function ProductAnalytics() {
             {asin}{code && ` · ${code.type} ${code.value}`}
             {code?.source && ' · ' + t(code.source)}
           </p>
-          <AmazonProductLinks asin={asin} accountIds={accountIds} />
+          <AmazonProductLinks asin={asin} countries={countries} />
         </div>
         <FilterBar onReset={resetDashboard}>
           <DateRangeFilter />

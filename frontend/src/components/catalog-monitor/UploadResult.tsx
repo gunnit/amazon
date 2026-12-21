@@ -11,6 +11,7 @@ import {
 import type { BaselineUploadResponse, BulkUploadResponse, UploadRowError } from '@/types'
 import type { TabProps } from '@/components/catalog/types'
 import { RequestList } from './RequestList'
+import { hasFeedIdentifiers } from './changeLabels'
 
 type T = TabProps['t']
 
@@ -64,7 +65,7 @@ interface UploadResultProps {
 /** Step 3: what the file would change, Amazon's verdict per request, and the way to Approvals. */
 export function UploadResult({ result, newItems, onOpenApprovals, t }: UploadResultProps) {
   const invalid = result.requests.filter((r) => r.status === 'invalid').length
-  const fileOnly = result.requests.filter((r) => r.file_only).length
+  const fileOnly = result.requests.filter((r) => r.file_only && hasFeedIdentifiers(r)).length
   return (
     <div className="space-y-4">
       <dl className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-5">

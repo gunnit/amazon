@@ -1478,16 +1478,18 @@ def test_mark_uploaded_submits_only_approved_file_only_requests(monkeypatch):
 
 def test_mark_uploaded_skips_requests_never_in_the_file(monkeypatch):
     in_file = _file_only()
-    parent_missing = _file_only(summary={"parent_sku_missing": True})
-    _approval_app(monkeypatch, [in_file, parent_missing])
+    missing = [_file_only(summary={"parent_sku_missing": True}), _file_only(sku=None),
+               _file_only(sku="  "), _file_only(product_type="")]
+    _approval_app(monkeypatch, [in_file, *missing])
     client, _ = _client()
     res = client.post(
         "/catalog-monitor/changes/mark-uploaded",
-        json={"ids": [str(in_file.id), str(parent_missing.id)]},
+        json={"ids": [str(row.id) for row in (in_file, *missing)]},
     )
     assert res.status_code == 200, res.text
-    assert (in_file.status, parent_missing.status) == ("submitted", "approved")
-    assert res.json()["skipped"] == {str(parent_missing.id): "not_in_file"}
+    assert in_file.status == "submitted"
+    assert all(row.status == "approved" and row.submitted_at is None for row in missing)
+    assert res.json()["skipped"] == {str(row.id): "not_in_file" for row in missing}
 
 
 def test_mark_uploaded_and_baseline_approval_require_admin():

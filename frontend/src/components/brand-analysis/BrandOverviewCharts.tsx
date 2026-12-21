@@ -32,9 +32,9 @@ function asNumber(value: unknown): number | null {
   return typeof value === 'number' && Number.isFinite(value) ? value : null
 }
 
-function money(value: number, currency: string | null, compact = false): string {
+function money(value: number, currency: string | null, language: string, compact = false): string {
   if (!currency) return '—'
-  return value.toLocaleString(undefined, {
+  return value.toLocaleString(language === 'it' ? 'it-IT' : 'en-US', {
     style: 'currency', currency, currencyDisplay: currency === 'EUR' ? 'symbol' : 'code',
     notation: compact ? 'compact' : 'standard', maximumFractionDigits: compact ? 1 : 0,
   })
@@ -73,7 +73,7 @@ export function RevenueYoYChart({
   revenue2025: unknown
   currency?: string | null
 }) {
-  const { t } = useTranslation()
+  const { t, language } = useTranslation()
   const title = t('brandAnalysis.chart.revenueYoY')
   const prev = asNumber(revenue2024)
   const curr = asNumber(revenue2025)
@@ -98,12 +98,12 @@ export function RevenueYoYChart({
             tickLine={false}
             axisLine={false}
             width={48}
-            tickFormatter={(v: number) => money(v, currency, true)}
+            tickFormatter={(v: number) => money(v, currency, language, true)}
           />
           <Tooltip
             cursor={{ fill: 'hsl(var(--muted) / 0.4)' }}
             contentStyle={tooltipStyle}
-            formatter={(value: number) => [money(value, currency), t('brandAnalysis.label.revenue')]}
+            formatter={(value: number) => [money(value, currency, language), t('brandAnalysis.label.revenue')]}
           />
           <Bar dataKey="value" radius={[4, 4, 0, 0]} maxBarSize={72} fill={BAR_V_FILL} />
         </BarChart>
@@ -199,7 +199,7 @@ interface TopAsin {
 }
 
 export function TopAsinsChart({ topAsins, currency = 'EUR' }: { topAsins: unknown; currency?: string | null }) {
-  const { t } = useTranslation()
+  const { t, language } = useTranslation()
   const title = t('brandAnalysis.chart.topAsins')
 
   const data = (Array.isArray(topAsins) ? (topAsins as TopAsin[]) : [])
@@ -229,7 +229,7 @@ export function TopAsinsChart({ topAsins, currency = 'EUR' }: { topAsins: unknow
                 <p className="truncate font-medium" title={item.name}>{item.name}</p>
                 {item.asin !== item.name && <p className="font-mono text-xs text-muted-foreground">{item.asin}</p>}
               </div>
-              <span className="font-semibold tabular-nums">{money(item.revenue, currency)}</span>
+              <span className="font-semibold tabular-nums">{money(item.revenue, currency, language)}</span>
             </div>
             <div aria-hidden className="h-2 overflow-hidden rounded-full bg-muted">
               <div className="h-full rounded-full" style={{ width: `${item.revenue / maximum * 100}%`, background: CHART_PRIMARY }} />
