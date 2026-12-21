@@ -101,7 +101,7 @@ async def test_vendor_order_fields_and_real_export_formats():
             workbook, _, _ = await artifacts.build_artifact(schedule, run)
             wb = load_workbook(io.BytesIO(workbook), read_only=True)
             data = [row for ws in wb.worksheets for row in ws.values]
-            order_row = next(row for row in data if "Order lines" in row and "Performance" in row)
+            order_row = next(row for row in data if "Order lines" in row and "Confirmed account totals" in row)
             assert order_row[order_row.index("Order lines") + 1] is None
             schedule.format = "pdf"
             pdf, _, mime = await artifacts.build_artifact(schedule, run)
