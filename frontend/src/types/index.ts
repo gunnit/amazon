@@ -1234,6 +1234,7 @@ export interface BrandAnalysisListItem {
   mode: BrandAnalysisMode
   market_type: 'brand' | 'asin'
   status: BrandAnalysisStatus
+  progress_step?: string | null
   progress_pct: number
   error_message: string | null
   error_code?: BrandAnalysisErrorCode | string | null

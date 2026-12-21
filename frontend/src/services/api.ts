@@ -1639,9 +1639,9 @@ export const brandAnalysisApi = {
   },
 
   download: async (id: string): Promise<Blob> => {
-    const response = await api.get(`/brand-analysis/${id}/download`, {
-      responseType: 'blob',
-    })
+    const response = await withJsonError(api.get(`/brand-analysis/${id}/download`, {
+      responseType: 'blob', timeout: LONG_TIMEOUT_MS,
+    }))
     return response.data
   },
 

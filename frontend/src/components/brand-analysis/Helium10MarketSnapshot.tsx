@@ -6,7 +6,7 @@ import { ReportTable, type ReportColumn } from '@/components/shared/ReportTable'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { useTranslation } from '@/i18n'
-import { eyebrow, inkButton } from '@/lib/editorial'
+import { eyebrow, inkButton } from './reportState'
 import { brandAnalysisApi, type Helium10Product, type Helium10Snapshot } from '@/services/api'
 
 export function marketError(code: unknown, it: boolean) {

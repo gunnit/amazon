@@ -1,7 +1,7 @@
 """Tests for the Brand Analysis data source adapters."""
 import asyncio
 import os
-from datetime import date
+from datetime import date, datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 import sys
@@ -15,7 +15,11 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from app.services.brand_analysis_service import InsufficientDataError  # noqa: E402
+from app.services.brand_analysis_service import (  # noqa: E402
+    BrandAnalysisService,
+    InsufficientDataError,
+    inspect_internal_sales_data_coverage,
+)
 from app.services.brand_analysis_sources import (  # noqa: E402
     AmazonAccountDataSource,
     ManualUploadDataSource,
@@ -112,6 +116,101 @@ async def test_brand_year_totals_include_business_orders_once():
             record = (await source.fetch_year(2025)).rows.iloc[0]
             assert record["revenue"] == 27.3
             assert record["units"] == 3
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.skipif(not os.getenv("TEST_DATABASE_URL"), reason="requires PostgreSQL")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("other", ["B0EXAMPLE2", None])
+async def test_brand_uses_current_seller_year_report_once_and_rejects_stale_receipts(other):
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+    from app.models.amazon_account import AccountType, AmazonAccount
+    from app.models.sales_data import SalesData, SellerAsinPeriod
+    from app.models.user import Organization
+    from app.services.data_extraction import DAILY_TOTAL_ASIN
+
+    engine = create_async_engine(os.environ["TEST_DATABASE_URL"])
+    try:
+        async with async_sessionmaker(engine)() as db:
+            org = Organization(name="Seller shop", slug=f"brand-seller-{uuid4().hex}")
+            db.add(org)
+            await db.flush()
+            account = AmazonAccount(organization_id=org.id, account_name="Example", account_type=AccountType.SELLER,
+                                    marketplace_country="IT", marketplace_id="EXAMPLE")
+            db.add(account)
+            await db.flush()
+            asin = "B0EXAMPLE1"
+            # The product was first sold in 2025. Only the annual CHILD reports prove this.
+            for year, product in [(2024, other), (2025, asin)]:
+                db.add(SellerAsinPeriod(
+                    account_id=account.id, start_date=date(year, 1, 1), end_date=date(year, 12, 31),
+                    captured_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+                    metrics={product: {"units": 5, "orders": 3, "revenue": "95.20", "currency": "EUR"}} if product else {},
+                ))
+            await db.flush()
+            source = AmazonAccountDataSource(db, account.id, org.id, asin_list=[asin])
+            source._fetch_catalog_via_market_research = AsyncMock(return_value={"title": "Sample item"})
+            coverage = await inspect_internal_sales_data_coverage(db, account, now=datetime(2026, 6, 1))
+            assert coverage["classifications"] == {"2024": "complete", "2025": "complete"}
+            assert not coverage["needs_sync"]
+            assert coverage["years"]["2024"]["annual_aggregate_only"] is True
+            assert (await source.fetch_year(2024)).rows.iloc[0]["revenue"] == 0
+
+            # Overlapping provisional data must never be added to period totals.
+            db.add(SalesData(account_id=account.id, asin=asin, date=date(2025, 6, 8),
+                             ordered_product_sales=10, units_ordered=1))
+            await db.flush()
+            record = (await source.fetch_year(2025)).rows.iloc[0]
+            assert (record["revenue"], record["units"]) == (95.2, 5)
+            assert source.year_diagnostics[2025]["complete_year"] is True
+
+            db.add(SalesData(account_id=account.id, asin=DAILY_TOTAL_ASIN, date=date(2025, 6, 8),
+                             asin_revision_at=datetime(2026, 1, 2, tzinfo=timezone.utc)))
+            await db.flush()
+            coverage = await inspect_internal_sales_data_coverage(db, account, now=datetime(2026, 6, 1))
+            assert coverage["classifications"]["2025"] == "recoverable_gap"
+            record = (await source.fetch_year(2025)).rows.iloc[0]
+            assert (record["revenue"], record["units"]) == (10, 1)
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.skipif(not os.getenv("TEST_DATABASE_URL"), reason="requires PostgreSQL")
+@pytest.mark.asyncio
+async def test_vendor_preflight_and_analysis_agree_on_shipped_data():
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+    from app.models.amazon_account import AccountType, AmazonAccount
+    from app.models.sales_data import SalesData
+    from app.models.user import Organization
+
+    engine = create_async_engine(os.environ["TEST_DATABASE_URL"])
+    try:
+        async with async_sessionmaker(engine)() as db:
+            org = Organization(name="Vendor shop", slug=f"brand-vendor-{uuid4().hex}")
+            db.add(org)
+            await db.flush()
+            account = AmazonAccount(organization_id=org.id, account_name="Example", account_type=AccountType.VENDOR,
+                                    marketplace_country="IT", marketplace_id="EXAMPLE")
+            db.add(account)
+            await db.flush()
+            asin = "B0EXAMPLE1"
+            for month in range(1, 13):
+                db.add(SalesData(account_id=account.id, asin=asin, date=date(2025, month, 10),
+                                 ordered_product_sales=100, units_ordered=5))
+            await db.flush()
+            coverage = await inspect_internal_sales_data_coverage(db, account, years=(2025,), now=datetime(2026, 6, 1))
+            assert coverage["years"]["2025"]["row_count"] == 0
+            assert coverage["needs_sync"]
+            source = AmazonAccountDataSource(db, account.id, org.id, asin_list=[asin])
+            source._fetch_catalog_via_market_research = AsyncMock(return_value={"title": "Sample item"})
+            with pytest.raises(InsufficientDataError):
+                await source.fetch_year(2025)
+            db.add(SalesData(account_id=account.id, asin=asin, date=date(2025, 2, 4),
+                             ordered_product_sales=100, units_ordered=5, shipped_revenue=60, shipped_units=3))
+            await db.flush()
+            record = (await source.fetch_year(2025)).rows.iloc[0]
+            assert (record["revenue"], record["units"]) == (60, 3)
     finally:
         await engine.dispose()
 
@@ -232,6 +331,67 @@ def test_amazon_account_data_source_filters_by_brand_from_market_research():
 
     parsed = _run(source.fetch_year(2025))
     assert list(parsed.rows["asin"]) == ["B001"]
+
+
+def test_job_scope_cannot_collapse_to_all_sales_on_whitespace():
+    from app.schemas.brand_analysis import BrandAnalysisCreate
+
+    db = SimpleNamespace(add=Mock(), flush=AsyncMock(), refresh=AsyncMock())
+    service = BrandAnalysisService(db)
+
+    def create(**fields):
+        return _run(service.create_job(org_id=uuid4(), user_id=uuid4(), data=BrandAnalysisCreate(**fields)))
+
+    with pytest.raises(ValueError, match="brand_name"):
+        create(brand_name="   ")
+    with pytest.raises(ValueError, match="asin_list"):
+        create(brand_name="Acme", market_type="asin", asin_list=[" "])
+    db.add.assert_not_called()
+    assert create(brand_name=" Acme ", market_query=" ").market_query == "Acme"
+
+
+def test_failed_brand_discovery_never_attributes_unidentified_account_sales():
+    source = AmazonAccountDataSource(
+        db=FakeDb(rows=[("B001", 1, Decimal("10")), ("B002", 1, Decimal("20"))]),
+        account_id=uuid4(), organization_id=uuid4(), brand_filter="Acme",
+    )
+    source._fetch_catalog_via_market_research = AsyncMock(return_value={})
+    with pytest.raises(InsufficientDataError, match="No ASIN matched brand filter") as error:
+        _run(source.fetch_year(2025))
+    assert error.value.error_code == "insufficient_yearly_data"
+
+
+def test_known_brand_requires_2024_history_and_accepts_title_only_matches():
+    db = FakeDb(rows=[], products={"__all__": [SimpleNamespace(asin="B001", title="Acme kitchen knife")]})
+    source = AmazonAccountDataSource(
+        db=db, account_id=uuid4(), organization_id=uuid4(), brand_filter="Acme",
+    )
+    source._fetch_catalog_via_market_research = AsyncMock(return_value={})
+    with pytest.raises(InsufficientDataError) as error:
+        _run(source.fetch_year(2024))
+    assert error.value.year == 2024
+    source._fetch_catalog_via_market_research.assert_not_awaited()
+
+    db.rows = [("B001", 2, Decimal("20")), ("B002", 1, Decimal("40"))]
+    parsed = _run(source.fetch_year(2025))
+    assert list(parsed.rows["asin"]) == ["B001"]
+    assert parsed.rows.iloc[0]["revenue"] == 20
+
+
+def test_catalog_checkpoints_allow_cancellation_during_enrichment(monkeypatch):
+    from app.services import brand_analysis_sources
+
+    source = AmazonAccountDataSource(
+        db=FakeDb(rows=[("B001", 1, Decimal("10")), ("B002", 1, Decimal("20"))]),
+        account_id=uuid4(), organization_id=uuid4(), asin_list=["B001", "B002"],
+    )
+    source._fetch_catalog_via_market_research = AsyncMock(return_value={"title": "Sample"})
+    source.catalog_checkpoint = AsyncMock(side_effect=[None, asyncio.CancelledError()])
+    monkeypatch.setattr(brand_analysis_sources, "monotonic", Mock(side_effect=[0, 20]))
+    with pytest.raises(asyncio.CancelledError):
+        _run(source.fetch_year(2025))
+    source.catalog_checkpoint.assert_awaited_with(2025, 1, 2)
+    source._fetch_catalog_via_market_research.assert_awaited_once_with("B001")
 
 
 def test_amazon_account_data_source_filters_by_explicit_asin_list():

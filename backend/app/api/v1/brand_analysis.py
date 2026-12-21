@@ -32,11 +32,14 @@ from app.schemas.brand_analysis import (
     ColumnValidationReport,
 )
 from app.services.brand_analysis_service import (
+    BRAND_ANALYSIS_YEARS,
+    HELIUM10_MODE,
     RUNNING_STATUSES,
     TERMINAL_STATUSES,
     BrandAnalysisDataError,
     BrandAnalysisJobRunningError,
     BrandAnalysisService,
+    _canonical_mode,
 )
 from app.services.brand_analysis_storage import BrandAnalysisStorage, StorageRef
 from app.config import settings
@@ -234,6 +237,7 @@ def _job_to_list_item(job) -> BrandAnalysisListItem:
         mode=job.mode,
         market_type=job.market_type,
         status=job.status,
+        progress_step=job.progress_step,
         progress_pct=job.progress_pct or 0,
         error_message=job.error_message,
         error_code=job.error_code,
@@ -298,8 +302,8 @@ async def upload_brand_analysis_export(
     if year not in {2024, 2025}:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Year must be 2024 or 2025")
 
-    data = await file.read()
     max_bytes = settings.BRAND_ANALYSIS_MAX_UPLOAD_MB * 1024 * 1024
+    data = await file.read(max_bytes + 1)
     if len(data) > max_bytes:
         raise HTTPException(
             status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
@@ -308,6 +312,11 @@ async def upload_brand_analysis_export(
 
     service = BrandAnalysisService(db)
     job = await _editable_job(service, job_id, organization.id)
+    if _canonical_mode(job.mode) == HELIUM10_MODE:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Market Tracker 360 analyses cannot use uploaded exports. Create a manual analysis instead.",
+        )
     try:
         if _download_ready(job):
             job = await service.copy_for_rerun(job, current_user.id, replacing_year=year)
@@ -352,16 +361,17 @@ async def start_brand_analysis_processing(
     service = BrandAnalysisService(db)
     job = await _editable_job(service, job_id, organization.id)
 
-    from app.services.brand_analysis_service import _canonical_mode
-
     canonical = _canonical_mode(job.mode)
     source_years = {source.year for source in job.source_files}
-    if canonical == "manual" and not {2024, 2025}.issubset(source_years):
+    # An internal job can switch to a complete pair of uploaded exports. Never
+    # silently ignore a single uploaded year and run the Amazon pipeline again.
+    use_uploads = canonical == "manual" or (canonical == "internal" and bool(source_years))
+    if use_uploads and not source_years.issuperset(BRAND_ANALYSIS_YEARS):
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="Upload both 2024 and 2025 yearly product exports before starting manual processing",
         )
-    if canonical == "helium10_mt360":
+    if canonical == HELIUM10_MODE:
         from app.core import helium10
 
         if await asyncio.to_thread(helium10.get_brand_client, organization.id) is None:
@@ -369,7 +379,7 @@ async def start_brand_analysis_processing(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 detail="Helium 10 is not connected",
             )
-    if canonical == "internal" and not job.account_id:
+    if canonical == "internal" and not use_uploads and not job.account_id:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="Internal data mode requires a connected Amazon account",
