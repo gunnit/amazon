@@ -99,3 +99,18 @@ test('all hourly buckets reconcile to the selected catalog totals', () => {
     expect(rows.reduce((n, p) => n + p.organic, 0) + sum.paid).toEqual(sum.sales)
   }
 })
+
+test('Italian revenue labels fit inside the brand chart at desktop and mobile widths', async ({ page }) => {
+  await setup(page)
+  await page.goto('/brand-analysis?demo=1')
+  const labels = page.getByRole('main').locator('.recharts-yAxis .recharts-cartesian-axis-tick-value')
+  for (const width of [1440, 390]) {
+    await page.setViewportSize({ width, height: 880 })
+    await expect(labels.first()).toBeVisible()
+    await expect.poll(() => labels.evaluateAll(ticks => ticks.length > 1 && ticks.every(tick => {
+      const plot = tick.closest('svg')!.getBoundingClientRect()
+      const label = tick.getBoundingClientRect()
+      return plot.width <= innerWidth && label.width > 0 && label.left >= plot.left && label.right <= plot.right
+    }))).toBe(true)
+  }
+})
