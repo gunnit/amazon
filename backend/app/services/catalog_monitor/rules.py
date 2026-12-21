@@ -81,6 +81,8 @@ class RuleContext:
     required_attributes: Optional[list[str]] = None  # None = schema unavailable
     main_image: Optional[ImageAnalysis] = None
     aplus_breakdown: dict = field(default_factory=dict)
+    aplus_reason: Optional[str] = None
+    listings_reason: Optional[str] = None
 
 
 @dataclass
@@ -222,7 +224,7 @@ def _video(c: ListingContent, ctx: RuleContext, cfg: RuleConfig):
 
 def _aplus(c: ListingContent, ctx: RuleContext, cfg: RuleConfig):
     if not c.aplus_available or c.aplus_module_count is None:
-        return _res("grey", "unavailable")
+        return _res("grey", "unavailable", **({"reason": ctx.aplus_reason} if ctx.aplus_reason else {}))
     count = c.aplus_module_count
     minimum = _param(cfg, "min_modules")
     details = {key: ctx.aplus_breakdown[key] for key in
@@ -239,7 +241,7 @@ def _aplus(c: ListingContent, ctx: RuleContext, cfg: RuleConfig):
 
 def _backend_keywords(c: ListingContent, ctx: RuleContext, cfg: RuleConfig):
     if not c.backend_keywords_readable:
-        return _res("grey", "unavailable")
+        return _res("grey", "unavailable", **({"reason": ctx.listings_reason} if ctx.listings_reason else {}))
     text = (c.backend_keywords or "").strip()
     if not text:
         return _res("red", "missing")

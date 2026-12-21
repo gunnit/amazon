@@ -14,6 +14,13 @@ export interface ResultDescription {
 export const ruleLabel = (t: T, key: QualityRuleKey | string) => t(`cm.rule.${key}`)
 export const stateLabel = (t: T, state: QualityState) => t(`cm.state.${state}`)
 
+/** The service reports short reason codes. Keep raw upstream errors out of the UI. */
+export function readReason(t: T, reason: unknown) {
+  const key = `cm.readReason.${reason}`
+  const label = t(key)
+  return label !== key ? label : t('cm.readReason.unavailable')
+}
+
 const asNumber = (v: unknown): number | undefined =>
   typeof v === 'number' && Number.isFinite(v) ? v : undefined
 
@@ -84,6 +91,7 @@ export function describeResult(t: T, result: QualityRuleResult): ResultDescripti
   add('path', asText(d.path))
 
   const notes: string[] = []
+  if (result.code === 'unavailable' && d.reason) notes.push(readReason(t, d.reason))
   if (d.keyword_checked === false) notes.push(t('cm.note.keywordNotChecked'))
   if (d.brand_checked === false) notes.push(t('cm.note.brandNotChecked'))
   if (d.text_checked === false) notes.push(t('cm.note.textNotChecked'))

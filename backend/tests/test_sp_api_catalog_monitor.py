@@ -110,6 +110,7 @@ sys.path.insert(0, str(ROOT))
 
 
 from app.core.amazon import sp_api_client as sp_api_module  # noqa: E402
+from app.core.amazon.aplus import summarize_aplus_documents  # noqa: E402
 from app.core.amazon.sp_api_client import SPAPIClient  # noqa: E402
 from app.core.exceptions import AmazonAPIError  # noqa: E402
 
@@ -420,6 +421,46 @@ def test_aplus_quality_reads_modules_from_the_asins_published_document(monkeypat
     assert (result["text_module_count"], result["image_module_count"], result["comparison_module_count"]) == (1, 1, 1)
     assert fake.calls[1][2] == {"pageToken": "PAGE2"}
     assert fake.calls[2:] == [("get_content_document", ("DOC1",), {"marketplaceId": marketplace, "includedDataSet": "CONTENTS,METADATA"})]
+
+
+def test_aplus_image_crop_dimensions_do_not_count_as_text():
+    modules = [
+        {"contentModuleType": "STANDARD_COMPANY_LOGO", "standardCompanyLogo": {"companyLogo": {
+            "uploadDestinationId": f"IMG-{index}",
+            "altText": "Logo",
+            "imageCropSpecification": {"size": {
+                "width": {"value": 300, "units": "pixels"}, "height": {"value": 100, "units": "pixels"},
+            }},
+        }}}
+        for index in range(4)
+    ]
+    result = summarize_aplus_documents([{"locale": "it-IT", "contentType": "EBC", "contentModuleList": modules}], 1)
+    assert result["aplus_module_count"] == result["image_module_count"] == 4
+    assert result["text_module_count"] == 0
+
+
+@pytest.mark.parametrize(("kind", "field", "body", "counts"), [
+    ("STANDARD_TEXT", "standardText", {"body": {"textList": [{"value": "   "}, {}]}}, (0, 0)),
+    ("STANDARD_PRODUCT_DESCRIPTION", "standardProductDescription",
+     {"body": {"textList": [{"value": "Testo"}, {"value": "Seconda riga"}]}}, (1, 0)),
+    ("STANDARD_SINGLE_IMAGE_HIGHLIGHTS", "standardSingleImageHighlights",
+     {"bulletedListBlock": {"block": {"textList": [{"position": 1, "text": {"value": "Compatto"}}]}},
+      "image": {"uploadDestinationId": "  "}}, (1, 0)),
+    ("STANDARD_COMPARISON_TABLE", "standardComparisonTable",
+     {"productColumns": [{"position": 1, "title": "Modello Pro", "asin": "B0TEST0001"}]}, (1, 0)),
+    ("PREMIUM_HOTSPOT_IMAGE", "premiumHotspotImage",
+     {"desktopImage": {"uploadDestinationId": "IMG"},
+      "hotSpots": [{"imageHotSpot": {"xCoordinate": {"value": "50"}, "yCoordinate": {"value": "10"}}}]}, (0, 1)),
+    ("BRAND_STORY_FOUR_ASIN", "brandStoryFourAsin",
+     {"brandStoreId": {"value": "ID"}, "asinImages": [{"asinImage": {
+         "productAsin": {"value": "B0TEST0001"}, "productImage": {"uploadDestinationId": "IMG"},
+     }}]}, (0, 1)),
+])
+def test_aplus_counts_visible_copy_and_images_once_per_module(kind, field, body, counts):
+    doc = {"locale": "it-IT", "contentType": "BrandStory" if kind.startswith("BRAND_STORY") else "EBC",
+           "contentModuleList": [{"contentModuleType": kind, field: body}]}
+    result = summarize_aplus_documents([doc], 1)
+    assert (result["text_module_count"], result["image_module_count"]) == counts
 
 
 def test_aplus_snapshot_tracks_every_document_and_ordered_module_without_editorial_metadata(monkeypatch):

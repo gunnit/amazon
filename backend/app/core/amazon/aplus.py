@@ -6,11 +6,25 @@ import json
 from collections.abc import Iterable
 
 
-def _has_field(node, name: str) -> bool:
+# Amazon also encodes crop dimensions, hotspot coordinates and identifiers
+# with a "value" property. They are not text displayed in the A+ module.
+_NON_CONTENT_FIELDS = {
+    "imageCropSpecification", "altText", "decoratorSet", "xCoordinate", "yCoordinate",
+    "asin", "productAsin", "brandStoreId", "comparisonType",
+}
+
+
+def _has_content_string(node, fields: tuple[str, ...]) -> bool:
     if isinstance(node, list):
-        return any(_has_field(value, name) for value in node)
+        return any(_has_content_string(value, fields) for value in node)
     if isinstance(node, dict):
-        return any((key == name and bool(value)) or _has_field(value, name) for key, value in node.items())
+        for key, value in node.items():
+            if key in _NON_CONTENT_FIELDS:
+                continue
+            if key in fields and isinstance(value, str) and value.strip():
+                return True
+            if _has_content_string(value, fields):
+                return True
     return False
 
 
@@ -55,8 +69,10 @@ def summarize_aplus_documents(documents: Iterable[dict], publish_record_count: i
     return {
         "has_aplus_content": bool(document_hashes),
         "aplus_module_count": len(richest),
-        "text_module_count": sum(_has_field(m, "textList") or _has_field(m, "value") for m in richest),
-        "image_module_count": sum(_has_field(m, "uploadDestinationId") for m in richest),
+        # TextComponent and PlainTextItem carry "value". Standard comparison
+        # products also support a plain title without a TextComponent wrapper.
+        "text_module_count": sum(_has_content_string(m, ("value", "title")) for m in richest),
+        "image_module_count": sum(_has_content_string(m, ("uploadDestinationId",)) for m in richest),
         "comparison_module_count": sum("COMPARISON" in m["contentModuleType"] for m in richest),
         "publish_record_count": publish_record_count,
         "aplus_snapshot": {

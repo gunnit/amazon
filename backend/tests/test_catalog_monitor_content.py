@@ -13,6 +13,7 @@ from app.services.catalog_monitor.content import (
     content_hash,
     content_to_dict,
     merge_listing,
+    quality_from_listing,
     with_aplus,
 )
 
@@ -177,3 +178,75 @@ def test_content_from_dict_ignores_unknown_keys():
     d = content_to_dict(_previous())
     d["removed_field"] = "x"
     assert content_from_dict(d) == _previous()
+
+
+def test_quality_fills_catalog_gaps_without_changing_the_content_version():
+    listing = load("listing_seller.json")
+    listing["attributes"].update({
+        "brand": [{"value": "Brand dal listing", "marketplace_id": MP}],
+        "item_highlight": [{"value": "Primo", "marketplace_id": MP},
+                           {"value": "Altro paese", "marketplace_id": "OTHER"},
+                           {"value": "Secondo", "marketplace_id": MP}],
+        "product_description": [{"value": "Testo del listing", "marketplace_id": MP}],
+    })
+    merged = merge_listing(ListingContent("B0TEST0001", MP), listing)
+    original = content_hash(merged)
+    scored = quality_from_listing(merged, listing, MP)
+    assert scored.title == "Titolo dal listing (non deve vincere)"
+    assert scored.brand == "Brand dal listing"
+    assert scored.bullets == ["Bullet dal listing"]
+    assert scored.description == "Testo del listing"
+    assert scored.item_highlights == "Primo\nSecondo"
+    assert scored.backend_keywords_readable and scored.backend_keywords == "parola uno parola due"
+    assert content_hash(merged) == original
+    assert merged.description is merged.item_highlights is None
+
+    complete = merge_listing(content_from_catalog(load("catalog_child.json"), MP), listing)
+    assert quality_from_listing(complete, listing, MP) == complete
+
+
+def test_quality_requires_the_correct_marketplace_and_product():
+    listing = load("listing_seller.json")
+    base = ListingContent("B0TEST0001", MP)
+    for changed in ({"marketplaceId": "OTHER"}, {"asin": "B0OTHER123"}):
+        foreign = dict(listing, summaries=[dict(listing["summaries"][0], **changed)])
+        scored = quality_from_listing(merge_listing(base, foreign), foreign, MP)
+        assert not scored.title and not scored.bullets and not scored.backend_keywords_readable
+
+    listing["summaries"].append({"marketplaceId": "OTHER", "asin": base.asin})
+    listing["attributes"]["item_highlights"] = [{"value": "Unscoped"}]
+    listing["attributes"]["generic_keyword"] = [{"marketplace_id": "OTHER", "value": "Wrong market"}]
+    scored = quality_from_listing(merge_listing(base, listing), listing, MP)
+    assert scored.item_highlights is None
+    assert not scored.backend_keywords_readable
+    assert scored.bullets == ["Bullet dal listing"]
+
+
+def test_quality_distinguishes_unreadable_listing_attributes_from_confirmed_empty_keywords():
+    listing = load("listing_seller.json")
+    del listing["attributes"]
+    base = ListingContent("B0TEST0001", MP)
+    merged = merge_listing(base, listing)
+    scored = quality_from_listing(merged, listing, MP)
+    assert scored.title == "TESTBRAND Prodotto di prova 500 ml"
+    assert not scored.backend_keywords_readable
+    assert merged.backend_keywords_readable  # The historical hash convention stays intact.
+
+    listing["attributes"] = {"generic_keyword": [{"value": "", "marketplace_id": MP}]}
+    scored = quality_from_listing(merge_listing(base, listing), listing, MP)
+    assert scored.backend_keywords_readable and scored.backend_keywords is None
+    assert quality_from_listing(base, None, MP) == base
+
+
+def test_quality_ignores_foreign_or_unusable_text_even_with_a_matching_summary():
+    listing = load("listing_seller.json")
+    listing["summaries"][0]["itemName"] = {"unreadable": True}
+    listing["attributes"] = {
+        "item_name": [{"value": "Foreign", "marketplaceId": "OTHER"}],
+        "bullet_point": [{"value": "Punto locale"}],
+        "generic_keyword": [{"value": None}],
+    }
+    scored = quality_from_listing(merge_listing(ListingContent("B0TEST0001", MP), listing), listing, MP)
+    assert scored.title is None
+    assert scored.bullets == ["Punto locale"]
+    assert not scored.backend_keywords_readable
