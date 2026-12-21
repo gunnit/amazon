@@ -444,7 +444,7 @@ function ForecastExportModal({
             <p><span className="font-medium text-foreground">{t('forecasts.model')}:</span> {forecast.model_used}</p>
             <p><span className="font-medium text-foreground">{t('forecasts.horizonLabel')}:</span> {period.monthly
               ? t(monthsKey(Math.max(1, Math.round((forecast.horizon_days ?? 30) / 30))), { months: Math.max(1, Math.round((forecast.horizon_days ?? 30) / 30)) })
-              : t('forecasts.byAsin.daysValue', { days: forecast.horizon_days })}</p>
+              : t(forecast.horizon_days === 1 ? 'forecasts.byAsin.dayValue' : 'forecasts.byAsin.daysValue', { days: forecast.horizon_days })}</p>
             <p><span className="font-medium text-foreground">{t(period.expired ? 'forecasts.expired' : 'forecasts.remaining')}:</span> {period.total == null ? '—' : formatCurrency(period.total)} · {period.first} – {period.last}</p>
           </div>
 
@@ -867,7 +867,7 @@ export default function Forecasts() {
                             months: monthsCount,
                             model: latestForecast.model_used,
                           })
-                        : t('forecasts.predictionDesc', {
+                        : t(latestForecast.horizon_days === 1 ? 'forecasts.predictionDescOne' : 'forecasts.predictionDesc', {
                             days: latestForecast.horizon_days,
                             model: latestForecast.model_used,
                           })}
@@ -1128,7 +1128,7 @@ export default function Forecasts() {
                     <span>
                       {isMonthly
                         ? t(monthsKey(monthsCount), { months: monthsCount })
-                        : t('forecasts.byAsin.daysValue', { days: latestForecast.horizon_days })}
+                        : t(latestForecast.horizon_days === 1 ? 'forecasts.byAsin.dayValue' : 'forecasts.byAsin.daysValue', { days: latestForecast.horizon_days })}
                     </span>
                   </div>
                   <div className="flex items-center justify-between text-sm">
@@ -1289,7 +1289,7 @@ function PerAsinForecastTable({
                         ? t(monthsKey(Math.max(1, Math.round((forecast.horizon_days ?? 30) / 30))), {
                             months: Math.max(1, Math.round((forecast.horizon_days ?? 30) / 30)),
                           })
-                        : t('forecasts.byAsin.daysValue', { days: forecast.horizon_days })}
+                        : t(forecast.horizon_days === 1 ? 'forecasts.byAsin.dayValue' : 'forecasts.byAsin.daysValue', { days: forecast.horizon_days })}
                     </TableCell>
                     <TableCell className="text-right tabular-nums">
                       {period.expired ? t('forecasts.expired') : period.total == null ? '—' : formatCurrency(period.total)}
