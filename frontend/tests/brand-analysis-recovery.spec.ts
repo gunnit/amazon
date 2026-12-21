@@ -76,6 +76,26 @@ async function openPage(page: Page, overrides: Partial<BrandAnalysisJob> = {}) {
   return { row, posts, report }
 }
 
+test('completed ASIN reports show selection, units and localized source limits', async ({ page }) => {
+  const { row } = await openPage(page, {
+    status: 'completed_with_limitations', progress_pct: 100, error_code: null,
+    market_type: 'asin', asin_list: ['B0TEST0001', 'B0TEST0002'], download_ready: true,
+    metrics: {
+      total_units_sold_2025: 14733, market_share_2025: null,
+      total_revenue_2024: 150, total_revenue_2025: 210,
+      data_completeness: { missing_optional_fields_2025: ['buy_box_owner', 'reviews'] },
+      capability_matrix: { product_pricing_available: false },
+    },
+  })
+  await row.click()
+  await expect(page.getByText('Il confronto riguarda i 2 ASIN selezionati.')).toBeVisible()
+  await expect(page.getByText('14.733', { exact: true })).toBeVisible()
+  await page.getByRole('tab', { name: 'Dati', exact: true }).click()
+  await expect(page.getByText('Titolare della Buy Box', { exact: true })).toBeVisible()
+  await expect(page.getByText('Prezzi dei prodotti', { exact: true })).toBeVisible()
+  await expect(page.getByText('buy_box_owner')).toHaveCount(0)
+})
+
 test('internal recovery requires both annual exports before processing the same report', async ({ page }) => {
   const { row, posts, report } = await openPage(page)
   await row.click()

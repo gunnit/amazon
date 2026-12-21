@@ -1261,6 +1261,11 @@ def validate_metric_provenance_for_deck(metrics: dict[str, Any], provenance: dic
 def build_limitation_summary(metrics: dict[str, Any], capability_matrix: Optional[dict] = None, data_coverage: Optional[dict] = None) -> dict[str, Any]:
     limitations: list[dict[str, str]] = []
 
+    # The MT360 scenario deck does not use Seller Central history, A+ or
+    # Brand Analytics. Its actual field and page gaps are handled separately.
+    if ((metrics.get("prospect") or {}).get("source") or {}).get("kind") == HELIUM10_MODE:
+        return {"has_limitations": False, "items": []}
+
     market = metrics.get("market_analysis") or {}
     if market.get("limitation"):
         limitations.append({"area": "market_revenue_share", "message": str(market["limitation"])})
@@ -1307,15 +1312,20 @@ def assess_data_completeness(
     completeness report to the UI/deck metadata.
     """
 
-    def missing_optional(df: pd.DataFrame) -> list[str]:
+    def missing_optional(export: ParsedBrandExport) -> list[str]:
+        df = export.rows
         missing = []
         for field in COMPLETENESS_OPTIONAL_FIELDS:
+            # Market Tracker 360 reports distinct sellers, not the number of
+            # offers. Neither a missing field nor a reason to invent a count.
+            if export.source_name == HELIUM10_MODE and field == "offer_count":
+                continue
             if field not in df.columns or not df[field].notna().any():
                 missing.append(field)
         return missing
 
-    missing_2024 = missing_optional(export_2024.rows)
-    missing_2025 = missing_optional(export_2025.rows)
+    missing_2024 = missing_optional(export_2024)
+    missing_2025 = missing_optional(export_2025)
     return {
         "required_years_present": [2024, 2025],
         "missing_optional_fields_2024": missing_2024,
@@ -1669,7 +1679,12 @@ def calculate_brand_metrics(
 
     total_revenue_2024 = float(df24["revenue"].fillna(0).sum())
     total_revenue_2025 = float(df25["revenue"].fillna(0).sum())
-    total_units_2025 = float(df25["units"].fillna(0).sum()) if _has_any(df25, "units") else None
+    # MT360 supplies fractional estimates. Use the same selling products and
+    # intermediate precision as the prospect deck before rounding to units.
+    unit_rows = df25[df25["revenue"] > 0] if export_2025.source_name == HELIUM10_MODE else df25
+    total_units_2025 = (
+        round(float(unit_rows["units"].sum()), 2) if _has_any(unit_rows, "units") else None
+    )
     total_asins_2024 = int(df24["asin"].nunique())
     total_asins_2025 = int(df25["asin"].nunique())
     active_asins_2024 = int((df24["revenue"].fillna(0) > 0).sum())
@@ -1749,11 +1764,11 @@ def calculate_brand_metrics(
     asins_with_fewer_than_5_images = None
     if _has_any(df25, "images"):
         avg_images = float(df25["images"].dropna().mean())
-        asins_with_fewer_than_5_images = int((df25["images"].fillna(0) < 5).sum())
+        asins_with_fewer_than_5_images = int((df25["images"].dropna() < 5).sum())
 
     asins_with_fewer_than_15_reviews = None
     if _has_any(df25, "reviews"):
-        asins_with_fewer_than_15_reviews = int((df25["reviews"].fillna(0) < 15).sum())
+        asins_with_fewer_than_15_reviews = int((df25["reviews"].dropna() < 15).sum())
 
     asins_with_rating_below_4 = None
     if _has_any(df25, "rating"):
@@ -1813,8 +1828,8 @@ def calculate_brand_metrics(
     asins_missing_bullets = None
     asins_with_fewer_than_3_bullets = None
     if bullet_counts is not None and pd.Series(bullet_counts).notna().any():
-        asins_missing_bullets = int(pd.Series(bullet_counts).fillna(0).eq(0).sum())
-        asins_with_fewer_than_3_bullets = int(pd.Series(bullet_counts).fillna(0).lt(3).sum())
+        asins_missing_bullets = int(pd.Series(bullet_counts).dropna().eq(0).sum())
+        asins_with_fewer_than_3_bullets = int(pd.Series(bullet_counts).dropna().lt(3).sum())
 
     def _missing_text_count(column: str) -> Optional[int]:
         if not _text_present_any(df25, column):
@@ -1954,7 +1969,11 @@ def calculate_brand_metrics(
         # export is not evidence that this brand holds 100% of the market.
         if len(market) <= len(selected) or not _text_present_any(market, "brand"):
             return None
-        return float(market["revenue"].fillna(0).sum())
+        other = market.loc[~market["asin"].isin(selected["asin"])]
+        if not (other["brand"].apply(_has_text) & (other["revenue"].fillna(0) > 0)).any():
+            return None
+        total = float(market["revenue"].fillna(0).sum())
+        return total if total > float(selected["revenue"].fillna(0).sum()) else None
 
     market_size_2024 = _market_size(market_df24, df24)
     market_size_2025 = _market_size(market_df25, df25)
@@ -2073,7 +2092,7 @@ def calculate_brand_metrics(
         "total_revenue_2025": round(total_revenue_2025, 2),
         "yoy_percent": yoy_percent(total_revenue_2025, total_revenue_2024),
         "weighted_average_rating": _safe_round(weighted_average_rating, 2),
-        "total_units_sold_2025": int(total_units_2025) if total_units_2025 is not None else None,
+        "total_units_sold_2025": round(total_units_2025) if total_units_2025 is not None else None,
         "average_price_per_asin": _safe_round(average_price_per_asin, 2),
         "total_asins_2024": total_asins_2024,
         "total_asins_2025": total_asins_2025,
@@ -2107,8 +2126,9 @@ def calculate_brand_metrics(
             "offer_count_available": _has_any(df25, "offer_count"),
             "buy_box_owner_available": _text_present_any(df25, "buy_box_owner"),
             "buy_box_owner_history_available": buy_box_owner_is_historical and _text_present_any(df25, "buy_box_owner"),
-            "buy_box_owner_history_limitation": None if buy_box_owner_is_historical else (
-                "Historical Buy Box owner is N/A because current Product Pricing snapshots cannot be used as historical ownership."
+            "buy_box_owner_history_limitation": None if buy_box_owner_is_historical else _lim(
+                "Current offers cannot establish who held the Buy Box in previous years.",
+                "Le offerte attuali non indicano chi deteneva la Buy Box negli anni precedenti.",
             ),
             "current_snapshot_available": _text_present_any(df25, "buy_box_owner") or _has_any(df25, "sellers") or _has_any(df25, "offer_count"),
             "average_seller_count": _safe_round(average_seller_count, 1),
@@ -2117,7 +2137,10 @@ def calculate_brand_metrics(
             "asins_missing_buy_box_owner": buy_box_missing_asins,
             "current_buy_box_snapshot_distribution": current_buy_box_snapshot_distribution,
             "buy_box_percentage": None,
-            "buy_box_percentage_limitation": "Sales & Traffic buyBoxPercentage is not stored in the current sales_data model.",
+            "buy_box_percentage_limitation": _lim(
+                "The source has no historical Buy Box win percentage.",
+                "La fonte non riporta la percentuale storica di aggiudicazione della Buy Box.",
+            ),
         },
         "content_health": {
             "title_missing_count": title_missing_count,
@@ -2128,8 +2151,9 @@ def calculate_brand_metrics(
             "asins_missing_aplus_content": asins_missing_aplus_content,
             "aplus_content_available": aplus_content_available,
             "aplus_source": _first_present(df25["aplus_source"]) if _text_present_any(df25, "aplus_source") else "unavailable",
-            "aplus_limitation": _first_present(df25["aplus_limitation"]) if _text_present_any(df25, "aplus_limitation") else (
-                None if aplus_content_available else "A+ Content API data is unavailable or no A+ document was found."
+            "aplus_limitation": None if aplus_content_available else _lim(
+                "The source does not confirm whether A+ content is present.",
+                "La fonte non permette di verificare la presenza di contenuti A+.",
             ),
             "content_gap_asins": content_gap_asins,
         },
@@ -2225,147 +2249,127 @@ def _remove_vine_mentions(value: Any) -> Any:
 
 
 def build_fallback_narrative(metrics: dict[str, Any], language: str = "en") -> dict[str, Any]:
-    """Build deterministic strategic text when AI is unavailable.
-
-    Bilingual (en/it, matching the deck language) and dynamic: bullets whose
-    underlying metric is absent are omitted instead of rendering as N/A."""
-    from app.services.brand_analysis.deck.format import Formatter
-    from app.services.brand_analysis.deck.format import real_category as _real_category
+    """Build report copy from the measured sample and actionable observations."""
+    from app.services.brand_analysis.deck.format import Formatter, real_category, truncate
 
     it = str(language or "").lower().startswith("it")
+
+    def tr(en: str, italian: str) -> str:
+        return italian if it else en
+
     source = (metrics.get("prospect") or {}).get("source") or {}
-    fmtr = Formatter(language, source.get("currency") if source.get("kind") == HELIUM10_MODE else "EUR")
+    currency = source.get("currency") if source.get("kind") == HELIUM10_MODE else metrics.get("currency", "EUR")
+    fmtr = Formatter(language, currency)
+    revenue = fmtr.currency(metrics.get("total_revenue_2025"))
+    brand = truncate(metrics.get("brand_name"), 50)
     if source.get("scope") == "market":
-        market_name = source.get("market_name") or metrics["brand_name"]
-        value = fmtr.currency(metrics.get("total_revenue_2025"))
-        overview = (f"Nel mercato {market_name}, Helium 10 stima vendite per {value} nel 2025 per tutti i marchi."
-                    if it else f"Helium 10 estimates {value} in 2025 sales across all brands in the {market_name} market.")
+        market_name = source.get("market_name") or brand
+        overview = tr(f"The {market_name} sample includes all brands in the selected market.",
+                      f"Il campione {market_name} comprende tutti i marchi del mercato selezionato.")
+        if revenue != fmtr.EMPTY:
+            overview = tr(f"Helium 10 estimates {revenue} in 2025 sales across all brands in the {market_name} market.",
+                          f"Nel mercato {market_name}, Helium 10 stima vendite per {revenue} nel 2025 per tutti i marchi.")
         return {"overview": overview, "strengths": [], "weaknesses": [], "approach_pillars": [], "roadmap": [],
                 "conclusions": {"current_situation": [overview], "strengths": [], "plan": [], "urgency": []}}
-    brand = metrics["brand_name"]
-    top_category = _real_category((metrics.get("revenue_by_subcategory") or [{}])[0].get("subcategory"))
-    decline_subcat = _real_category((metrics.get("subcategory_with_largest_decline") or {}).get("subcategory"))
-    active = metrics.get("active_asins_2025") or 0
-    total = metrics.get("total_asins_2025") or 0
-    inactive_pct = metrics.get("percentage_inactive_asins") or 0
-    rating = metrics.get("weighted_average_rating")
-    declining = int(metrics.get("declining_asins_count") or 0)
-    top5_share = metrics.get("top_5_revenue_share")
-    revenue_2025 = fmtr.currency(metrics.get("total_revenue_2025"))
 
-    if it:
-        focus = f"sui contenuti di {top_category}" if top_category else "sui contenuti delle categorie principali"
-        overview = (
-            f"{brand} ha generato {revenue_2025} nel 2025 con {active} ASIN attivi su {total}. "
-            f"La principale opportunità è recuperare la copertura del catalogo inattivo e concentrare "
-            f"l'investimento {focus}."
-        )
-        strengths = ["Il fatturato è concentrato su ASIN di punta identificabili: la prioritizzazione è praticabile."]
-        if top_category:
-            strengths.append(f"La categoria principale, {top_category}, mostra slancio.")
-        if rating is not None:
-            strengths.append(f"La valutazione media è {fmtr.number(rating, 2)} dove le recensioni sono presenti.")
-        weaknesses = [f"Il {fmtr.share(inactive_pct)} del catalogo 2025 è inattivo."]
-        if declining > 0:
-            weaknesses.append(f"{declining} ASIN attivi comparabili sono in calo anno su anno.")
-        weaknesses.append("Contenuti delle schede e controllo dei rivenditori richiedono interventi mirati dove i dati mostrano lacune.")
-        adv_focus = f"su {top_category}" if top_category else "sulle categorie a maggior fatturato"
-        pillars = [
-            {"title": "Cleanup & Advanced SEO",
-             "body": f"Dare priorità agli ASIN a maggior fatturato e colmare i gap di contenuto nel catalogo attivo {brand}."},
-            {"title": "Brand Protection",
-             "body": "Monitorare frammentazione dei seller, proprietà della Buy Box e pressione sui prezzi dove i dati seller sono presenti."},
-            {"title": "Integrated ADV Strategy",
-             "body": f"Concentrare le campagne {adv_focus} e difendere la domanda branded prima di ampliare la copertura."},
-        ]
-        roadmap = [
-            {"phase": "01", "title": "Audit & Quick Wins · Mesi 1–3",
-             "body": "Audit del catalogo, pulizia SEO, immagini sugli ASIN prioritari, verifica rivenditori e prime campagne."},
-            {"phase": "02", "title": "Scaling & Optimization · Mesi 4–8",
-             "body": "Rollout contenuti A+, riattivazione selettiva degli ASIN inattivi, espansione campagne e monitoraggio Buy Box."},
-            {"phase": "03", "title": "Consolidation & Growth · Mesi 9–12",
-             "body": "Ottimizzazione Brand Store, bundle o varianti dove supportati, reporting KPI mensile e tuning del ROI."},
-        ]
-        current_situation = [f"Fatturato 2025: {revenue_2025}", f"ASIN attivi: {active} su {total}"]
-        conclusion_strengths = []
-        if top_category:
-            conclusion_strengths.append(f"Categoria principale: {top_category}")
-        # A 0,0% "strength" reads as nonsense; with no revenue there is nothing
-        # to concentrate.
-        if top5_share:
-            conclusion_strengths.append(f"I top 5 ASIN generano il {fmtr.share(top5_share)} del fatturato")
-        plan = ["Piano operativo in 3 fasi su 12 mesi"]
-        urgency = [f"Catalogo inattivo: {fmtr.share(inactive_pct)}"]
-        if decline_subcat:
-            urgency.append(f"Sottocategoria in maggior calo: {decline_subcat}")
-        scenario_label_derived = "Scenario realistico a 12 mesi"
-        scenario_label_illustrative = "Intervallo realistico illustrativo"
-    else:
-        focus = f"on {top_category}" if top_category else "on the core revenue categories"
-        overview = (
-            f"{brand} generated {revenue_2025} in 2025 with {active} active ASINs out of {total}. "
-            f"The main opportunity is to recover inactive catalog coverage and focus content investment {focus}."
-        )
-        strengths = ["Revenue is concentrated in identifiable hero ASINs, making prioritization practical."]
-        if top_category:
-            strengths.append(f"Top category momentum is visible in {top_category}.")
-        if rating is not None:
-            strengths.append(f"Average rating is {fmtr.number(rating, 2)} where ratings are present.")
-        weaknesses = [f"{fmtr.share(inactive_pct)} of the 2025 catalog is inactive."]
-        if declining > 0:
-            weaknesses.append(f"{declining} comparable active ASINs declined year over year.")
-        weaknesses.append("Listing content and reseller control require targeted cleanup where source columns show gaps.")
-        adv_focus = f"on {top_category}" if top_category else "on the top revenue categories"
-        pillars = [
-            {"title": "Cleanup & Advanced SEO",
-             "body": f"Prioritize the top revenue ASINs and fix content gaps across the active {brand} catalog."},
-            {"title": "Brand Protection",
-             "body": "Monitor seller fragmentation, Buy Box ownership and pricing pressure where seller data is present."},
-            {"title": "Integrated ADV Strategy",
-             "body": f"Concentrate campaigns {adv_focus} and defend branded demand before scaling broader coverage."},
-        ]
-        roadmap = [
-            {"phase": "01", "title": "Audit & Quick Wins · Months 1–3",
-             "body": "Catalog audit, SEO cleanup, image fixes on priority ASINs, reseller review and initial campaigns."},
-            {"phase": "02", "title": "Scaling & Optimization · Months 4–8",
-             "body": "A+ content rollout, selective inactive ASIN reactivation, campaign expansion and Buy Box monitoring."},
-            {"phase": "03", "title": "Consolidation & Growth · Months 9–12",
-             "body": "Brand Store optimization, bundles or variants where supported, monthly KPI reporting and ROI tuning."},
-        ]
-        current_situation = [f"Revenue 2025: {revenue_2025}", f"Active ASINs: {active} out of {total}"]
-        conclusion_strengths = []
-        if top_category:
-            conclusion_strengths.append(f"Top category: {top_category}")
-        if top5_share:
-            conclusion_strengths.append(f"Top 5 ASINs drive {fmtr.share(top5_share)} of revenue")
-        plan = ["Use a 3-phase 12-month operating plan"]
-        urgency = [f"Inactive catalog: {fmtr.share(inactive_pct)}"]
-        if decline_subcat:
-            urgency.append(f"Largest declining subcategory: {decline_subcat}")
-        scenario_label_derived = "Realistic scenario at 12 months"
-        scenario_label_illustrative = "Illustrative realistic range"
+    active = metrics.get("active_asins_2025")
+    total = metrics.get("total_asins_2025")
+    inactive = metrics.get("inactive_asins_2025") or 0
+    images = metrics.get("asins_with_fewer_than_5_images") or 0
+    declining = metrics.get("declining_asins_count") or 0
+    comparable = metrics.get("comparable_active_asins_count")
+    actions = build_priority_actions(metrics, language)
+    estimated = source.get("kind") in EXTERNAL_ESTIMATE_SOURCES
+    situation = []
+    overview = tr(f"2025 revenue is unavailable for the {brand} sample",
+                  f"Il fatturato 2025 del campione {brand} non è disponibile")
+    if revenue != fmtr.EMPTY:
+        label = tr("Estimated revenue", "Fatturato stimato") if estimated else tr("Revenue", "Fatturato")
+        situation.append(f"{label} 2025 · {revenue}")
+        if estimated:
+            overview = tr(f"Estimated 2025 sales for the {brand} sample were {revenue}",
+                          f"Le vendite stimate nel 2025 per il campione {brand} ammontano a {revenue}")
+        else:
+            overview = tr(f"The {brand} sample generated {revenue} in 2025",
+                          f"Nel 2025 il campione {brand} ha generato {revenue}")
+    if active is not None and total:
+        coverage = tr(f"{active} of {total} {'ASIN' if total == 1 else 'ASINs'} with sales",
+                      f"{active} ASIN con vendite su {total}")
+        situation.append(coverage)
+        overview += f" ({coverage})"
+    overview += "."
+    if actions and total != 0:
+        overview += f" {actions[0]}."
 
-    scenarios = metrics.get("growth_projection_scenarios") or {}
-    realistic = scenarios.get("realistic") or {}
-    # "€ 0 – € 0" is not a range; suppress it when there is no revenue base.
-    if realistic.get("revenue_high"):
-        label = (scenario_label_derived
-                 if scenarios.get("basis") == "derived_from_yoy_history"
-                 else scenario_label_illustrative)
-        plan.append(f"{label}: {fmtr.currency(realistic['revenue_low'])} – {fmtr.currency(realistic['revenue_high'])}")
+    observations = []
+    weaknesses = []
+    yoy = metrics.get("yoy_percent")
+    if yoy is not None:
+        observations.append(tr("Revenue change", "Variazione del fatturato") + f" 2024–2025 · {fmtr.percent_signed(yoy)}")
+    top = (metrics.get("revenue_by_subcategory") or [{}])[0]
+    category = real_category(top.get("subcategory"))
+    if category and (top.get("revenue_2025") or 0) > 0:
+        observations.append(tr("Top subcategory by revenue", "Prima sottocategoria per ricavi")
+                            + f" · {truncate(category, 52)}")
+    top5 = metrics.get("top_5_revenue_share")
+    if top5 and total and total > 5:
+        observations.append(tr(f"The top five ASINs accounted for {fmtr.share(top5)} of 2025 revenue.",
+                               f"Quota dei primi cinque ASIN sul fatturato 2025 · {fmtr.share(top5)}"))
+    if images:
+        weaknesses.append(tr(f"ASINs with fewer than five images · {images}",
+                             f"ASIN con meno di cinque immagini · {images}"))
+    if declining and comparable:
+        weaknesses.append(tr(f"Revenue fell for {declining} of {comparable} ASINs with sales in both years.",
+                             f"ASIN in calo · {declining} su {comparable} con vendite in entrambi gli anni."))
+    if inactive:
+        weaknesses.append(tr(f"ASINs with zero revenue in 2025 · {inactive}",
+                             f"ASIN senza fatturato nel 2025 · {inactive}"))
+
+    pillars, roadmap, checks = [], [], []
+    if actions and total != 0:
+        # The list contains only evidence-backed gaps on the highest-revenue rows.
+        gaps = (metrics.get("content_health") or {}).get("content_gap_asins") or []
+        examples = [row["asin"] for row in gaps if row.get("asin") and "low_image_count" in (row.get("issues") or [])]
+        scope = tr("Rank affected products by 2025 revenue. Recheck each listing before changing it.",
+                   "Ordinare i prodotti interessati per fatturato 2025. Verificare ogni scheda prima di modificarla.")
+        if images and examples:
+            scope += tr(" Start with ", " Iniziare da ") + ", ".join(examples[:3]) + "."
+        change = tr("Record each change, its date and the ASIN so the outcome can be reviewed separately.",
+                    "Registrare ASIN, data e tipo di modifica per valutarne separatamente gli effetti.")
+        if images:
+            change = tr("Check the photo sequence. Add missing views of the product, packaging or use.",
+                        "Verificare la sequenza delle foto. Aggiungere le viste mancanti di prodotto, confezione o utilizzo.")
+        measure = tr("Compare revenue for the same ASINs over equal periods. Check prices, promotions and stock.",
+                     "Confrontare i ricavi degli stessi ASIN su periodi di pari durata. Verificare prezzi, promozioni e disponibilità.")
+        pillars = [
+            {"title": tr("Which ASINs to check", "Quali ASIN verificare"), "body": scope},
+            {"title": tr("What to change", "Cosa modificare"), "body": change},
+            {"title": tr("How to measure results", "Come misurare i risultati"), "body": measure},
+        ]
+        phase_two = tr("Publish changes in batches and log the publication date for each ASIN.",
+                       "Pubblicare le modifiche per gruppi di prodotti e annotare la data per ogni ASIN.")
+        if inactive:
+            phase_two += tr(" Consider reactivation only for products still in range with confirmed demand.",
+                            " Valutare la riattivazione solo per prodotti ancora in assortimento con domanda verificata.")
+        roadmap = [
+            {"phase": "01", "title": tr("Months 1–3 · First actions", "Mesi 1–3 · Primi interventi"),
+             "body": ". ".join(actions[:2]) + "."},
+            {"phase": "02", "title": tr("Months 4–8 · Controlled rollout", "Mesi 4–8 · Pubblicazione graduale"),
+             "body": phase_two},
+            {"phase": "03", "title": tr("Months 9–12 · Review results", "Mesi 9–12 · Verifica dei risultati"),
+             "body": measure},
+        ]
+        if images:
+            checks.append(tr("Recount listings with fewer than five images after publication.",
+                             "Dopo la pubblicazione, ricontare le schede con meno di cinque immagini."))
+        checks.append(tr("Compare revenue before and after the changes for the same products.",
+                         "Confrontare i ricavi degli stessi prodotti prima e dopo gli interventi."))
 
     narrative = {
-        "overview": overview,
-        "strengths": strengths,
-        "weaknesses": weaknesses,
-        "approach_pillars": pillars,
-        "roadmap": roadmap,
-        "conclusions": {
-            "current_situation": current_situation,
-            "strengths": conclusion_strengths,
-            "plan": plan,
-            "urgency": urgency,
-        },
+        "overview": overview, "strengths": observations, "weaknesses": weaknesses,
+        "approach_pillars": pillars, "roadmap": roadmap,
+        "conclusions": {"current_situation": situation, "strengths": observations[:3],
+                        "plan": actions[:2], "urgency": checks},
     }
     if not metrics.get("rules", {}).get("can_mention_vine", False):
         narrative = _remove_vine_mentions(narrative)
@@ -2373,46 +2377,41 @@ def build_fallback_narrative(metrics: dict[str, Any], language: str = "en") -> d
 
 
 def build_priority_actions(metrics: dict[str, Any], language: str = "en") -> list[str]:
-    """Brand-specific priority actions derived from the deck's real metrics.
-
-    Replaces the old hard-coded per-scenario playbook (identical for every brand)
-    with actions grounded in this brand's actual gaps. Only actions whose
-    underlying metric is present and non-zero are emitted, so the list is never
-    boilerplate; the largest gaps come first.
-    """
-    it = language == "it"
+    """Rank measured gaps by affected ASIN count. Missing evidence is not a gap."""
+    it = str(language or "").lower().startswith("it")
     content = metrics.get("content_health") or {}
     candidates: list[tuple[int, str]] = []
 
-    def add(count: Any, en_text: str, it_text: str) -> None:
+    def add(count: Any, en: str, italian: str) -> None:
         n = int(count or 0)
         if n > 0:
-            candidates.append((n, (it_text if it else en_text).format(n=n)))
+            candidates.append((n, (italian if it else en).format(n=n, s="" if n == 1 else "s")))
 
-    add(metrics.get("inactive_asins_2025"),
-        "Reactivate {n} inactive ASINs", "Riattivare {n} ASIN inattivi")
-    add(metrics.get("asins_with_fewer_than_5_images"),
-        "Add images to {n} ASINs (under 5)", "Aggiungere immagini a {n} ASIN (meno di 5)")
-    add(content.get("asins_missing_aplus_content"),
-        "Add A+ content to {n} ASINs", "Aggiungere contenuti A+ a {n} ASIN")
-    add(content.get("short_title_count"),
-        "Improve {n} short titles", "Migliorare {n} titoli troppo corti")
-    add(content.get("asins_missing_description"),
-        "Add descriptions to {n} ASINs", "Aggiungere descrizioni a {n} ASIN")
-    add(metrics.get("declining_asins_count"),
-        "Review {n} declining ASINs", "Rivedere {n} ASIN in calo")
-    add(metrics.get("asins_with_fewer_than_15_reviews"),
-        "Build reviews on {n} ASINs (under 15)", "Aumentare le recensioni su {n} ASIN (meno di 15)")
+    images = metrics.get("asins_with_fewer_than_5_images")
+    add(images, "Add photos to {n} ASIN{s} with fewer than 5 images, starting with the highest revenue",
+        "Aggiungere foto a 1 ASIN con meno di 5 immagini" if images == 1 else
+        "Aggiungere foto ai {n} ASIN con meno di 5 immagini, in ordine di fatturato")
+    titles = content.get("short_title_count")
+    add(titles, "Review {n} short title{s} for missing product or pack details",
+        "Rivedere 1 titolo breve e precisare prodotto e formato" if titles == 1 else
+        "Rivedere {n} titoli brevi e precisare prodotto e formato")
+    add(metrics.get("declining_asins_count"), "Check price and stock history for {n} ASIN{s} with declining sales",
+        "Verificare prezzi e disponibilità per {n} ASIN in calo dal 2024 al 2025")
+    add(metrics.get("inactive_asins_2025"), "Check availability for {n} ASIN{s} with no revenue in 2025",
+        "Verificare la disponibilità per {n} ASIN senza ricavi nel 2025")
+    if content.get("aplus_content_available") is not False:
+        add(content.get("asins_missing_aplus_content"), "Check A+ eligibility for {n} ASIN{s} without A+ content",
+            "Verificare se è possibile aggiungere contenuti A+ a {n} ASIN che ne sono privi")
+    add(content.get("asins_missing_description"), "Check and complete missing descriptions for {n} ASIN{s}",
+        "Verificare e completare le descrizioni mancanti per {n} ASIN")
+    add(metrics.get("asins_with_fewer_than_15_reviews"), "Review customer feedback on {n} ASIN{s} with fewer than 15 reviews",
+        "Esaminare i commenti dei clienti per {n} ASIN con meno di 15 recensioni")
 
     candidates.sort(key=lambda item: item[0], reverse=True)
-    actions = [text for _, text in candidates[:6]]
-    if not actions:
-        actions = [
-            "Mantenere copertura di catalogo e qualità dei contenuti"
-            if it
-            else "Maintain catalog coverage and content quality"
-        ]
-    return actions
+    if not candidates and metrics.get("total_asins_2025") == 0:
+        return ["Verificare la selezione degli ASIN e la copertura dei dati 2025 prima di decidere gli interventi"
+                if it else "Check the ASIN selection and 2025 data coverage before deciding on changes"]
+    return [action for _, action in candidates[:6]]
 
 
 PROMPT_LIST_CAP = 12
@@ -2469,7 +2468,7 @@ def _prompt_json(payload: Any, *, list_cap: int = PROMPT_LIST_CAP, str_cap: int 
 
 
 class BrandAnalysisNarrativeService:
-    """Generate strategic narrative with Anthropic, with deterministic fallback."""
+    """Allow AI to prioritize supporting observations, never to author claims or instructions."""
 
     def __init__(self, api_key: Optional[str] = None) -> None:
         self.api_key = api_key or settings.ANTHROPIC_API_KEY
@@ -2482,95 +2481,57 @@ class BrandAnalysisNarrativeService:
         provenance: Optional[dict[str, Any]] = None,
         limitations: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
-        source = (metrics.get("prospect") or {}).get("source") or {}
-        if not self.api_key or source.get("scope") == "market":
-            return build_fallback_narrative(metrics, language)
+        narrative = build_fallback_narrative(metrics, language)
+        fields = ("strengths", "weaknesses")
+        # Prospect decks render their own data blocks. The managed deck
+        # only needs ranking if its revenue callout has multiple facts.
+        if not self.api_key or metrics.get("prospect") or len(narrative["strengths"]) < 2:
+            return narrative
 
         try:
             import anthropic
 
-            client = anthropic.Anthropic(api_key=self.api_key)
-            lang_instruction = "Respond entirely in Italian." if language == "it" else "Respond entirely in English."
-            vine_rule = (
-                "You may mention Amazon Vine only if can_mention_vine is true. "
-                "If false, do not mention Amazon Vine anywhere."
-            )
-            prompt = f"""You are an Amazon marketplace strategy analyst. Create narrative text for a Brand Analysis deck using internal template {NARRATIVE_TEMPLATE_VERSION}.
+            # Accept only permutations of verified observations. No free text
+            # or extra fields (including per-slide overrides) enter the deck.
+            observations = {key: list(enumerate(narrative[key])) for key in fields}
+            prompt = f"""Prioritize the supporting evidence for an Amazon Brand Analysis report.
+Rank the observations in each group by relevance to the priority actions and reliability
+of the evidence. Use only the zero-based indices provided in that group. Return JSON
+with exactly two keys, "strengths" and "weaknesses", each containing ALL of its integer
+indices once, most important first. For an empty group return []. Do not add any text.
 
-{lang_instruction}
-
-Metrics are already calculated. Do not calculate, infer, invent, round, or change numbers.
-Use only the deterministic metrics in this JSON:
-{_prompt_json(metrics)}
-
-Metric provenance:
+Observations:
+{_prompt_json(observations)}
+Verified actions:
+{_prompt_json(build_priority_actions(metrics, language))}
+Source quality:
 {_prompt_json(provenance or {}, list_cap=6, str_cap=200)}
-
-Limitations and N/A reasons:
-{_prompt_json(limitations or {}, list_cap=8, str_cap=200)}
-
-Never convert search proxy metrics into revenue market share. Never infer historical Buy Box owner from a current snapshot. Never invent competitor revenue or market size.
-If prospect.source.scope is market, use the selected market as the subject. Its revenues and units cover all brands in that market, and brand ownership and brand-specific shares are unavailable.
-When market_analysis carries Brand Analytics search metrics (search_click_share, search_purchase_share, search_term_competitors), weave search visibility into the overview, strengths or weaknesses — especially terms where a competitor wins the top click.
-growth_projection_scenarios.basis tells you whether the scenario bands are derived from the brand's actual YoY history or are illustrative defaults; describe them accordingly and never call illustrative bands a forecast.
-
-{vine_rule}
-
-Return ONLY valid JSON with exactly this structure:
-{{
-  "overview": "2 sentence current-state overview",
-  "strengths": ["strength 1", "strength 2", "strength 3"],
-  "weaknesses": ["weakness 1", "weakness 2", "weakness 3"],
-  "approach_pillars": [
-    {{"title": "Cleanup & Advanced SEO", "body": "specific body"}},
-    {{"title": "Brand Protection", "body": "specific body"}},
-    {{"title": "Integrated ADV Strategy", "body": "specific body"}}
-  ],
-  "roadmap": [
-    {{"phase": "01", "title": "Audit & Quick Wins - Months 1-3", "body": "specific actions"}},
-    {{"phase": "02", "title": "Scaling & Optimization - Months 4-8", "body": "specific actions"}},
-    {{"phase": "03", "title": "Consolidation & Growth - Months 9-12", "body": "specific actions"}}
-  ],
-  "conclusions": {{
-    "current_situation": ["bullet", "bullet"],
-    "strengths": ["bullet", "bullet"],
-    "plan": ["bullet", "bullet"],
-    "urgency": ["bullet", "bullet"]
-  }}
-}}"""
+Limitations:
+{_prompt_json(limitations or {}, list_cap=8, str_cap=200)}"""
+            client = anthropic.Anthropic(api_key=self.api_key)
             message = client.messages.create(
-                model="claude-sonnet-4-6",
-                max_tokens=2200,
+                model="claude-sonnet-4-6", max_tokens=300,
                 messages=[{"role": "user", "content": prompt}],
             )
-            response_text = message.content[0].text.strip()
-            if response_text.startswith("```"):
-                lines = response_text.splitlines()
-                lines = lines[1:-1] if lines and lines[-1].strip() == "```" else lines[1:]
-                response_text = "\n".join(lines)
-            parsed = json.loads(response_text)
-            narrative = self._validate(parsed)
+            raw = message.content[0].text.strip()
+            if raw.startswith("```"):
+                raw = "\n".join(raw.splitlines()[1:-1])
+            order = json.loads(raw)
+            if not isinstance(order, dict) or set(order) != set(fields):
+                return narrative
+            ranked = {}
+            for key in fields:
+                indices = order[key]
+                if (not isinstance(indices, list)
+                        or not all(type(i) is int for i in indices)
+                        or sorted(indices) != list(range(len(narrative[key])))):
+                    return narrative
+                ranked[key] = [narrative[key][i] for i in indices]
+            narrative.update(ranked)
+            narrative["conclusions"]["strengths"] = ranked["strengths"][:3]
         except Exception:
-            logger.exception("Brand analysis AI narrative failed; using fallback")
-            narrative = build_fallback_narrative(metrics, language)
-
-        if not metrics.get("rules", {}).get("can_mention_vine", False):
-            narrative = _remove_vine_mentions(narrative)
+            logger.exception("Brand analysis evidence ranking failed. Keeping the source order.")
         return narrative
-
-    @staticmethod
-    def _validate(data: dict[str, Any]) -> dict[str, Any]:
-        required = {"overview", "strengths", "weaknesses", "approach_pillars", "roadmap", "conclusions"}
-        missing = required - set(data)
-        if missing:
-            raise ValueError(f"AI response missing keys: {missing}")
-        if not isinstance(data["approach_pillars"], list) or len(data["approach_pillars"]) < 3:
-            raise ValueError("AI response approach_pillars must contain at least 3 items")
-        if not isinstance(data["roadmap"], list) or len(data["roadmap"]) < 3:
-            raise ValueError("AI response roadmap must contain at least 3 items")
-        if not isinstance(data["conclusions"], dict):
-            raise ValueError("AI response conclusions must be an object")
-        return data
 
 
 def format_currency(value: Optional[float], digits: int = 0) -> str:
@@ -2734,37 +2695,38 @@ PPTX_STATIC_STRINGS: dict[str, dict[str, str]] = {
         "search_visibility_footnote": "Source: Amazon Brand Analytics search-terms report. Shares are search-level signals, never revenue market share.",
         # Approach
         "approach_title": "Our Approach",
-        "approach_subtitle": "Three pillars for professional Amazon channel management",
-        "approach_visibility": "VISIBILITY",
-        "approach_visibility_sub": "SEO - ADV - Keywords",
-        "approach_conversion": "CONVERSION",
-        "approach_conversion_sub": "Content - Images - A+",
-        "approach_loyalty": "LOYALTY",
-        "approach_loyalty_sub": "Brand Store - Reviews",
+        "approach_subtitle": "How to test a change on the selected ASINs",
+        "approach_selection": "SELECTION",
+        "approach_selection_sub": "2025 revenue by ASIN",
+        "approach_change": "CHANGE LOG",
+        "approach_change_sub": "ASIN, change and publication date",
+        "approach_result": "RESULT",
+        "approach_result_sub": "Revenue over comparable periods",
         # Roadmap
         "roadmap_title": "Operational Roadmap",
         "roadmap_subtitle": "3-phase action plan for the first 12 months",
         # Projection
         "projection_title": "Growth Scenarios",
-        "projection_subtitle": "Illustrative 12-month revenue ranges, not a forecast",
-        "projection_subtitle_derived": "12-month revenue ranges anchored to the brand's actual YoY trend",
-        "projection_revenue_at_12m": "Estimated revenue at 12 months",
-        "current_situation": "Current Situation",
-        "projection_active_asins": "active ASINs out of",
-        "scenario_conservative": "CONSERVATIVE",
-        "scenario_realistic": "REALISTIC",
-        "scenario_optimistic": "OPTIMISTIC",
+        "projection_subtitle": "Illustrative changes applied to revenue from the 2025 sample",
+        "projection_subtitle_derived": "Twelve-month scenarios for the 2025 sample based on the 2024–2025 revenue change",
+        "projection_revenue_at_12m": "Estimated revenue at 12 months from the 2025 base",
+        "projection_base": "2025 sample revenue",
+        "projection_sample": "{n} ASINs in the sample",
+        "projection_sample_single": "1 ASIN in the sample",
+        "scenario_conservative": "LOWER RANGE",
+        "scenario_realistic": "MIDDLE RANGE",
+        "scenario_optimistic": "UPPER RANGE",
         "projection_actions_title": "Priority actions for this brand",
-        "projection_actions_subtitle": "Where to act first, based on this analysis",
-        "projection_disclaimer": "Illustrative scenarios based on uniform growth assumptions, not a forecast. Adjust with brand-specific targets.",
-        "projection_disclaimer_derived": "Scenario bands derived from the brand's actual YoY trend and risk-adjusted for declining ASINs. Directional ranges, not a forecast.",
+        "projection_actions_subtitle": "Ranked by the number of affected ASINs in the sample",
+        "projection_disclaimer": "These standard assumptions illustrate possible outcomes. This is not a forecast and excludes 2026 results.",
+        "projection_disclaimer_derived": "This simulation uses the selected products’ historical revenue. It excludes 2026 results and is not a forecast.",
         # Conclusions
         "conclusions_title": "Conclusions",
         "conclusions_subtitle": "Summary and next steps",
-        "conclusions_current_situation": "Current Situation",
-        "conclusions_strengths": "Strengths",
-        "conclusions_plan": "3-Phase Plan - 12 Months",
-        "conclusions_urgency": "Urgency",
+        "conclusions_current_situation": "2025 sample",
+        "conclusions_strengths": "Revenue breakdown",
+        "conclusions_plan": "First actions",
+        "conclusions_urgency": "Checks after changes",
     },
     "it": {
         # Cover
@@ -2902,37 +2864,38 @@ PPTX_STATIC_STRINGS: dict[str, dict[str, str]] = {
         "search_visibility_footnote": "Fonte: report Brand Analytics sui termini di ricerca. Le quote sono segnali di ricerca, mai quota di mercato a fatturato.",
         # Approach
         "approach_title": "Il nostro approccio",
-        "approach_subtitle": "Tre pilastri per una gestione professionale del canale Amazon",
-        "approach_visibility": "VISIBILITÀ",
-        "approach_visibility_sub": "SEO - ADV - Keyword",
-        "approach_conversion": "CONVERSIONE",
-        "approach_conversion_sub": "Contenuti - Immagini - A+",
-        "approach_loyalty": "FIDELIZZAZIONE",
-        "approach_loyalty_sub": "Brand Store - Recensioni",
+        "approach_subtitle": "Come valutare una modifica sugli ASIN selezionati",
+        "approach_selection": "SELEZIONE",
+        "approach_selection_sub": "Fatturato 2025 per ASIN",
+        "approach_change": "REGISTRO DELLE MODIFICHE",
+        "approach_change_sub": "ASIN, intervento e data di pubblicazione",
+        "approach_result": "RISULTATO",
+        "approach_result_sub": "Ricavi in periodi confrontabili",
         # Roadmap
         "roadmap_title": "Roadmap operativa",
         "roadmap_subtitle": "Piano d'azione in 3 fasi per i primi 12 mesi",
         # Projection
         "projection_title": "Scenari di crescita",
-        "projection_subtitle": "Intervalli di fatturato illustrativi a 12 mesi, non una previsione",
-        "projection_subtitle_derived": "Intervalli di fatturato a 12 mesi ancorati al trend YoY effettivo del brand",
-        "projection_revenue_at_12m": "Fatturato stimato a 12 mesi",
-        "current_situation": "Situazione attuale",
-        "projection_active_asins": "ASIN attivi su",
-        "scenario_conservative": "CONSERVATIVO",
-        "scenario_realistic": "REALISTICO",
-        "scenario_optimistic": "OTTIMISTICO",
+        "projection_subtitle": "Variazioni ipotetiche applicate al fatturato del campione 2025",
+        "projection_subtitle_derived": "Scenari a 12 mesi per il campione 2025 basati sulla variazione del fatturato dal 2024 al 2025",
+        "projection_revenue_at_12m": "Fatturato simulato a 12 mesi su base 2025",
+        "projection_base": "Fatturato campione 2025",
+        "projection_sample": "{n} ASIN nel campione",
+        "projection_sample_single": "1 ASIN nel campione",
+        "scenario_conservative": "FASCIA BASSA",
+        "scenario_realistic": "FASCIA CENTRALE",
+        "scenario_optimistic": "FASCIA ALTA",
         "projection_actions_title": "Azioni prioritarie per questa marca",
-        "projection_actions_subtitle": "Dove intervenire per primi, sulla base di questa analisi",
-        "projection_disclaimer": "Scenari illustrativi basati su ipotesi di crescita uniforme, non una previsione. Da adattare con obiettivi specifici della marca.",
-        "projection_disclaimer_derived": "Fasce di scenario derivate dal trend YoY effettivo del brand, con correzione per gli ASIN in calo. Intervalli indicativi, non una previsione.",
+        "projection_actions_subtitle": "Ordine di priorità per numero di ASIN interessati nel campione",
+        "projection_disclaimer": "Le ipotesi standard illustrano possibili risultati. La simulazione non è una previsione e non utilizza i dati del 2026.",
+        "projection_disclaimer_derived": "La simulazione usa i ricavi storici dei prodotti selezionati. Non utilizza i risultati del 2026 e non è una previsione.",
         # Conclusions
         "conclusions_title": "Conclusioni",
         "conclusions_subtitle": "Sintesi e prossimi passi",
-        "conclusions_current_situation": "Situazione attuale",
-        "conclusions_strengths": "Punti di forza",
-        "conclusions_plan": "Piano in 3 fasi - 12 mesi",
-        "conclusions_urgency": "Urgenza",
+        "conclusions_current_situation": "Campione 2025",
+        "conclusions_strengths": "Andamento e composizione dei ricavi",
+        "conclusions_plan": "Primi interventi",
+        "conclusions_urgency": "Verifiche dopo gli interventi",
     },
 }
 
@@ -3574,6 +3537,11 @@ def _process_brand_analysis_job(job_id: str) -> None:
                     account = account_result.scalar_one_or_none()
                     if not account:
                         raise BrandAnalysisDataError("Internal data mode requires a connected Amazon account.")
+                    report_scope = {
+                        "account_type": account.account_type.value,
+                        "marketplace": account.marketplace_country,
+                        "selection": "asin_list" if job.asin_list else "brand",
+                    }
 
                     await _set_status("capability_checking", "Checking Amazon/SP-API capabilities", 8)
                     capability_result = await detect_brand_analysis_capabilities(
@@ -3793,6 +3761,7 @@ def _process_brand_analysis_job(job_id: str) -> None:
                     if isinstance(adapter, AmazonAccountDataSource):
                         readiness = adapter.describe_readiness()
                         metrics["data_readiness"] = readiness
+                        metrics["report_scope"] = report_scope
                         incomplete_years = [
                             int(year)
                             for year, report in (readiness.get("years") or {}).items()
@@ -3807,7 +3776,11 @@ def _process_brand_analysis_job(job_id: str) -> None:
                         limitations["items"].append(
                             {
                                 "area": "optional_catalog_fields",
-                                "message": "Some optional catalog fields are unavailable and appear as N/A.",
+                                "message": (
+                                    "La fonte non fornisce tutti i dati facoltativi del catalogo."
+                                    if job.language == "it" else
+                                    "The source does not include every optional catalog field."
+                                ),
                             }
                         )
                         limitations["has_limitations"] = True

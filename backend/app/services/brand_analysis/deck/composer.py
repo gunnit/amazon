@@ -78,9 +78,12 @@ class DeckComposer:
     def manifest(self) -> list[dict[str, Any]]:
         return getattr(self, "_manifest", [])
 
-    @staticmethod
-    def _block_name(block: Block) -> str:
-        return block.id.replace("_", " ").title()
+    def _block_name(self, block: Block) -> str:
+        if self.ctx.language != "it":
+            return block.id.replace("_", " ").title()
+        key = f"{block.id}_title"
+        label = self.ctx.t(key)
+        return label if label != key else block.id.replace("_", " ").title()
 
 
 def build_deck(metrics: dict[str, Any], narrative: dict[str, Any], language: str = "en") -> bytes:

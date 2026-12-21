@@ -16,30 +16,40 @@ class OperationalGapBlock(BaseBlock):
             ctx.m("percentage_inactive_asins"),
             ctx.m("percentage_declining_asins_among_active"),
             ctx.m("asins_with_more_than_1_seller"),
-            ctx.m("top_5_revenue_share"),
+            ctx.m("declining_asins_count"),
+            ctx.m("subcategory_with_largest_decline"),
         )
-        return any(value not in (None, 0) for value in signals)
+        return any(signals) or bool(ctx.m("top_5_revenue_share") and not ConcentrationRiskBlock().is_available(ctx))
 
     def render(self, ctx, deck, page: int) -> BlockResult:
         slide = deck.blank_slide()
         deck.chrome(slide, page)
         deck.heading(slide, ctx.t("operational_gap_title"), ctx.t("operational_gap_subtitle"))
-        decline = ctx.m("subcategory_with_largest_decline") or {}
-        decline_subcat = fmt.real_category(decline.get("subcategory"))
-        # Subcategory name goes in the small label, the percentage is the KPI
-        # value — a long name can never overflow the tile.
-        decline_kpi = (
-            (f"{ctx.t('kpi_largest_subcat_decline')} · {fmt.truncate(decline_subcat, 24)}",
-             ctx.fmt.percent_signed(decline.get("yoy_percent")))
-            if decline_subcat and decline.get("yoy_percent") is not None
-            else (ctx.t("kpi_largest_subcat_decline"), fmt.EMPTY)
+        comparable = ctx.m("comparable_active_asins_count")
+        declining = ctx.m("declining_asins_count")
+        # A newly active ASIN has no prior-year baseline. Use the paired
+        # counts, even if a stored narrative used all active ASINs instead.
+        rate = ctx.m("percentage_declining_asins_among_active")
+        if comparable == 0:
+            rate = None
+        elif comparable and declining is not None:
+            rate = 100 * declining / comparable
+        categories = sorted(
+            (row for row in (ctx.m("revenue_by_subcategory") or [])
+             if fmt.real_category(row.get("subcategory")) and row.get("yoy_percent") is not None),
+            key=lambda row: row["yoy_percent"],
         )
         kpis = [
-            (ctx.t("kpi_pct_inactive_asins"), ctx.fmt.share(ctx.m("percentage_inactive_asins"))),
-            (ctx.t("kpi_pct_declining_asins"), ctx.fmt.share(ctx.m("percentage_declining_asins_among_active"))),
-            (ctx.t("kpi_asins_multi_seller"), ctx.fmt.integer(ctx.m("asins_with_more_than_1_seller"))),
-            decline_kpi,
+            (ctx.t("kpi_active_2025"), ctx.fmt.integer(ctx.m("active_asins_2025"))),
+            (ctx.t("kpi_comparable"), ctx.fmt.integer(comparable)),
+            (ctx.t("kpi_pct_declining_asins"), ctx.fmt.share(rate)),
         ]
+        if categories and categories[0]["yoy_percent"] < 0:
+            kpis.append((ctx.t("kpi_largest_subcat_decline"), ctx.fmt.percent_signed(categories[0]["yoy_percent"])))
+        elif ctx.m("asins_with_more_than_1_seller"):
+            kpis.append((ctx.t("kpi_asins_multi_seller"), ctx.fmt.integer(ctx.m("asins_with_more_than_1_seller"))))
+        elif ctx.m("percentage_inactive_asins"):
+            kpis.append((ctx.t("kpi_pct_inactive_asins"), ctx.fmt.share(ctx.m("percentage_inactive_asins"))))
         kpis = [k for k in kpis if k[1] != fmt.EMPTY]
         gap = 0.24
         max_card = 4.2 if len(kpis) >= 3 else 6.16
@@ -48,19 +58,29 @@ class OperationalGapBlock(BaseBlock):
             deck.kpi(slide, DeckTheme.MARGIN + idx * (card_w + gap), 1.6, card_w, 1.45,
                      label, value, fill=DeckTheme.kpi_fill(idx))
 
-        fragments = []
-        if ctx.m("percentage_inactive_asins") not in (None, 0):
-            fragments.append(ctx.t("frag_inactive").format(pct=ctx.fmt.share(ctx.m("percentage_inactive_asins"))))
-        if ctx.m("percentage_declining_asins_among_active") not in (None, 0):
-            fragments.append(ctx.t("frag_declining").format(
-                pct=ctx.fmt.share(ctx.m("percentage_declining_asins_among_active"))))
-        if fragments:
-            _insight_strip(ctx, deck, slide, self.id,
-                           f"{ctx.t('frag_gap_prefix')} {'; '.join(fragments)}.")
+        if comparable and declining is not None:
+            summary = ctx.t("decline_counts").format(
+                n=ctx.fmt.integer(declining), comparable=ctx.fmt.integer(comparable), pct=ctx.fmt.share(rate))
+            if ctx.m("active_asins_2025") is not None:
+                summary += " " + ctx.t("active_count").format(active=ctx.fmt.integer(ctx.m("active_asins_2025")))
+            _insight_strip(ctx, deck, slide, self.id, summary, use_narrative=False)
+        elif comparable == 0:
+            _insight_strip(ctx, deck, slide, self.id, ctx.t("no_comparable"), use_narrative=False)
 
-        # The Concentration Risk slide carries the same trio plus the product
-        # table; repeat it here only when that slide will not render.
-        if not ConcentrationRiskBlock().is_available(ctx):
+        if categories:
+            rows = [
+                [fmt.truncate(" ".join(row["subcategory"].split()), 56),
+                 ctx.fmt.currency(row.get("revenue_2024")), ctx.fmt.currency(row.get("revenue_2025")),
+                 ctx.fmt.percent_signed(row["yoy_percent"])]
+                for row in categories[:6]
+            ]
+            deck.text(slide, DeckTheme.MARGIN, 3.32, DeckTheme.content_w(), 0.3,
+                      ctx.t("subcategory_change"), size=13, bold=True, color=DeckTheme.BRAND_PRIMARY)
+            deck.table(slide, DeckTheme.MARGIN, 3.7,
+                       [ctx.t("table_subcategory"), ctx.t("kpi_revenue_2024"),
+                        ctx.t("kpi_revenue_2025"), ctx.t("table_change")],
+                       rows, [6.21, 2.25, 2.25, 1.9], accent_columns=[3])
+        elif not ConcentrationRiskBlock().is_available(ctx) and ctx.m("top_5_revenue_share") is not None:
             deck.text(slide, DeckTheme.MARGIN, 3.3, DeckTheme.content_w(), 0.3,
                       ctx.t("revenue_concentration"), size=13, bold=True, color=DeckTheme.BRAND_PRIMARY)
             conc_all = [

@@ -18,6 +18,7 @@ from app.schemas.brand_analysis import BrandAnalysisCreate  # noqa: E402
 from app.services.brand_analysis.prospect import build_prospect_metrics  # noqa: E402
 from app.services.brand_analysis_service import (  # noqa: E402
     BrandAnalysisDataError,
+    assess_data_completeness,
     brand_rows,
     build_brand_analysis_pptx,
     calculate_brand_metrics,
@@ -91,6 +92,29 @@ class FakeClient:
 
 def _source(client=None, today=date(2026, 11, 17)):
     return Helium10MarketDataSource(market_id=42, client=client or FakeClient(), today=today)
+
+
+def test_fractional_estimates_and_zero_revenue_competitors_match_the_deck():
+    client = FakeClient(years={
+        2024: [_item(1, 80, 18.2), _item(2, 20, 6, brand="Competitor")],
+        2025: [_item(1, 60, 10.45), _item(3, 80, 11.48), _item(2, 0, 0, brand="Competitor")],
+    })
+    source = _source(client)
+    before, after = (asyncio.run(source.fetch_year(year)) for year in (2024, 2025))
+    metrics = calculate_brand_metrics(before, after, brand_name="Testbrand")
+    prospect = build_prospect_metrics(
+        brand_rows(before.rows, "Testbrand", exact=True), brand_rows(after.rows, "Testbrand", exact=True),
+        brand_name="Testbrand",
+    )
+    assert metrics["total_units_sold_2025"] == round(prospect["units_2025"]) == 22
+    assert metrics["market_share_2024"] == 80
+    assert metrics["market_share_2025"] is None
+    assert metrics["market_size_2025"] is None
+    assert metrics["market_analysis"]["status"] == "not_available"
+    assert metrics["seller_buy_box_summary"]["offer_count_available"] is False
+    assert assess_data_completeness(before, after)["optional_fields_complete"] is True
+    after.rows["sellers"] = None
+    assert assess_data_completeness(before, after)["missing_optional_fields_2025"] == ["sellers"]
 
 
 def test_latest_end_follows_the_saturday_cutoff():

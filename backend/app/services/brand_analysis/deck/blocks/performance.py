@@ -7,8 +7,9 @@ from app.services.brand_analysis.deck.block import BaseBlock, BlockResult, Secti
 from app.services.brand_analysis.deck.theme import DeckTheme
 
 
-def _insight_strip(ctx, deck, slide, block_id: str, fallback: str, y: float = 6.5) -> None:
-    insight = ctx.block_insight(block_id)
+def _insight_strip(ctx, deck, slide, block_id: str, fallback: str, y: float = 6.5, *,
+                   use_narrative: bool = True) -> None:
+    insight = ctx.block_insight(block_id) if use_narrative else {}
     text = insight.get("insight") or fallback
     rec = insight.get("recommendation")
     deck.rect(slide, DeckTheme.MARGIN, y, DeckTheme.content_w(), 0.5, DeckTheme.SURFACE,
@@ -65,8 +66,6 @@ class CatalogHealthBlock(BaseBlock):
             (ctx.t("kpi_new_yoy"), ctx.fmt.integer(ctx.m("new_asins_yoy"))),
         ]
         kpis = [k for k in kpis if k[1] != fmt.EMPTY]
-        if not kpis:
-            kpis = []
         gap = 0.24
         card_w = min((DeckTheme.content_w() - gap * (max(len(kpis), 1) - 1)) / max(len(kpis), 1), 4.2)
         for idx, (label, value) in enumerate(kpis):
@@ -77,10 +76,10 @@ class CatalogHealthBlock(BaseBlock):
         missing = completeness.get("missing_optional_fields_2025") or []
         limitations = (ctx.metrics.get("limitations") or {}).get("items") or []
         none_bullet = ctx.t("value_none")
-        deck.callout(slide, DeckTheme.MARGIN, 3.35, 6.15, 3.0, ctx.t("missing_optional_fields_2025"),
-                     [str(item).replace("_", " ") for item in missing[:6]] or [none_bullet])
-        deck.callout(slide, DeckTheme.MARGIN + 6.45, 3.35, 6.15, 3.0, ctx.t("source_limitations"),
-                     [str(item.get("area")).replace("_", " ") for item in limitations[:6]] or [none_bullet],
+        deck.callout(slide, DeckTheme.MARGIN, 3.35, 6.15, 3.50, ctx.t("missing_optional_fields_2025"),
+                     ctx.catalog_labels("field", missing) or [none_bullet])
+        deck.callout(slide, DeckTheme.MARGIN + 6.45, 3.35, 6.15, 3.50, ctx.t("source_limitations"),
+                     ctx.catalog_labels("limit", (item.get("area") for item in limitations)) or [none_bullet],
                      accent=DeckTheme.MUTED)
         return BlockResult(rendered=True)
 
@@ -101,23 +100,23 @@ class ActiveInactiveBlock(BaseBlock):
         deck.heading(slide, ctx.t("active_inactive_title"), ctx.t("active_inactive_subtitle"))
         active = int(ctx.m("active_asins_2025") or 0)
         inactive = int(ctx.m("inactive_asins_2025") or 0)
-        total = active + inactive
+        total = int(ctx.m("total_asins_2025") or active + inactive)
+        pct = ctx.fmt.share(100 * inactive / total)
+        inactive_color = DeckTheme.NEGATIVE if inactive else DeckTheme.NEUTRAL_BAR
         png = charts.donut(
             [(ctx.t("kpi_active"), active, DeckTheme.POSITIVE),
-             (ctx.t("kpi_inactive"), inactive, DeckTheme.NEGATIVE)],
-            center=ctx.fmt.share(ctx.m("percentage_inactive_asins")),
+             (ctx.t("kpi_inactive"), inactive, inactive_color)],
+            center=ctx.fmt.integer(total),
         )
         deck.picture(slide, png, DeckTheme.MARGIN, 1.9, 4.0, 3.6)
         deck.kpi(slide, 6.17, 2.0, 3.3, 1.45, ctx.t("kpi_active"), ctx.fmt.integer(active),
                  accent=DeckTheme.POSITIVE)
         deck.kpi(slide, 9.67, 2.0, 3.3, 1.45, ctx.t("kpi_inactive"), ctx.fmt.integer(inactive),
-                 accent=DeckTheme.NEGATIVE)
-        deck.kpi(slide, 6.17, 3.65, 6.8, 1.45, ctx.t("kpi_pct_inactive"),
-                 ctx.fmt.share(ctx.m("percentage_inactive_asins")))
-        fallback = ctx.t("insight_inactive_asins").format(
-            n=ctx.fmt.integer(inactive), total=ctx.fmt.integer(total),
-            pct=ctx.fmt.share(ctx.m("percentage_inactive_asins")))
-        _insight_strip(ctx, deck, slide, self.id, fallback)
+                 accent=inactive_color)
+        deck.kpi(slide, 6.17, 3.65, 6.8, 1.45, ctx.t("kpi_pct_inactive"), pct)
+        key = "insight_all_active" if active == total else "insight_inactive_asins"
+        fallback = ctx.t(key).format(n=ctx.fmt.integer(inactive), total=ctx.fmt.integer(total), pct=pct)
+        _insight_strip(ctx, deck, slide, self.id, fallback, use_narrative=inactive > 0)
         return BlockResult(rendered=True)
 
 
