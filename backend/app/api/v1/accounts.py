@@ -1,5 +1,6 @@
 """Amazon account management endpoints."""
 import logging
+import re
 import secrets
 from datetime import date, datetime, timedelta, timezone
 from typing import Dict, List, Optional, Union
@@ -306,6 +307,37 @@ async def _load_account_metrics(
     return metrics
 
 
+def _apply_reporting_group(organization: Organization, accounts: List[AmazonAccountResponse]) -> None:
+    """Label response objects only after verifying every configured Vendor profile."""
+    settings = getattr(organization, "settings", None)
+    group = settings.get("reporting_account_group") if isinstance(settings, dict) else None
+    if not isinstance(group, dict):
+        return
+    name, countries = group.get("name"), group.get("countries")
+    if not isinstance(name, str) or not isinstance(countries, dict) or len(countries) < 2:
+        return
+    name = name.strip()
+    if not name or len(name) > 255 or any(a.account_name.strip().casefold() == name.casefold() for a in accounts):
+        return
+
+    # Match only canonical UUIDs from this tenant's account list. An obsolete
+    # mapping must never produce a partial group or fall back to name matching.
+    by_id = {str(a.id): a for a in accounts}
+    if len(by_id) != len(accounts):
+        return
+    members = []
+    for country, account_id in countries.items():
+        if not isinstance(country, str) or not re.fullmatch("[A-Z]{2}", country) or not isinstance(account_id, str):
+            return
+        account = by_id.pop(account_id.lower(), None)
+        if (not account or account.organization_id != organization.id or not account.is_active
+                or account.account_type != AccountType.VENDOR or account.marketplace_country != country):
+            return
+        members.append(account)
+    for account in members:
+        account.reporting_group = name
+
+
 @router.get("", response_model=List[AmazonAccountResponse])
 async def list_accounts(
     current_user: CurrentUser,
@@ -318,7 +350,9 @@ async def list_accounts(
         .where(AmazonAccount.organization_id == organization.id)
         .order_by(AmazonAccount.created_at.desc())
     )
-    return [_account_to_response(a, organization) for a in result.scalars().all()]
+    accounts = [_account_to_response(a, organization) for a in result.scalars().all()]
+    _apply_reporting_group(organization, accounts)
+    return accounts
 
 
 async def _queue_ads_history(db: DbSession, account: AmazonAccount) -> None:

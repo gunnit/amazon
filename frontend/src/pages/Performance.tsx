@@ -44,6 +44,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
+import { reportingAccounts, selectedProfiles } from '@/lib/reportingAccounts'
 import { accountsApi, analyticsApi, catalogApi, reportsApi } from '@/services/api'
 import { formatChangePercent, formatCurrency, formatDecimal, formatLocalizedDate, formatNumber, formatTrendPercent } from '@/lib/utils'
 import {
@@ -709,7 +710,9 @@ function PanoramicaTab({
   const contextAccounts =
     accountIds.length === 0
       ? t('reports.context.allAccounts')
-      : inScopeAccounts.map((account) => account.account_name).join(', ')
+      : reportingAccounts(allAccounts)
+          .filter(option => selectedProfiles(option, accountIds).length)
+          .map(option => option.name).join(', ')
   const contextMarketplaces =
     Array.from(new Set(inScopeAccounts.map((account) => account.marketplace_country))).join(', ') || '—'
   const contextType =

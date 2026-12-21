@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { format, subMonths } from 'date-fns'
-import { Download, Loader2, CalendarIcon, Building2, ChevronDown, FileSpreadsheet, Presentation, FileText } from 'lucide-react'
+import { Download, Loader2, CalendarIcon, FileSpreadsheet, Presentation, FileText } from 'lucide-react'
 import {
   Dialog,
   DialogContent,
@@ -12,7 +12,7 @@ import {
 } from '@/components/ui/dialog'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
-import { Badge } from '@/components/ui/badge'
+import { AccountPicker } from '@/components/filters/AccountFilter'
 import {
   Select,
   SelectContent,
@@ -171,7 +171,6 @@ export function ExportModal({ open, onOpenChange, accountIds }: ExportModalProps
   const [selectedTemplate, setSelectedTemplate] = useState<TemplateType>('corporate')
   const [isExporting, setIsExporting] = useState(false)
   const [calendarOpen, setCalendarOpen] = useState(false)
-  const [accountsOpen, setAccountsOpen] = useState(false)
 
   const { data: accounts, isLoading: accountsLoading, isError: accountsFailed, refetch } = useQuery<AmazonAccount[]>({
     queryKey: ['accounts'],
@@ -189,12 +188,6 @@ export function ExportModal({ open, onOpenChange, accountIds }: ExportModalProps
       }
       return next
     })
-  }
-
-  const toggleAccountId = (id: string) => {
-    setSelectedAccountIds((prev) =>
-      prev.includes(id) ? prev.filter((a) => a !== id) : [...prev, id]
-    )
   }
 
   const handleCalendarOpenChange = (nextOpen: boolean) => {
@@ -286,14 +279,6 @@ export function ExportModal({ open, onOpenChange, accountIds }: ExportModalProps
       setIsExporting(false)
     }
   }
-
-  const selectedAccountCount = selectedAccountIds.length
-  const accountLabel =
-    selectedAccountCount === 0
-      ? t('export.allAccounts')
-      : selectedAccountCount === 1
-        ? accounts?.find((a) => a.id === selectedAccountIds[0])?.account_name || '1 account'
-        : t('filter.nAccounts', { n: selectedAccountCount })
 
   const dateDisplayLabel =
     datePreset === 'custom' && customRange
@@ -449,52 +434,10 @@ export function ExportModal({ open, onOpenChange, accountIds }: ExportModalProps
             <label className="text-sm font-medium">{t('export.accounts')}</label>
             {accountsFailed && <QueryError message={t('accounts.loadFailed')} retry={refetch} />}
             {missingAccount && <p role="alert" className="text-sm text-destructive">{t('export.accountUnavailable')}</p>}
-            <Popover open={accountsOpen} onOpenChange={setAccountsOpen}>
-              <PopoverTrigger asChild>
-                <Button variant="outline" disabled={accountsLoading || accountsFailed} className="w-full h-9 justify-between text-sm font-normal">
-                  <span className="flex min-w-0 items-center gap-2">
-                    <Building2 className="h-3.5 w-3.5 text-muted-foreground" />
-                    <span className="truncate">{accountLabel}</span>
-                  </span>
-                  <ChevronDown className="h-3.5 w-3.5 text-muted-foreground" />
-                </Button>
-              </PopoverTrigger>
-              <PopoverContent className="w-[--radix-popover-trigger-width] p-3" align="start">
-                <div className="space-y-3">
-                  <div className="flex items-center justify-between">
-                    <span className="text-sm font-medium">{t('filter.accounts')}</span>
-                    {selectedAccountCount > 0 && (
-                      <button
-                        className="text-xs text-muted-foreground hover:text-foreground"
-                        onClick={() => setSelectedAccountIds([])}
-                      >
-                        {t('common.clear')}
-                      </button>
-                    )}
-                  </div>
-                  <div className="space-y-2 max-h-48 overflow-y-auto">
-                    {accounts?.map((account) => (
-                      <label
-                        key={account.id}
-                        className="flex items-center gap-2 cursor-pointer rounded-sm px-1 py-1 hover:bg-accent"
-                      >
-                        <Checkbox
-                          checked={selectedAccountIds.includes(account.id)}
-                          onCheckedChange={() => toggleAccountId(account.id)}
-                        />
-                        <span className="text-sm flex-1 truncate">{account.account_name}</span>
-                        <Badge variant="outline" className="text-[10px] px-1.5 py-0">
-                          {account.marketplace_country}
-                        </Badge>
-                      </label>
-                    ))}
-                    {(!accounts || accounts.length === 0) && (
-                      <p className="text-xs text-muted-foreground py-2">{t('filter.noAccountsFound')}</p>
-                    )}
-                  </div>
-                </div>
-              </PopoverContent>
-            </Popover>
+            <div className="flex flex-wrap gap-2">
+              <AccountPicker accounts={accounts} ids={selectedAccountIds}
+                disabled={accountsLoading || accountsFailed} onChange={setSelectedAccountIds} />
+            </div>
           </div>
         </div>
 

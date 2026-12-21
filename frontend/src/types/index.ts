@@ -186,6 +186,7 @@ export interface AmazonAccount {
   id: string
   organization_id: string
   account_name: string
+  reporting_group?: string | null
   account_type: AccountType
   marketplace_id: string
   marketplace_country: string

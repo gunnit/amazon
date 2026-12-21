@@ -60,6 +60,7 @@ import { EmptyState } from '@/components/EmptyState'
 import { SecretRotationBanner } from '@/components/SecretRotationBanner'
 import { StaleDataBanner } from '@/components/StaleDataBanner'
 import { useFilterStore, getComparisonPeriods, getFilterDateRange } from '@/store/filterStore'
+import { reportingAccounts } from '@/lib/reportingAccounts'
 import { useTranslation } from '@/i18n'
 import { useToast } from '@/components/ui/use-toast'
 import type {
@@ -348,6 +349,7 @@ export default function Dashboard() {
   const invalidAccountToastRef = useRef<string | null>(null)
 
   const filterState = useFilterStore()
+  const filtersRef = useRef<HTMLDivElement>(null)
   const {
     datePreset,
     customStartDate,
@@ -384,6 +386,14 @@ export default function Dashboard() {
   )
   const queriesEnabled = scope.mode !== 'resolving' && !summaryFailed && !accountsFailed
   const effectiveAccountIds = scope.mode === 'account' ? [scope.accountId] : accountIds
+  const group = reportingAccounts(accounts ?? []).find(option => option.profiles.length > 1)
+  const groupRows = (accountSummary?.accounts ?? []).filter(row => group?.profiles.some(p => p.id === row.id))
+  const showGroup = group && groupRows.length === group.profiles.length
+  const groupCurrency = marketCurrency(groupRows[0]?.marketplace_country ?? '')
+  const groupRevenue = groupCurrency && groupRows.every(row =>
+    marketCurrency(row.marketplace_country) === groupCurrency && row.total_sales_30d != null
+  ) ? formatCurrency(groupRows.reduce((sum, row) => sum + Number(row.total_sales_30d), 0), groupCurrency)
+    : t('comparison.valueNotAvailable')
   const productFilter = {
     brand: dashboardBrand || undefined,
     category: dashboardCategory || undefined,
@@ -816,7 +826,7 @@ export default function Dashboard() {
       </div>
 
       {/* Filters */}
-      <div className="flex justify-start">
+      <div ref={filtersRef} className="flex justify-start">
         <FilterBar onReset={handleReset}>
           <DateRangeFilter />
           {scope.mode === 'account' ? (
@@ -1234,12 +1244,42 @@ export default function Dashboard() {
           <div className="mb-3">
             <div className="flex items-center gap-2">
               <h2 className="text-lg font-semibold">{t('dashboard.accounts')}</h2>
-              <Badge variant="outline">{accountSummary.accounts.length}</Badge>
+              <Badge variant="outline">{accountSummary.accounts.length - (showGroup ? groupRows.length - 1 : 0)}</Badge>
             </div>
             <p className="mt-1 text-sm text-muted-foreground">{t('dashboard.selectAccountHint')}</p>
           </div>
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+            {showGroup && (
+              <Card>
+                <CardContent className="space-y-3 px-5 py-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2 font-medium">
+                    <span>{group.name}</span>
+                    <span className="text-sm tabular-nums">{groupRevenue}</span>
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    {groupRows.map(row => (
+                      <Link key={row.id} to={{ pathname: '/', search: buildDashboardSearchParams(searchParams, row.id).toString() }}
+                        title={row.account_name} className="inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-xs hover:bg-accent">
+                        <span className={cn('h-2 w-2 rounded-full', row.sync_status === 'error' ? 'bg-red-500'
+                          : row.sync_status === 'success' && !row.sync_error_message && row.sync_error_kind !== 'warning'
+                            ? 'bg-emerald-500' : 'bg-amber-500')} />
+                        {row.marketplace_country}
+                      </Link>
+                    ))}
+                  </div>
+                  <button className="flex w-full items-center justify-between border-t pt-3 text-sm font-medium text-primary"
+                    onClick={() => {
+                      filtersRef.current?.scrollIntoView({ block: 'center' })
+                      filterState.setAccountIds(group.profiles.map(p => p.id))
+                    }}>
+                    {t('dashboard.viewAccountDashboard')} · {t('filter.allCountries')}
+                    <ArrowRight className="h-4 w-4" />
+                  </button>
+                </CardContent>
+              </Card>
+            )}
             {accountSummary.accounts.map((account) => {
+              if (showGroup && groupRows.includes(account)) return null
               const warning = account.sync_status === 'success' && (account.sync_error_kind === 'warning' || !!account.sync_error_message)
               const accountCurrency = marketCurrency(account.marketplace_country)
               const statusColor = warning || account.sync_status === 'syncing'

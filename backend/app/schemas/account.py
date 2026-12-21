@@ -116,6 +116,7 @@ class AmazonAccountResponse(BaseModel):
     id: UUID
     organization_id: UUID
     account_name: str
+    reporting_group: Optional[str] = None
     account_type: AccountType
     marketplace_id: str
     marketplace_country: str

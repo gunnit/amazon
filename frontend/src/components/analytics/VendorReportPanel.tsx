@@ -12,6 +12,8 @@ import { downloadBlob } from '@/lib/utils'
 import api from '@/services/api'
 import { useAuthStore } from '@/store/authStore'
 import type { AmazonAccount } from '@/types'
+import { SingleProfilePicker } from '@/components/filters/SingleProfilePicker'
+import { reportingAccounts } from '@/lib/reportingAccounts'
 
 const metrics = {
   traffic: ['glance_views', 'ordered_units', 'conversion_pct'],
@@ -297,6 +299,7 @@ export function VendorReportPanel({ accounts, selectedIds }: { accounts: AmazonA
   const { language } = useTranslation()
   const it = language === 'it'
   const vendors = accounts.filter(account => account.is_active && account.account_type === 'vendor')
+  const options = reportingAccounts(accounts).filter(option => vendors.includes(option.profiles[0]))
   const [choice, setChoice] = useState<string>()
   const [kind, setKind] = useState<Kind>('traffic')
   const [start, setStart] = useState(() => reportDate(10))
@@ -331,16 +334,9 @@ export function VendorReportPanel({ accounts, selectedIds }: { accounts: AmazonA
       <CardContent className="space-y-4">
         {!vendors.length ? <p className="text-sm">{it ? 'Nessun account Vendor attivo.' : 'No active Vendor account.'}</p> : <>
           <div className="flex flex-wrap items-end gap-3">
-            <label className="grid min-w-0 max-w-full gap-1 text-xs font-medium">
-              {it ? 'Account Vendor' : 'Vendor account'}
-              <select className="h-10 min-w-0 max-w-full rounded-md border bg-background px-3 text-sm sm:w-72"
-                value={account?.id ?? ''} onChange={event => setChoice(event.target.value)}>
-                <option value="" disabled>{it ? 'Seleziona un account' : 'Select an account'}</option>
-                {vendors.map(vendor => <option value={vendor.id} key={vendor.id}>
-                  {vendor.account_name} · {vendor.marketplace_country}
-                </option>)}
-              </select>
-            </label>
+            <SingleProfilePicker options={options} label={it ? 'Account Vendor' : 'Vendor account'}
+              placeholder={it ? 'Seleziona un account' : 'Select an account'}
+              value={choice} initialIds={initial ? [initial] : selectedIds} onChange={setChoice} />
             <div className="flex flex-wrap gap-1 rounded-md bg-muted p-1" role="group" aria-label="Report">
               {(['traffic', 'margin'] as const).map(item =>
                 <Button key={item} size="sm" className="h-8 px-3" aria-pressed={kind === item}
