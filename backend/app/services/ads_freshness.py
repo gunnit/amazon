@@ -64,7 +64,7 @@ def reconcile(account, state):
     account.sync_error_message = " | ".join(remaining) or None
     if not remaining:
         account.sync_error_kind = account.sync_error_code = None
-    elif account.sync_error_code in {"ADS_ALL_REPORTS_FAILED", "ADS_REPORTS_DEFERRED"}:
+    elif not account.sync_error_code or account.sync_error_code in {"ADS_ALL_REPORTS_FAILED", "ADS_REPORTS_DEFERRED"}:
         from app.services.data_extraction import catalog_warning_code
         account.sync_error_code = catalog_warning_code(remaining[0]) or "SYNC_WARNING"
     return True

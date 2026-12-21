@@ -339,6 +339,29 @@ def _round(value: float, digits: int = 2) -> float:
     return round(value, digits)
 
 
+def _allocate_revenue_shares(rows: list[dict[str, Any]]) -> None:
+    """Allocate 10,000 basis points per currency by largest remainder.
+
+    Use the exported amounts and keep input order on ties. Preserve the
+    zero-share convention for groups without net revenue.
+    """
+    groups = defaultdict(list)
+    for row in rows:
+        groups[row["currency"]].append(row)
+    for group in groups.values():
+        amounts = [int(Decimal(str(row["revenue"])) * 100) for row in group]
+        total = sum(amounts)
+        if not total:
+            for row in group:
+                row["revenue_share"] = 0.0
+            continue
+        units, remainders = zip(*(divmod(amount * 10000, total) for amount in amounts))
+        order = sorted(range(len(group)), key=lambda i: abs(remainders[i]), reverse=True)
+        round_up = set(order[:10000 - sum(units)])
+        for i, row in enumerate(group):
+            row["revenue_share"] = (units[i] + (i in round_up)) / 100
+
+
 def _percent_change(current: Optional[float], previous: Optional[float]) -> Optional[float]:
     """Compute percentage change from previous to current."""
     if previous is None or current is None:
@@ -1390,9 +1413,6 @@ class ExportService:
             if not entry["title"] and row.title:
                 entry["title"] = row.title
 
-        by_currency = defaultdict(float)
-        for entry in grouped.values():
-            by_currency[entry["currency"]] += entry["revenue"]
         merged = sorted(
             grouped.values(),
             key=lambda e: (e["currency"] or "", -e["revenue"], e["asin"]),
@@ -1414,10 +1434,10 @@ class ExportService:
                     "revenue": _round(revenue),
                     "orders": entry["orders"],
                     "average_selling_price": _round(_safe_divide(revenue, units)),
-                    "revenue_share": _round(_safe_divide(revenue * 100, by_currency[entry["currency"]])),
                     "currency": entry["currency"],
                 }
             )
+        _allocate_revenue_shares(output)
         return output
 
     async def _sales_category_rows(
@@ -1453,9 +1473,6 @@ class ExportService:
         )
 
         rows = (await self.db.execute(query)).all()
-        by_currency = defaultdict(float)
-        for row in rows:
-            by_currency[row.currency] += _as_float(row.revenue)
         output: list[dict[str, Any]] = []
         for row in rows:
             revenue = _as_float(row.revenue)
@@ -1470,10 +1487,10 @@ class ExportService:
                     "data_source": row.data_source,
                     "average_order_value": _round(revenue / orders) if orders else None,
                     "average_selling_price": _round(_safe_divide(revenue, units)),
-                    "revenue_share": _round(_safe_divide(revenue * 100, by_currency[row.currency])),
                     "currency": row.currency,
                 }
             )
+        _allocate_revenue_shares(output)
         return output
 
     async def _latest_snapshot_date(
