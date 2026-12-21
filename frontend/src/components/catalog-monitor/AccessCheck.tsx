@@ -6,6 +6,7 @@ import { catalogMonitorApi } from '@/services/api'
 import { apiErrorDetail } from '@/lib/apiError'
 import { CAPABILITY_KEYS } from '@/types'
 import type { TabProps } from '@/components/catalog/types'
+import { readReason } from './describe'
 
 export function AccessCheck({ accountId, t, toast }: Pick<TabProps, 'accountId' | 't' | 'toast'>) {
   const queryClient = useQueryClient()
@@ -20,9 +21,7 @@ export function AccessCheck({ accountId, t, toast }: Pick<TabProps, 'accountId' 
   const check = useMutation({
     mutationFn: () => catalogMonitorApi.checkCapabilities(accountId),
     onSuccess: (data) => {
-      queryClient.setQueryData(key, data)
-      // what the scan can read depends on the access, so the lights may change
-      void queryClient.invalidateQueries({ queryKey: ['catalog-monitor', 'quality'] })
+      queryClient.setQueryData(['catalog-monitor', 'capabilities', data.account_id], data)
     },
     onError: (error) =>
       toast({
@@ -33,7 +32,7 @@ export function AccessCheck({ accountId, t, toast }: Pick<TabProps, 'accountId' 
   })
 
   const data = query.data
-  const checkedAt = data ? new Date(data.checked_at).toLocaleString() : null
+  const checkedAt = data?.checked_at ? new Date(data.checked_at).toLocaleString() : null
 
   return (
     <div className="flex flex-wrap items-center gap-2" aria-label={t('cm.access.title')}>
@@ -48,7 +47,7 @@ export function AccessCheck({ accountId, t, toast }: Pick<TabProps, 'accountId' 
             : ok
               ? t('cm.access.ok')
               : t('cm.access.ko')
-          const reason = result?.error ? ` (${result.error})` : ''
+          const reason = result?.error ? ` (${readReason(t, result.error)})` : ''
           return (
             <li
               key={cap}
@@ -85,6 +84,7 @@ export function AccessCheck({ accountId, t, toast }: Pick<TabProps, 'accountId' 
         {checkedAt ? t('cm.access.checkedAt', { date: checkedAt }) : t('cm.access.never')}
         {data?.vendor_code ? ` · ${t('cm.access.vendorCode', { code: data.vendor_code })}` : ''}
       </span>
+      {checkedAt && <p className="basis-full text-xs text-muted-foreground">{t('cm.access.sample')}</p>}
     </div>
   )
 }

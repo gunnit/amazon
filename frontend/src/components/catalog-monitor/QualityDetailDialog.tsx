@@ -15,6 +15,7 @@ import { Label } from '@/components/ui/label'
 import { catalogMonitorApi } from '@/services/api'
 import { apiErrorDetail } from '@/lib/apiError'
 import type { TabProps } from '@/components/catalog/types'
+import { QUALITY_RULE_KEYS } from '@/types'
 import { TrafficLight } from './TrafficLight'
 import { ListingHealthEvidence } from './ListingHealthEvidence'
 import { describeResult, ruleLabel, stateLabel } from './describe'
@@ -35,6 +36,7 @@ export function QualityDetailDialog({ accountId, asin, onClose, t, toast }: Prop
     enabled: !!asin && !!accountId,
   })
   const detail = query.data
+  const omitted = detail ? QUALITY_RULE_KEYS.filter(key => !detail.results.some(r => r.key === key)) : []
 
   useEffect(() => {
     setImageFailed(false)
@@ -144,6 +146,11 @@ export function QualityDetailDialog({ accountId, asin, onClose, t, toast }: Prop
             </div>
 
             <ListingHealthEvidence health={detail.listing_health} />
+            {omitted.length > 0 && detail.results.length > 0 && (
+              <p className="text-xs text-muted-foreground">
+                {t('cm.detail.omittedRules', { rules: omitted.map(key => ruleLabel(t, key)).join(', ') })}
+              </p>
+            )}
             <ul className="divide-y rounded-md border">
               {detail.results.length === 0 && (
                 <li className="p-3 text-sm text-muted-foreground">{t('cm.detail.noResults')}</li>

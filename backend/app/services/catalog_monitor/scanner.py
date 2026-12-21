@@ -35,7 +35,7 @@ import time
 from collections import defaultdict
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass, field, replace
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable, Optional
 from uuid import UUID
 
@@ -59,6 +59,7 @@ from app.services.catalog_monitor.content import (
     content_from_catalog,
     content_from_dict,
     merge_listing,
+    quality_from_listing,
     with_aplus,
 )
 from app.services.catalog_monitor.diff import diff_content, diff_family
@@ -128,6 +129,16 @@ class ScanSummary:
     total: int = 0
     listings_read: int = 0
     aplus_read: int = 0
+    listings_reasons: dict[str, int] = field(default_factory=dict)
+    aplus_reasons: dict[str, int] = field(default_factory=dict)
+
+    def record_reads(self, fetched: _Fetched) -> None:
+        self.listings_read += int(fetched.listing_fetched)
+        self.aplus_read += int(fetched.aplus_quality is not None)
+        for reason, counts in ((fetched.listings_reason, self.listings_reasons),
+                               (fetched.aplus_reason, self.aplus_reasons)):
+            if reason:
+                counts[reason] = counts.get(reason, 0) + 1
 
     def record_error(self, label: str, exc: Exception) -> None:
         if len(self.errors) < MAX_RECORDED_ERRORS:
@@ -179,7 +190,7 @@ class _Run:
     client: Any
     marketplace_id: str
     seller_id: Optional[str]
-    aplus_ok: bool
+    aplus_blocked: Optional[str]
     keywords: dict[str, str]
     overrides: list
     now: datetime
@@ -190,6 +201,8 @@ class _Run:
     # family data used for variation decisions; None = unknown
     live: dict[str, Optional[FamilyView]] = field(default_factory=dict)
     images: dict[str, ImageAnalysis] = field(default_factory=dict)
+    batch_skus: dict[str, str] = field(default_factory=dict)
+    lookup_reason: Optional[str] = None
     required: dict[str, Optional[list[str]]] = field(default_factory=dict)
 
 
@@ -200,9 +213,13 @@ class _Fetched:
     content: ListingContent
     relationships_known: bool
     listing_fetched: bool
+    listing_for_version: bool
     aplus_quality: dict | None
     listing_health: dict
     listing_checked_at: datetime
+    quality_content: ListingContent
+    listings_reason: Optional[str]
+    aplus_reason: Optional[str]
 
 
 @dataclass
@@ -224,9 +241,30 @@ def _index_open(rows: dict[tuple[str, str, str], Any]) -> dict[str, dict[tuple[s
     return index
 
 
-def _aplus_ok(capability: Any) -> bool:
-    results = (capability.results or {}) if capability is not None else {}
-    return bool((results.get("aplus") or {}).get("ok"))
+def _read_reason(exc: Exception) -> str:
+    """Return only safe, localized reason keys to the dashboard."""
+    code = str(getattr(exc, "error_code", "") or "").lower()
+    if code in {"401", "403", "forbidden", "unauthorized", "accessdenied", "access_denied"}:
+        return "access_denied"
+    if code in {"429", "throttled", "quotaexceeded", "toomanyrequests"}:
+        return "rate_limited"
+    return "incomplete" if isinstance(exc, (ValueError, LookupError)) else "read_failed"
+
+
+def _aplus_blocked(capability: Any, now: datetime) -> Optional[str]:
+    """A missing manual check or a failed sample must not disable all future scans."""
+    access = (getattr(capability, "results", None) or {}).get("aplus") or {}
+    if access.get("ok") or not access.get("error"):
+        return None
+    checked = getattr(capability, "checked_at", None)
+    if checked is not None:
+        if checked.tzinfo is None:
+            checked = checked.replace(tzinfo=timezone.utc)
+        if now - checked >= timedelta(days=1):
+            return None
+    if re.search(r"\b(denied|forbidden|unauthorized|accessdenied|401|403)\b", str(access["error"]), re.I):
+        return "access_denied"
+    return None
 
 
 def _main_image_url(content: ListingContent) -> Optional[str]:
@@ -274,15 +312,16 @@ class CatalogScanService:
             wanted = set(asins)
             products = [p for p in products if p.asin in wanted]
 
+        now = datetime.now(timezone.utc)
         run = _Run(
             account=account,
             client=client,
             marketplace_id=account.marketplace_id,
             seller_id=listing_seller_id(account, capability),
-            aplus_ok=_aplus_ok(capability),
+            aplus_blocked=_aplus_blocked(capability, now),
             keywords=await resolve_main_keywords(self.db, account.id, products),
             overrides=await self.repo.rule_overrides(account.organization_id),
-            now=datetime.now(timezone.utc),
+            now=now,
             day=self.today(),
             summary=ScanSummary(account_id=account.id, total=len(products)),
             open=_index_open(await self.repo.open_anomalies(account.id)),
@@ -295,9 +334,12 @@ class CatalogScanService:
             batch = products[start:start + CATALOG_BATCH_SIZE]
             await self.db.commit()
             cached = self._fetch_batch(run, batch)
+            run.batch_skus = self._listing_codes(run, batch)
             for product in batch:
                 # Cached Catalog rows must not burst through the Listings/A+ quota.
-                if product.asin in cached and (run.aplus_ok or (run.seller_id and product.sku)):
+                if product.asin in cached and (
+                    not run.aplus_blocked or (run.seller_id and (product.sku or product.asin in run.batch_skus))
+                ):
                     delay = settings.CATALOG_SCAN_REQUEST_INTERVAL_S - (time.monotonic() - last_read)
                     if delay > 0:
                         self.sleep(delay)
@@ -319,6 +361,35 @@ class CatalogScanService:
         return s
 
     # ---- one product ----
+
+    @staticmethod
+    def _listing_codes(run: _Run, batch) -> dict[str, str]:
+        """Use only unambiguous current Listings matches to score products without SKUs."""
+        lookup = getattr(run.client, "search_listings_by_asins", None)
+        if not lookup or not run.seller_id or run.lookup_reason in {"access_denied", "rate_limited"}:
+            return {}
+        run.lookup_reason = None
+        wanted = [p.asin for p in batch if not p.sku and re.fullmatch(r"[A-Z0-9]{10}", p.asin)]
+        if not wanted:
+            return {}
+        by_asin, by_sku = defaultdict(set), defaultdict(set)
+        try:
+            for row in lookup(run.seller_id, wanted):
+                sku = row.get("sku")
+                if not isinstance(sku, str) or not sku.strip():
+                    continue
+                for summary in row.get("summaries") or []:
+                    asin = summary.get("asin")
+                    if asin and summary.get("marketplaceId") == run.marketplace_id:
+                        by_asin[asin].add(sku)
+                        by_sku[sku.casefold()].add(asin)
+        except Exception as exc:
+            run.lookup_reason = _read_reason(exc)
+            return {}
+        return {
+            asin: sku for asin in wanted if len(by_asin[asin]) == 1
+            for sku in by_asin[asin] if len(by_sku[sku.casefold()]) == 1
+        }
 
     def _fetch_batch(self, run: _Run, products) -> dict:
         """Only reuse complete, marketplace-specific rows from Catalog search.
@@ -383,12 +454,16 @@ class CatalogScanService:
                 required_attributes=required,
                 main_image=image,
                 aplus_breakdown=fetched.aplus_quality or {},
+                aplus_reason=fetched.aplus_reason,
+                listings_reason=fetched.listings_reason,
             )
             # Baselines from previous releases store publish records, not module counts.
             # Keep their comparison stable and score today's actual document separately.
             aplus = fetched.aplus_quality or {}
             # A carried-forward keyword must not turn a failed read green.
-            quality_content = with_aplus(fetched.content, aplus.get("aplus_module_count"), fetched.aplus_quality is not None)
+            quality_content = with_aplus(
+                fetched.quality_content, aplus.get("aplus_module_count"), fetched.aplus_quality is not None
+            )
             evaluation = evaluate_listing(quality_content, ctx, configs)
             writing = True
             async with self.db.begin_nested():
@@ -413,8 +488,7 @@ class CatalogScanService:
                 run.open = _index_open(await self.repo.open_anomalies(run.account.id))
             return
         run.summary.scanned += 1
-        run.summary.listings_read += int(fetched.listing_fetched)
-        run.summary.aplus_read += int(fetched.aplus_quality is not None)
+        run.summary.record_reads(fetched)
         run.summary.new_versions += int(is_new)
         run.summary.anomalies_opened += opened
         run.summary.anomalies_resolved += resolved
@@ -449,41 +523,69 @@ class CatalogScanService:
         del payload
 
         listing_fetched = False
+        sku = product.sku or run.batch_skus.get(asin)
+        listings_reason = (run.lookup_reason or "missing_sku") if not sku else "missing_identity"
         listing = None
-        if run.seller_id and product.sku:
+        if run.seller_id and sku:
+            listings_reason = "incomplete"
             try:
-                listing = run.client.get_listing(run.seller_id, product.sku)
+                listing = run.client.get_listing(run.seller_id, sku)
                 if listing:
                     summaries = listing.get("summaries") or []
-                    if ((listing.get("sku") and listing["sku"] != product.sku)
+                    if not product.sku and (listing.get("sku") != sku or not any(
+                        s.get("marketplaceId") == run.marketplace_id and s.get("asin") == asin for s in summaries
+                    )):
+                        raise LookupError("Unconfirmed listing identity")
+                    if ((listing.get("sku") and listing["sku"] != sku)
                             or (summaries and not any(s.get("marketplaceId") == run.marketplace_id
                                                       and s.get("asin", asin) == asin for s in summaries))):
                         raise LookupError("Listings Items returned another product or marketplace")
             except Exception as exc:  # noqa: BLE001 - keep the previous listing fields
                 listing = None
-                logger.info("Listings Items unavailable for %s: %s", asin, exc)
+                listings_reason = _read_reason(exc)
+                logger.info("Listings Items unavailable for %s: %s", asin, listings_reason)
             if listing:  # an empty 200 says nothing: keep the previous listing fields
-                content = merge_listing(content, listing)
                 listing_fetched = True
-        health = listing_health_observation(listing, run.marketplace_id, asin, product.sku, run.account.account_type)
+        # An ASIN lookup is read-only evidence. It cannot establish a SKU
+        # for an approval, a content restore, or a saved version.
+        merged = merge_listing(content, listing) if listing_fetched else content
+        listing_for_version = listing_fetched and bool(product.sku)
+        if listing_for_version:
+            content = merged
+        quality_content = quality_from_listing(merged, listing, run.marketplace_id)
+        if listing_fetched and quality_content.backend_keywords_readable:
+            listings_reason = None
+        health = listing_health_observation(listing, run.marketplace_id, asin, sku, run.account.account_type)
         checked_at = datetime.now(timezone.utc)
 
         aplus_quality = None
-        if run.aplus_ok:
+        aplus_reason = run.aplus_blocked
+        if not aplus_reason:
             try:
-                aplus_quality = run.client.get_aplus_content_for_asin(asin)
-                content = with_aplus(content, aplus_quality["publish_record_count"], True, aplus_quality.get("aplus_snapshot"))
+                result = run.client.get_aplus_content_for_asin(asin)
+                if not isinstance(result, dict) or any(
+                    type(result.get(key)) is not int or result[key] < 0
+                    for key in ("publish_record_count", "aplus_module_count")
+                ):
+                    raise ValueError("Incomplete A+ response")
+                content = with_aplus(content, result["publish_record_count"], True, result.get("aplus_snapshot"))
+                aplus_quality = result
             except Exception as exc:  # noqa: BLE001 - keep the previous A+ fields
-                aplus_quality = None
-                logger.info("A+ publish records unavailable for %s: %s", asin, exc)
-        return _Fetched(content, relationships_known, listing_fetched, aplus_quality, health, checked_at)
+                aplus_reason = _read_reason(exc)
+                # Stop after a quota or access refusal. Incomplete documents
+                # and transient failures on one ASIN do not affect the next.
+                if aplus_reason in {"rate_limited", "access_denied"}:
+                    run.aplus_blocked = aplus_reason
+                logger.info("A+ publish records unavailable for %s: %s", asin, aplus_reason)
+        return _Fetched(content, relationships_known, listing_fetched, listing_for_version, aplus_quality, health, checked_at,
+                        quality_content, listings_reason, aplus_reason)
 
     async def _with_previous(self, run: _Run, asin: str, fetched: _Fetched) -> ListingContent:
         """Today's content with what a failed call could not supply taken from the last version."""
         latest = (await self.repo.latest_versions(run.account.id, [asin])).get(asin)
         previous = content_from_dict(latest.content) if latest is not None else None
         content = carry_forward(
-            fetched.content, previous, fetched.listing_fetched, fetched.aplus_quality is not None
+            fetched.content, previous, fetched.listing_for_version, fetched.aplus_quality is not None
         )
         if not fetched.relationships_known and previous is not None:
             # A partial payload says nothing about the family: keep the stored one.

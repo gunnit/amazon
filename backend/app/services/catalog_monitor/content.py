@@ -229,6 +229,55 @@ def merge_listing(content: ListingContent, listing_payload: dict) -> ListingCont
     )
 
 
+def quality_from_listing(
+    c: ListingContent, listing: Optional[dict], marketplace_id: str
+) -> ListingContent:
+    """Fill gaps only for scoring. Keep the published Catalog version unchanged."""
+    if not listing:
+        return c
+    summaries = listing.get("summaries") or []
+    summary = _for_marketplace(summaries, marketplace_id) or {}
+    if (c.marketplace_id != marketplace_id or (summaries and not summary)
+            or summary.get("asin", c.asin) != c.asin
+            or (c.sku and listing.get("sku", c.sku) != c.sku)):
+        return replace(c, backend_keywords=None, backend_keywords_readable=False)
+
+    # Untagged text is ambiguous when a response spans several marketplaces.
+    single_market = len(summaries) == 1 and summary.get("asin") == c.asin
+    default_market = marketplace_id if single_market else None
+    raw = listing.get("attributes") or {}
+    attrs = {}
+    for name, entries in raw.items():
+        if not isinstance(entries, list):
+            continue
+        local = [
+            item for item in entries if isinstance(item, dict)
+            and item.get("marketplace_id", item.get("marketplaceId", default_market)) == marketplace_id
+        ]
+        if local:
+            attrs[name] = local
+
+    # Both APIs use the same attribute names and summary keys for these fields.
+    text_summary = {key: value for key, value in summary.items() if isinstance(value, str) and value.strip()}
+    fallback = content_from_catalog({"attributes": attrs, "summaries": [text_summary]}, marketplace_id)
+    keywords = attribute_text(attrs, "generic_keyword", marketplace_id)
+    readable = bool(attrs)
+    if "generic_keyword" in raw:
+        readable = (any(isinstance(item.get("value"), str) for item in attrs.get("generic_keyword", []))
+                    or (single_market and raw["generic_keyword"] == []))
+
+    return replace(
+        c,
+        title=c.title or fallback.title,
+        brand=c.brand or fallback.brand,
+        bullets=c.bullets or fallback.bullets,
+        description=c.description or fallback.description,
+        item_highlights=c.item_highlights or fallback.item_highlights,
+        backend_keywords=" ".join(keywords) or None,
+        backend_keywords_readable=readable,
+    )
+
+
 def with_aplus(
     content: ListingContent, module_count: Optional[int], available: bool, snapshot: Optional[dict] = None
 ) -> ListingContent:

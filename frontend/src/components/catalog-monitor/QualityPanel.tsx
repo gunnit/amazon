@@ -144,16 +144,15 @@ export function QualityPanel(props: TabProps) {
   const perRule = useMemo(() => data?.summary.per_rule ?? {}, [data])
   const totalPages = data ? Math.max(1, Math.ceil(data.total / PAGE_SIZE)) : 1
 
-  // One column per rule that produced results (the enabled ones).
-  const columns = useMemo(
-    () => QUALITY_RULE_KEYS.filter((k) => k in perRule),
-    [perRule],
-  )
   const mandatoryKeys = useMemo(() => {
     const keys = new Set<string>()
     for (const item of items) for (const r of item.results) if (r.mandatory) keys.add(r.key)
     return keys
   }, [items])
+  // The summary covers all search matches, even when the API trims individual
+  // rows to mandatory checks. Product types can have different overrides.
+  const columns = QUALITY_RULE_KEYS.filter(key => mandatoryOnly ? mandatoryKeys.has(key) : key in perRule)
+  const unverified = QUALITY_RULE_KEYS.filter(key => perRule[key]?.grey)
 
   const toggleState = (s: QualityState) => setState((cur) => (cur === s ? '' : s))
 
@@ -182,7 +181,11 @@ export function QualityPanel(props: TabProps) {
 
   const cellFor = (item: QualityItem, key: QualityRuleKey) => {
     const result: QualityRuleResult | undefined = item.results.find((r) => r.key === key)
-    if (!result) return <span className="text-muted-foreground">—</span>
+    if (!result || (mandatoryOnly && !result.mandatory)) {
+      return <span className="text-xs text-muted-foreground">
+        {t(mandatoryOnly ? 'cm.quality.filtered' : 'cm.quality.noResult')}
+      </span>
+    }
     return (
       <TrafficLight
         state={result.state}
@@ -269,6 +272,27 @@ export function QualityPanel(props: TabProps) {
             {t('cm.quality.unscanned', { count: data.unscanned })}
           </p>
         )}
+        {unverified.length > 0 && (
+          <div className="space-y-2 text-xs">
+            <p className="text-muted-foreground">{t('cm.quality.unverified')}</p>
+            <div className="flex flex-wrap gap-2">
+              {unverified.map(key => {
+                const active = rule === key && state === 'grey'
+                return (
+                  <Button key={key} type="button" size="sm" variant={active ? 'secondary' : 'outline'}
+                    className="h-8 text-xs" aria-pressed={active} onClick={() => {
+                      setRule(active ? '' : key)
+                      setState(active ? '' : 'grey')
+                      setMandatoryOnly(false)
+                      setHealthAttention(false)
+                    }}>
+                    {ruleLabel(t, key)} · {perRule[key].grey}
+                  </Button>
+                )
+              })}
+            </div>
+          </div>
+        )}
 
         {/* Filters */}
         <div className="flex flex-wrap items-end gap-3">
@@ -304,7 +328,10 @@ export function QualityPanel(props: TabProps) {
             <Label>{t('cm.quality.filterRule')}</Label>
             <Select
               value={rule || ALL}
-              onValueChange={(v) => setRule(v === ALL ? '' : (v as QualityRuleKey))}
+              onValueChange={(v) => {
+                setRule(v === ALL ? '' : (v as QualityRuleKey))
+                if (v !== ALL) setMandatoryOnly(false)
+              }}
             >
               <SelectTrigger>
                 <SelectValue />
@@ -323,7 +350,13 @@ export function QualityPanel(props: TabProps) {
             <Checkbox
               id="cm-mandatory-only"
               checked={mandatoryOnly}
-              onCheckedChange={(v) => setMandatoryOnly(v === true)}
+              onCheckedChange={(v) => {
+                setMandatoryOnly(v === true)
+                if (v && rule) {
+                  setRule('')
+                  setState('')
+                }
+              }}
             />
             <Label htmlFor="cm-mandatory-only" className="cursor-pointer">
               {t('cm.quality.mandatoryOnly')}
@@ -347,12 +380,13 @@ export function QualityPanel(props: TabProps) {
             {t('export.button')}
           </Button>
         </div>
-        {state && rule && (
+        {mandatoryOnly && <p className="text-xs text-muted-foreground">{t('cm.quality.mandatoryHint')}</p>}
+        {rule && (
           <p className="text-xs text-muted-foreground">
-            {t('cm.quality.ruleStateHint', {
+            {state ? t('cm.quality.ruleStateHint', {
               rule: ruleLabel(t, rule),
               state: stateLabel(t, state),
-            })}
+            }) : t('cm.quality.ruleOnlyHint', { rule: ruleLabel(t, rule) })}
           </p>
         )}
 
@@ -362,13 +396,13 @@ export function QualityPanel(props: TabProps) {
             <TableHeader>
               <TableRow className="hover:bg-transparent">
                 <TableHead
-                  className={cn('sticky left-0 z-20 bg-background align-bottom', PRODUCT_COL)}
+                  className={cn('md:sticky left-0 z-20 bg-background align-bottom', PRODUCT_COL)}
                 >
                   {t('cm.quality.col.product')}
                 </TableHead>
                 <TableHead
                   className={cn(
-                    'sticky z-20 bg-background text-center align-bottom',
+                    'md:sticky z-20 bg-background text-center align-bottom',
                     OVERALL_LEFT,
                     OVERALL_COL,
                   )}
@@ -440,7 +474,7 @@ export function QualityPanel(props: TabProps) {
                     }
                   }}
                 >
-                  <TableCell className={cn('sticky left-0 z-10 py-2', PRODUCT_COL, STICKY_BG)}>
+                  <TableCell className={cn('md:sticky left-0 z-10 py-2', PRODUCT_COL, STICKY_BG)}>
                     <div className="flex items-center gap-2">
                       <Thumbnail url={item.main_image_url} alt={item.title ?? item.asin} />
                       <div className="min-w-0">
@@ -455,7 +489,7 @@ export function QualityPanel(props: TabProps) {
                     </div>
                   </TableCell>
                   <TableCell
-                    className={cn('sticky z-10 py-2', OVERALL_LEFT, OVERALL_COL, STICKY_BG)}
+                    className={cn('md:sticky z-10 py-2', OVERALL_LEFT, OVERALL_COL, STICKY_BG)}
                   >
                     <div className="flex items-center justify-center gap-1.5">
                       <TrafficLight

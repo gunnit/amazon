@@ -9,7 +9,7 @@ import json
 import pathlib
 import threading
 import time
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -27,6 +27,7 @@ from app.services.catalog_monitor.content import (
     content_from_catalog,
     content_hash,
     content_to_dict,
+    with_aplus,
 )
 from app.services.catalog_monitor.keywords import resolve_main_keywords
 from app.services.catalog_monitor.repository import CatalogMonitorRepository
@@ -343,6 +344,103 @@ def _service(repo, client, fetch=None, db=None, sleeps=None):
 
 
 # ---- R1: content and traffic lights ----
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("access", ["unchecked", "transient", "expired"])
+async def test_scan_checks_aplus_without_manual_preflight(access):
+    asin = "B0TEST0001"
+    cap = _capability(False) if access != "unchecked" else None
+    if access == "transient":
+        cap.results["aplus"]["error"] = "TimeoutError"
+    if access == "expired":
+        cap.checked_at = datetime.now(timezone.utc) - timedelta(days=2)
+    repo = FakeRepo([_product(asin)], capability=cap)
+    client = FakeClient({asin: _child()}, aplus={asin: 5})
+
+    summary = await _service(repo, client).scan_account(_account())
+
+    assert summary.aplus_read == 1 and client.count("aplus") == 1
+    assert repo.rules(asin)["aplus"]["state"] == "green"
+    assert summary.aplus_reasons == {}
+    assert summary.listings_reasons == {"missing_sku": 1}
+    assert repo.rules(asin)["backend_keywords"]["details"]["reason"] == "missing_sku"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code,reason", [("Forbidden", "access_denied"), ("THROTTLED", "rate_limited")])
+async def test_account_aplus_failure_is_bounded_and_explained(code, reason):
+    asins = ["B0TEST0001", "B0TEST0002"]
+    repo = FakeRepo([_product(a) for a in asins])
+    client = FakeClient({a: _child(a) for a in asins})
+
+    def denied(asin):
+        client._check("aplus", asin)
+        raise AmazonAPIError("Private upstream error", error_code=code)
+    client.get_aplus_content_for_asin = denied
+    summary = await _service(repo, client).scan_account(_account())
+    assert (summary.scanned, summary.failed, summary.aplus_read) == (2, 0, 0)
+    assert client.count("aplus") == 1
+    assert summary.to_dict()["aplus_reasons"] == {reason: 2}
+    for asin in asins:
+        result = repo.rules(asin)["aplus"]
+        assert (result["state"], result["code"], result["details"]) == ("grey", "unavailable", {"reason": reason})
+
+
+@pytest.mark.asyncio
+async def test_partial_document_does_not_prevent_the_next_asin_or_count_as_missing():
+    first, second = "B0TEST0001", "B0TEST0002"
+    repo = FakeRepo([_product(first), _product(second)])
+    client = FakeClient({a: _child(a) for a in (first, second)})
+    client.get_aplus_content_for_asin = lambda a: (
+        {"publish_record_count": 1} if a == first else {"publish_record_count": 0, "aplus_module_count": 0}
+    )
+    summary = await _service(repo, client).scan_account(_account())
+    assert summary.aplus_read == 1 and summary.aplus_reasons == {"incomplete": 1}
+    assert repo.rules(first)["aplus"]["state"] == "grey"
+    assert repo.rules(second)["aplus"]["code"] == "missing"
+
+
+@pytest.mark.asyncio
+async def test_scan_scores_listing_text_only_in_quality_and_partial_keywords_stay_unknown():
+    asin, sku = "B0TEST0004", "FIRST"
+    repo = FakeRepo([_product(asin, sku)])
+    listing = {"sku": sku, "summaries": [{"marketplaceId": MKT, "asin": asin}],
+               "attributes": {"item_highlights": [{"value": "Fresh listing text", "marketplace_id": MKT}]}}
+    client = FakeClient({asin: _vendor_item()}, listings={sku: listing})
+    account = _account()
+    await _service(repo, client).scan_account(account)
+    assert repo.rules(asin)["item_highlights"]["state"] == "green"
+    assert not repo.versions_by_asin[asin][-1].content.get("item_highlights")
+    del listing["attributes"]
+    await _service(repo, client).scan_account(account)
+    assert repo.rules(asin)["backend_keywords"]["state"] == "grey"
+    assert repo.rules(asin)["backend_keywords"]["details"]["reason"] == "incomplete"
+
+
+@pytest.mark.asyncio
+async def test_scan_resolves_only_current_unambiguous_listing_skus_for_scoring():
+    ids = ["B0TEST0001", "B0TEST0002", "B0TEST0003", "B0TEST0004"]
+    repo = FakeRepo([_product(a) for a in ids], capability=_capability(vendor_code="PARTY"))
+    listing = _fixture("listing_seller")
+    client = FakeClient({a: _child(a) for a in ids}, listings={listing["sku"]: listing})
+
+    def found(asin, sku, market=MKT):
+        return {"sku": sku, "summaries": [{"asin": asin, "marketplaceId": market}]}
+
+    def search(party, asins):
+        assert party == "PARTY" and asins == ids
+        return [found(ids[0], listing["sku"]), found(ids[1], "OTHER", "FR"),
+                found(ids[2], "ONE"), found(ids[2], "TWO"),
+                found(ids[3], "SHARED"), found("B0TEST9999", "SHARED")]
+
+    client.search_listings_by_asins = search
+    summary = await _service(repo, client).scan_account(_account(AccountType.VENDOR, seller_id=None))
+    assert summary.listings_read == client.count("listing") == 1
+    assert repo.rules(ids[0])["backend_keywords"]["state"] != "grey"
+    assert all(repo.rules(a)["backend_keywords"]["state"] == "grey" for a in ids[1:])
+    assert all(not p.sku for p in repo.products)
+    assert not repo.versions_by_asin[ids[0]][0].content.get("sku")
 
 
 @pytest.mark.asyncio
@@ -718,7 +816,8 @@ async def test_partial_catalog_payload_neither_detaches_nor_resolves_child():
         [_product("B0TEST0001"), _product("B0TEST0002")],
         families=[_family(["B0TEST0001", "B0TEST0002"])],
     )
-    stored = content_from_catalog(_child("B0TEST0001"), MKT)
+    # Match the current A+ observation so only family data can affect this version.
+    stored = with_aplus(content_from_catalog(_child("B0TEST0001"), MKT), 0, True)
     await repo.save_version(account.id, "B0TEST0001", stored, datetime(2026, 11, 20))
     known = CatalogAnomaly(
         account_id=account.id,

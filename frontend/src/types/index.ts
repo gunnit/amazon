@@ -1472,6 +1472,8 @@ export interface ScanState {
     total?: number
     listings_read?: number
     aplus_read?: number
+    listings_reasons?: Record<string, number>
+    aplus_reasons?: Record<string, number>
     failed?: number
     new_versions?: number
     anomalies_opened?: number
