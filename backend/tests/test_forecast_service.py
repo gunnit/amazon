@@ -345,3 +345,24 @@ def test_saved_forecast_excludes_elapsed_days_from_workbook_peak_and_deck():
     assert _forecast_summary_lines([fc], lambda en, it: en, str, str) == []
     book = load_workbook(io.BytesIO(build_forecast_workbook_bytes(fc, "Example", template="clean", language="en")))
     assert "Expired forecast" in [r[1] for r in book.worksheets[0].values]
+
+
+@pytest.mark.asyncio
+async def test_expired_forecast_insights_rejected_before_job_creation(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from fastapi import HTTPException
+
+    from app.api.v1.exports import create_forecast_export_package
+    from app.schemas.exports import ForecastExportCreate
+    from app.services.forecast_export_service import ForecastExportContext, ForecastExportService
+
+    day = datetime.now(timezone.utc).date() - timedelta(days=1)
+    fc = _fake_forecast([{"date": day.isoformat(), "value": 50}], 1)
+    context = ForecastExportContext(fc, "Demo", "en", "clean", [])
+    monkeypatch.setattr(ForecastExportService, "_get_forecast_context", AsyncMock(return_value=context))
+    request = ForecastExportCreate(forecast_id=str(uuid4()), include_insights=True)
+    with pytest.raises(HTTPException) as error:
+        await create_forecast_export_package(request, SimpleNamespace(id=uuid4()), SimpleNamespace(id=uuid4()), None)
+    assert error.value.status_code == 422
+    assert "expired" in error.value.detail

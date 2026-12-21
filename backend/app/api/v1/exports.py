@@ -633,7 +633,6 @@ async def export_to_excel(
 ):
     """Generate Excel export of data."""
     _validate_export_period(start_date, end_date)
-    from datetime import datetime
     from openpyxl import Workbook
 
     from app.services.excel_templates import TEMPLATES, ExcelTemplateRenderer
@@ -1259,9 +1258,9 @@ async def create_forecast_export_package(
         await db.commit()
     except ValueError as exc:
         message = str(exc)
-        if "not configured" in message:
-            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=message)
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=message)
+        if message == "Forecast not found":
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=message)
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=message)
 
     await asyncio.to_thread(dispatch_job, str(job.id), process_forecast_export.delay, process_forecast_export_job)
 

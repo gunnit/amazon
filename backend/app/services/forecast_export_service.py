@@ -276,8 +276,6 @@ def build_forecast_workbook_bytes(
     language: str,
 ) -> bytes:
     """Build the Excel workbook bytes for a forecast export."""
-    from datetime import datetime as dt
-
     lang = "it" if language == "it" else "en"
     style = TEMPLATES.get(template, TEMPLATES["corporate"])
     renderer = ExcelTemplateRenderer(style)
@@ -303,9 +301,7 @@ def build_forecast_workbook_bytes(
         horizon_label = f"{horizon} {t['days_suffix']}"
 
     def _day_name(date_str: str) -> str:
-        from datetime import date as d
-
-        dt_obj = d.fromisoformat(date_str) if isinstance(date_str, str) else date_str
+        dt_obj = date.fromisoformat(date_str) if isinstance(date_str, str) else date_str
         return t["day_names"][dt_obj.weekday()]
 
     def _label(labels: dict, raw: str) -> str:
@@ -318,7 +314,7 @@ def build_forecast_workbook_bytes(
     generated_str = (
         forecast.generated_at.strftime("%Y-%m-%d %H:%M")
         if forecast.generated_at
-        else dt.utcnow().strftime("%Y-%m-%d %H:%M")
+        else datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M")
     )
     next_row = renderer.write_title_banner(
         ws_summary,
@@ -337,7 +333,7 @@ def build_forecast_workbook_bytes(
         ],
     )
 
-    # Monthly (vendor) forecasts must not be labelled as daily averages or
+    # Monthly forecasts must not be labelled as daily averages or
     # carry a day-of-week peak — those are meaningless at monthly cadence.
     avg_label = t["avg_monthly"] if is_monthly else t["avg_daily"]
     peak_label = t["peak_month"] if is_monthly else t["peak_day"]

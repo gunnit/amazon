@@ -7,6 +7,7 @@ import zipfile
 from collections import defaultdict
 from datetime import date, datetime, timedelta
 from decimal import Decimal
+from textwrap import wrap
 from typing import Any, Literal, Optional
 from uuid import UUID
 
@@ -101,6 +102,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "enabled_campaigns": "Currently enabled campaigns",
         "spending_campaigns": "Campaigns with spend in period",
         "attributed_orders": "Attributed Orders",
+        "account_confirmed": "Confirmed account totals",
         "trend_estimate": "Additional daily estimate",
         "asin_confirmed": "Reported ASINs",
         "asin_estimate": "Provisional ASINs",
@@ -241,6 +243,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "enabled_campaigns": "Campagne attualmente abilitate",
         "spending_campaigns": "Campagne con spesa nel periodo",
         "attributed_orders": "Ordini Attribuiti",
+        "account_confirmed": "Totali account confermati",
         "trend_estimate": "Stima giornaliera aggiuntiva",
         "asin_confirmed": "ASIN confermati",
         "asin_estimate": "ASIN provvisori",
@@ -597,6 +600,7 @@ class ExportService:
     ) -> tuple[bytes, str]:
         """Generate a styled Excel workbook with multiple report sheets."""
         from openpyxl import Workbook
+        from openpyxl.styles import Alignment
 
         from app.services.excel_templates import TEMPLATES, ExcelTemplateRenderer
 
@@ -636,6 +640,14 @@ class ExportService:
                 ],
             )
             renderer.write_summary_sheet(ws_summary, summary_rows, summary_columns, summary_headers, start_row=next_row)
+            if "notes" in summary_columns:
+                # Excel does not expand a fixed-width cell to show a long source note.
+                note_col = summary_columns.index("notes") + 1
+                for row_no, row in enumerate(summary_rows, next_row + 1):
+                    note = row.get("notes") or ""
+                    if len(note) > 50:
+                        ws_summary.cell(row_no, note_col).alignment = Alignment(vertical="center", wrap_text=True)
+                        ws_summary.row_dimensions[row_no].height = 16 * len(wrap(note, width=42))
 
             # Data sheets
             for sheet_info in collected["sheets"]:
@@ -797,7 +809,10 @@ class ExportService:
                 for key, unit in (("revenue", currency or "—"), ("units", "units_unit"), ("orders", "orders_unit")):
                     values = [row[key] for row in group]
                     subtotal = _round(sum(values)) if None not in values else None
-                    summary_rows.append(self._metric_row(lang, section, key, subtotal, unit_key=unit))
+                    summary_rows.append(self._metric_row(
+                        lang, section, key, subtotal, unit_key=unit,
+                        notes_value=(currency or "—") if len(by_currency) > 1 else "",
+                    ))
         for rows in (trend_rows, product_rows, category_rows):
             for row in rows:
                 row["data_source"] = self._text(lang, row["data_source"])
@@ -809,16 +824,16 @@ class ExportService:
                                  ("average_selling_price", "average_selling_price")):
                 current = current_money.get(currency, {}).get(field)
                 previous = previous_money.get(currency, {}).get(field)
-                summary_rows.append(self._metric_row(lang, "performance", label, current, previous,
+                summary_rows.append(self._metric_row(lang, "account_confirmed", label, current, previous,
                                                      _percent_change(current, previous), currency))
         summary_rows.extend([
-            self._metric_row(lang, "performance", "units", current_summary["units"],
+            self._metric_row(lang, "account_confirmed", "units", current_summary["units"],
                              previous_summary["units"] if previous_summary else "",
                              _percent_change(current_summary["units"], previous_summary["units"]) if previous_summary else None, "units_unit"),
-            self._metric_row(lang, "performance", "orders", current_summary["orders"],
+            self._metric_row(lang, "account_confirmed", "orders", current_summary["orders"],
                              previous_summary["orders"] if previous_summary else "",
                              _percent_change(current_summary["orders"], previous_summary["orders"]) if previous_summary else None, "orders_unit"),
-            self._metric_row(lang, "performance", "units_per_order", current_summary["units_per_order"],
+            self._metric_row(lang, "account_confirmed", "units_per_order", current_summary["units_per_order"],
                              previous_summary["units_per_order"] if previous_summary else "",
                              _percent_change(current_summary["units_per_order"], previous_summary["units_per_order"]) if previous_summary else None, "units_unit"),
             self._metric_row(lang, "catalog", "active_asins", current_summary["active_asins"],
