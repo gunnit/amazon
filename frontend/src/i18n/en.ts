@@ -1895,6 +1895,7 @@ const en: Record<string, string> = {
   'alerts.accountCount': '{count} accounts',
   'alerts.emailRecipientCount': '{count} recipients',
   'alerts.noRecipients': 'No email recipients',
+  'alerts.triggeredOnce': 'triggered',
   'alerts.triggeredLabel': 'triggered',
   'alerts.duplicateRule': 'Duplicate',
   'alerts.deleteRuleTitle': 'Archive this rule?',
