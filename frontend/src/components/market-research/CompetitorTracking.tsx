@@ -25,7 +25,7 @@ import {
 import { useToast } from '@/components/ui/use-toast'
 import { competitorsApi } from '@/services/api'
 import { CHART_PRIMARY } from '@/lib/chart-theme'
-import { ResearchMarketplace, formatMarketPrice } from '@/lib/market-research'
+import { ResearchMarketplace, formatMarketPrice, productToSnapshot } from '@/lib/market-research'
 import { formatDate, formatNumber } from '@/lib/utils'
 import { useTranslation } from '@/i18n'
 import { apiErrorDetail } from '@/lib/apiError'
@@ -54,19 +54,6 @@ function toSnapshot(competitor: TrackedCompetitor): ProductSnapshot {
     bsr: competitor.current_bsr,
     review_count: competitor.review_count,
     rating: competitor.rating,
-  }
-}
-
-function productToSnapshot(product: Product): ProductSnapshot {
-  return {
-    asin: product.asin,
-    title: product.title,
-    brand: product.brand,
-    category: product.category,
-    price: product.account_type === 'seller' && product.is_active && product.source !== 'manual_import' ? product.current_price : null,
-    bsr: product.current_bsr,
-    review_count: product.review_count,
-    rating: product.rating,
   }
 }
 

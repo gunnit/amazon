@@ -1,29 +1,21 @@
-import { useContext } from 'react'
 import { comparableRanks } from '@/lib/market-research'
 import { useState } from 'react'
 import { ArrowUpDown, ArrowUp, ArrowDown } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { useTranslation } from '@/i18n'
-import { ResearchMarketplace, formatMarketPrice, formatBsr, usablePrices, isUsablePrice } from '@/lib/market-research'
+import { formatBsr, usablePrices } from '@/lib/market-research'
+import { MarketMetric } from './ProductMetrics'
 import type { MarketSearchResult } from '@/types'
 
 interface MarketSearchResultsTableProps {
   results: MarketSearchResult[]
   referenceAsin: string | null
-  onSelectReference: (result: MarketSearchResult) => void
+  onSelectReference?: (result: MarketSearchResult) => void
   onProductClick: (result: MarketSearchResult) => void
 }
 
 type SortField = 'price' | 'bsr' | 'brand' | 'title'
 type SortDir = 'asc' | 'desc'
-
-function formatInteger(value: number | null | undefined): string {
-  return value != null && Number.isFinite(value) ? Math.round(value).toLocaleString() : ''
-}
-
-function formatRating(value: number | null | undefined): string {
-  return value != null && Number.isFinite(value) ? value.toFixed(1) : ''
-}
 
 export default function MarketSearchResultsTable({
   results,
@@ -31,7 +23,6 @@ export default function MarketSearchResultsTable({
   onSelectReference,
   onProductClick,
 }: MarketSearchResultsTableProps) {
-  const marketplace = useContext(ResearchMarketplace)
   const { t } = useTranslation()
   const [sortField, setSortField] = useState<SortField | null>(null)
   const [sortDir, setSortDir] = useState<SortDir>('asc')
@@ -113,32 +104,12 @@ export default function MarketSearchResultsTable({
     </span>
   )
 
-  const priceUnavailableHint = (reason?: MarketSearchResult['price_unavailable_reason']) => {
-    switch (reason) {
-      case 'pricing_forbidden':
-        return t('marketResearch.priceUnavailablePricingForbidden')
-      case 'pricing_unsupported_account_type':
-        return t('marketResearch.priceUnavailableVendor')
-      case 'pricing_throttled':
-        return t('marketResearch.priceUnavailableThrottled')
-      case 'pricing_failed':
-        return t('marketResearch.priceUnavailablePricingFailed')
-      case 'price_unreliable':
-        return t('marketResearch.priceUnreliableHint')
-      case 'invalid_price':
-        return t('marketResearch.priceUnavailableInvalid')
-      case 'api_no_price':
-      default:
-        return t('marketResearch.priceUnavailableApiNoPrice')
-    }
-  }
-
   return (
     <div className="border rounded-lg overflow-auto">
       <table className="w-full text-sm">
         <thead>
           <tr className="border-b bg-muted/50">
-            <th className="w-10 p-3" />
+            {onSelectReference && <th className="w-10 p-3" />}
             <th className="text-left p-3 font-medium">{t('marketResearch.asin')}</th>
             <th
               className="text-left p-3 font-medium cursor-pointer select-none hover:text-primary transition-colors"
@@ -194,16 +165,17 @@ export default function MarketSearchResultsTable({
                 }`}
                 onClick={() => onProductClick(result)}
               >
-                <td className="p-3 text-center">
+                {onSelectReference && <td className="p-3 text-center">
                   <input
                     type="radio"
+                    aria-label={t('marketTracker.selectAsReference') + ' ' + result.asin}
                     name="reference"
                     checked={isRef}
                     onChange={() => onSelectReference(result)}
                     onClick={(e) => e.stopPropagation()}
                     className="h-3.5 w-3.5 accent-primary cursor-pointer"
                   />
-                </td>
+                </td>}
                 <td className="p-3">
                   <div className="flex items-center gap-1.5">
                     <span className="font-mono text-xs">{result.asin}</span>
@@ -228,36 +200,18 @@ export default function MarketSearchResultsTable({
                   ) : '--'}
                 </td>
                 <td className="p-3 text-right">
-                  {result.price_unreliable || (result.price != null && !isUsablePrice(result.price, results)) ? (
-                    <span
-                      className="text-xs text-muted-foreground"
-                      title={priceUnavailableHint(result.price_unavailable_reason)}
-                    >
-                      {t('marketResearch.priceUnreliable')}
-                    </span>
-                  ) : isUsablePrice(result.price, results) ? (
-                    <div className="flex items-center justify-end">
-                      <span className="font-mono text-xs">{formatMarketPrice(result.price, marketplace)}</span>
-                      {getPriceBadge(result.price)}
-                    </div>
-                  ) : (
-                    <span
-                      className="text-xs text-muted-foreground"
-                      title={priceUnavailableHint(result.price_unavailable_reason)}
-                    >
-                      {t('marketResearch.noData')}
-                    </span>
-                  )}
+                  <MarketMetric product={result} field="price" rows={results} />
+                  {!result.price_unreliable && getPriceBadge(result.price)}
                 </td>
                 <td className="p-3 text-right">
                   {getBsrBar(result.bsr) || (result.bsr != null ? formatBsr(result.bsr) : <MissingMetric />)}
                   {result.bsr != null && result.bsr_category && <div className="text-xs text-muted-foreground">{result.bsr_category}</div>}
                 </td>
                 <td className="p-3 text-right font-mono text-xs">
-                  {result.review_count != null ? formatInteger(result.review_count) : <MissingMetric />}
+                  <MarketMetric product={result} field="review_count" />
                 </td>
                 <td className="p-3 text-right font-mono text-xs">
-                  {result.rating != null ? formatRating(result.rating) : <MissingMetric />}
+                  <MarketMetric product={result} field="rating" />
                 </td>
               </tr>
             )

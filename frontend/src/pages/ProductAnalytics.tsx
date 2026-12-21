@@ -40,14 +40,7 @@ import { SellerReportCoverage } from '@/components/analytics/SellerReportCoverag
 import { SearchTerms } from '@/components/analytics/SearchTerms'
 import ProductTrendSparkline from '@/components/analytics/ProductTrendSparkline'
 import TrendInsightsCard from '@/components/analytics/TrendInsightsCard'
-
-// Only the supported stores can be used as link destinations.
-const AMAZON_STORES = {
-  IT: 'amazon.it', DE: 'amazon.de', FR: 'amazon.fr', ES: 'amazon.es', UK: 'amazon.co.uk',
-  NL: 'amazon.nl', SE: 'amazon.se', PL: 'amazon.pl', TR: 'amazon.com.tr', BE: 'amazon.com.be',
-  US: 'amazon.com', CA: 'amazon.ca', MX: 'amazon.com.mx', BR: 'amazon.com.br',
-  JP: 'amazon.co.jp', AU: 'amazon.com.au', IN: 'amazon.in', AE: 'amazon.ae', SG: 'amazon.sg',
-}
+import { AMAZON_STORES } from '@/lib/amazonStores'
 
 function AmazonProductLinks({ asin, accountIds }: { asin: string; accountIds: string[] }) {
   const { t } = useTranslation()

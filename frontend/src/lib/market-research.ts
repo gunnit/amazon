@@ -1,5 +1,28 @@
 import { createContext } from 'react'
 import { formatCurrency, formatNumber, marketCurrency } from '@/lib/utils'
+import type { Product, ProductSnapshot } from '@/types'
+
+// The catalog API serializes Decimal fields as strings.
+function catalogDecimal(value: number | string | null): number | null {
+  if (value == null || String(value).trim() === '') return null
+  const parsed = Number(value)
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : null
+}
+
+export function productToSnapshot(product: Product): ProductSnapshot {
+  const sellerPrice = product.account_type === 'seller' && product.is_active && product.source !== 'manual_import'
+  return {
+    asin: product.asin,
+    title: product.title,
+    brand: product.brand,
+    category: product.category,
+    price: sellerPrice ? catalogDecimal(product.current_price) : null,
+    bsr: product.current_bsr,
+    review_count: product.review_count,
+    rating: catalogDecimal(product.rating),
+    metric_sources: { price: 'catalog', rating: 'catalog', review_count: 'catalog' },
+  }
+}
 
 export interface PricedItem {
   asin: string

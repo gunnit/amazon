@@ -84,8 +84,9 @@ class Settings(BaseSettings):
     # approval (scripts/connect_helium10.py); the client renews its ~18-minute
     # access token itself. HELIUM10_API_KEY = a pasted access token (expires
     # within the hour; legacy). Nothing set = integration off.
-    # HELIUM10_MARKET_RESEARCH_FILL turns on per-ASIN gap-filling in Market
-    # Research, which spends the 1,000 calls/month quota; off by default.
+    # HELIUM10_MARKET_RESEARCH_FILL controls automatic gap filling in Market
+    # Research. Users can separately request one lookup for a selected ASIN.
+    # Both use the monthly Helium 10 quota.
     # USERNAME/PASSWORD/AUTOMATION_ENABLED are legacy and unused.
     HELIUM10_USERNAME: Optional[str] = None
     HELIUM10_PASSWORD: Optional[str] = None

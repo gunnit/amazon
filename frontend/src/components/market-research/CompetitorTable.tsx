@@ -1,7 +1,7 @@
-import { useContext } from 'react'
 import { useTranslation } from '@/i18n'
 import { Badge } from '@/components/ui/badge'
-import { ResearchMarketplace, formatMarketPrice, isUsablePrice } from '@/lib/market-research'
+import { isUsablePrice } from '@/lib/market-research'
+import { MarketMetric } from './ProductMetrics'
 import type { ProductSnapshot, CompetitorSnapshot } from '@/types'
 
 interface CompetitorTableProps {
@@ -12,11 +12,6 @@ interface CompetitorTableProps {
 function formatValue(val: number | null | undefined): string {
   if (val == null) return '—'
   return val.toLocaleString()
-}
-
-function formatRating(val: number | null | undefined): string {
-  if (val == null) return '—'
-  return val.toFixed(1)
 }
 
 type CompareResult = 'better' | 'worse' | 'neutral'
@@ -41,7 +36,6 @@ function cellClass(result: CompareResult): string {
 }
 
 export default function CompetitorTable({ product, competitors }: CompetitorTableProps) {
-  const marketplace = useContext(ResearchMarketplace)
   const { t } = useTranslation()
 
   const rows = [
@@ -56,7 +50,7 @@ export default function CompetitorTable({ product, competitors }: CompetitorTabl
   // Same sentinel guard as the market search table: a price flagged by the
   // backend (or detected client-side across the rows) is not a real market
   // price and must not be rendered or compared as one.
-  const pricedRows = rows.map(({ data }) => ({ asin: data.asin, price: data.price ?? null }))
+  const pricedRows = rows.map(({ data }) => data)
   const usablePriceOf = (data: ProductSnapshot | CompetitorSnapshot): number | null => {
     if (data.price == null || data.price_unreliable) return null
     return isUsablePrice(data.price, pricedRows) ? data.price : null
@@ -96,26 +90,17 @@ export default function CompetitorTable({ product, competitors }: CompetitorTabl
                 {data.title || '—'}
               </td>
               <td className={`py-2 px-3 text-right ${isSource ? '' : cellClass(compare(productPrice, usablePriceOf(data), true))}`}>
-                {data.price != null && usablePriceOf(data) == null ? (
-                  <span
-                    className="text-xs text-muted-foreground"
-                    title={t('marketResearch.priceUnreliableHint')}
-                  >
-                    {t('marketResearch.priceUnreliable')}
-                  </span>
-                ) : (
-                  formatMarketPrice(usablePriceOf(data), marketplace)
-                )}
+                <MarketMetric product={data} field="price" rows={pricedRows} />
               </td>
               <td className={`py-2 px-3 text-right ${isSource || !product.bsr_category || product.bsr_category !== data.bsr_category ? '' : cellClass(compare(product.bsr, data.bsr, true))}`}>
                 {formatValue(data.bsr)}
                 {data.bsr != null && data.bsr_category && <div className="text-xs text-muted-foreground">{data.bsr_category}</div>}
               </td>
               <td className={`py-2 px-3 text-right ${isSource ? '' : cellClass(compare(product.review_count, data.review_count))}`}>
-                {formatValue(data.review_count)}
+                <MarketMetric product={data} field="review_count" />
               </td>
               <td className={`py-2 px-3 text-right ${isSource ? '' : cellClass(compare(product.rating, data.rating))}`}>
-                {formatRating(data.rating)}
+                <MarketMetric product={data} field="rating" />
               </td>
             </tr>
           ))}
