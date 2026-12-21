@@ -510,6 +510,7 @@ export interface PaginatedProductPerformance {
   offset: number
   limit: number
   catalog_total: number
+  sold_asin_count?: number | null
   reported_seller_days?: number
   expected_seller_days?: number
   exact_seller_accounts?: number

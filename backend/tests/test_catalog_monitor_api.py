@@ -1792,3 +1792,110 @@ def test_upload_reads_live_content_a_chunk_at_a_time(monkeypatch, bulk_account):
     assert (body["changes"], body["unchanged"]) == (1, 4)
     assert [i.asin for i in _BatchSvc.created] == ["B0TEST0004"]
     assert [(e["row"], e["message"]) for e in body["row_errors"]] == [(7, "ASIN ripetuto nel file")]
+
+
+def _vendor_batch(monkeypatch, batch, rows, matches, code="VENDOR1"):
+    from app.services.catalog_monitor import file_preflight
+
+    async def _account(db, organization_id, account_id):
+        assert organization_id == ORG.id and account_id == ACCOUNT_ID
+        return SimpleNamespace(id=ACCOUNT_ID, organization_id=ORG.id, marketplace_id=MP, account_type=AccountType.VENDOR)
+
+    async def _lookup(db, organization, account, asins):
+        assert organization.id == ORG.id and account.id == ACCOUNT_ID
+        assert set(asins) <= {"B0TEST0001", "B0TEST0002", "B0TEST0003", "B0TEST0004"}
+        return matches, code, None
+
+    _feed_app(monkeypatch, batch, rows)
+    monkeypatch.setattr(api, "_account_or_404", _account)
+    monkeypatch.setattr(file_preflight, "_lookup", _lookup)
+    return {"batch_id": str(batch), "account_id": str(ACCOUNT_ID)}
+
+
+def _vendor_change(batch, status="approved", **kwargs):
+    return _file_only(status, batch=batch, sku=None, product_type=None, payload={
+        "file_only": True, "patches": [{"op": "replace", "path": "/attributes/cuisine",
+                                         "value": [{"value": "Italian", "marketplace_id": MP}]}],
+    }, **kwargs)
+
+
+def test_vendor_preflight_keeps_unapproved_and_non_manual_requests_out(monkeypatch):
+    batch = uuid4()
+    approved = _vendor_change(batch)
+    draft = _vendor_change(batch, "file_only", asin="B0TEST0002")
+    rows = [approved, draft, _vendor_change(batch, "rejected"), _req("approved", batch=batch)]
+    params = _vendor_batch(monkeypatch, batch, rows, {"B0TEST0001": ("REAL-01", "FOOD"), "B0TEST0002": ("REAL-02", "FOOD")})
+    client, db = _client()
+    res = client.get("/catalog-monitor/changes/file-preflight", params=params)
+    assert res.status_code == 200 and res.headers["cache-control"] == "no-store"
+    data = res.json()
+    assert [r["reason"] for r in data["checks"]] == [None, "approval"]
+    assert data["feed"]["header"]["sellerId"] == "VENDOR1"
+    assert data["feed"]["messages"] == [{"messageId": 1, "sku": "REAL-01", "operationType": "PATCH",
+        "productType": "FOOD", "patches": approved.payload["patches"]}]
+    assert client.get("/catalog-monitor/changes/feed-file", params=params).json() == data["feed"]
+    assert db.commits == 0 and approved.sku is None and approved.product_type is None
+    assert [r.status for r in rows] == ["approved", "file_only", "rejected", "approved"]
+
+
+def test_vendor_preflight_replaces_only_verified_parent_placeholder_in_a_copy(monkeypatch):
+    batch = uuid4()
+    parent = "B0TEST0003"
+    summary = {"parent_sku_missing": True, "parent_asin": parent, "variation_theme": "SIZE_NAME"}
+    patches = api.variation_patches(parent, "SIZE_NAME", MP)
+    row = _file_only(batch=batch, sku=None, product_type=None, summary=summary, kind="variation_restore",
+                     payload={"file_only": True, "patches": patches})
+    matches = {row.asin: ("CHILD", "FOOD")}
+    params = _vendor_batch(monkeypatch, batch, [row], matches)
+    client, db = _client()
+    def check():
+        return client.get("/catalog-monitor/changes/file-preflight", params=params).json()
+    result = check()
+    assert result["checks"][0]["reason"] == "parent" and result["feed"] is None
+    matches[parent] = ("PARENT", None)
+    assert check()["feed"]["messages"][0]["patches"] == api.variation_patches("PARENT", "SIZE_NAME", MP)
+    assert row.payload["patches"] == api.variation_patches(parent, "SIZE_NAME", MP)
+    assert row.summary["parent_sku_missing"] and not db.commits
+    patches[1]["value"][0]["parent_sku"] = "MISMATCH"
+    assert check()["feed"] is None
+
+
+@pytest.mark.parametrize("problem", ["duplicate", "identity", "sku", "type", "conflict", "manual"])
+def test_vendor_preflight_never_returns_empty_or_unverified_feeds(monkeypatch, problem):
+    batch = uuid4()
+    row = _vendor_change(batch)
+    matches = {row.asin: ("REAL-01", None if problem == "type" else "FOOD")}
+    rows = [row]
+    if problem == "duplicate":
+        rows.append(_vendor_change(batch))
+    elif problem == "conflict":
+        row.sku = "DIFFERENT"
+    elif problem == "manual":
+        row.payload["patches"][0]["value"][0]["marketplace_id"] = "DIFFERENT"
+    elif problem == "sku":
+        matches.clear()
+    params = _vendor_batch(monkeypatch, batch, rows, matches, None if problem == "identity" else "VENDOR1")
+    client, db = _client()
+    result = client.get("/catalog-monitor/changes/file-preflight", params=params).json()
+    assert result["feed"] is None and all(c["reason"] == problem for c in result["checks"])
+    assert client.get("/catalog-monitor/changes/feed-file", params=params).status_code == 409
+    assert db.commits == 0
+
+
+def test_vendor_preflight_rejects_a_mixed_account_batch(monkeypatch):
+    batch = uuid4()
+    params = _vendor_batch(monkeypatch, batch, [_vendor_change(batch), _vendor_change(batch, account_id=uuid4())], {})
+    client, _ = _client()
+    for path in ("file-preflight", "feed-file"):
+        assert client.get("/catalog-monitor/changes/" + path, params=params).status_code == 404
+
+
+def test_vendor_preflight_matches_current_marketplace_and_rejects_barcodes_and_conflicting_types():
+    from app.services.catalog_monitor.file_preflight import _listing_matches
+
+    def item(asin, sku, kind="FOOD", market=MP):
+        return {"sku": sku, "summaries": [{"asin": asin, "productType": kind, "marketplaceId": market}]}
+    safe = {"A": "REAL", "B": "4006381333931", "C": "OTHER", "D": "CONFLICT"}
+    assert _listing_matches([item("A", "REAL"), item("A", "REAL"), item("B", "4006381333931"),
+                             item("C", "OTHER", market="DE"), item("D", "CONFLICT"),
+                             item("D", "CONFLICT", "SOAP"), item("E", "UNSAFE")], safe, MP) == {"A": ("REAL", "FOOD")}

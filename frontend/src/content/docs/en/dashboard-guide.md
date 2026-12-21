@@ -4,9 +4,9 @@ The left-hand menu is split into three groups: **Analytics** (the numbers), **In
 
 ## Analytics
 
-**Dashboard** — The overall snapshot: revenue, orders, trend over the selected period. This is the screen to open to understand in thirty seconds how the client is doing.
+**Dashboard** shows revenue, units and Seller order lines for the selected period. One order can have several lines and a line can include several units.
 
-**Performance** — The product-by-product detail. It answers: which items are pulling, which are declining, where revenue is concentrated.
+**Performance** shows how each product contributes to sales. Average value per order line equals revenue divided by the line count. The hourly chart counts each recorded Seller order once and excludes cancellations. The ASIN table includes zero-unit rows and counts ASINs with positive units separately.
 
 **Advertising** — The Amazon campaigns: spend, sales generated, return. It answers: how much am I spending, what is paying off and what is burning budget.
 

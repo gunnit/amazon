@@ -51,7 +51,7 @@ test('Vendor overview explains missing marketplace access and leaves unavailable
   await expect(page.getByText('Unità vendute', { exact: true }).locator('..')).toContainText('n/d')
   const summary = page.getByRole('region', { name: 'Riepilogo prestazioni' })
   await expect(summary).toContainText('0 / 90')
-  await expect(summary.getByText('Valore medio ordine', { exact: true })).toHaveCount(0)
+  await expect(summary.getByText('Valore medio per riga d’ordine', { exact: true })).toHaveCount(0)
   await expect(summary.getByText('Ricavo medio per unità spedita')).toHaveCount(0)
   await expect(page.getByText(/Amazon ha negato.*FR/)).toBeVisible()
 })

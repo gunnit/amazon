@@ -718,7 +718,7 @@ async def export_to_excel(
         summary_rows.append({"metric": "Units Ordered", "current_value": sales_summary["units"]})
         for currency, metrics in sorted(sales_summary["by_currency"].items()):
             summary_rows.append({"metric": f"Revenue ({currency})", "current_value": metrics["revenue"]})
-        summary_rows.append({"metric": "Orders", "current_value": sales_summary["orders"]})
+        summary_rows.append({"metric": "Order lines", "current_value": sales_summary["orders"]})
         summary_rows.append({
             "metric": "Report coverage (account-days)",
             "current_value": f"{sales_summary['reported_account_days']}/{sales_summary['expected_account_days']}",
@@ -757,8 +757,8 @@ async def export_to_excel(
         renderer.write_data_sheet(
             ws_sales,
             sales_rows,
-            ["Date", "ASIN", "SKU", "Units", "Revenue", "Orders", "Currency", "Source"],
-            ["Date", "ASIN", "SKU", "Units Ordered", "Revenue", "Orders", "Currency", "Source"],
+            ["Date", "ASIN", "SKU", "Units", "Revenue", "Order lines", "Currency", "Source"],
+            ["Date", "ASIN", "SKU", "Units Ordered", "Revenue", "Order lines", "Currency", "Source"],
         )
 
     if include_advertising:
@@ -882,8 +882,8 @@ async def export_to_powerpoint(
                     f"Confirmed revenue of {native_kpi('revenue')} over the selected period.",
                     f"Fatturato confermato di {native_kpi('revenue')} nel periodo selezionato.",
                 ),
-                (L(f"{units_label} units sold across {format_int_eu(summary['orders'])} orders.",
-                   f"{units_label} unità vendute su {format_int_eu(summary['orders'])} ordini.")
+                (L(f"{units_label} units sold across {format_int_eu(summary['orders'])} order lines.",
+                   f"{units_label} unità vendute su {format_int_eu(summary['orders'])} righe d’ordine.")
                  if summary["orders"] is not None else
                  L(f"{units_label} units sold.", f"{units_label} unità vendute.")),
                 L(
@@ -913,9 +913,9 @@ async def export_to_powerpoint(
                 []
                 if summary["orders"] is None
                 else [
-                    (L("Total Orders", "Ordini Totali"), format_int_eu(summary["orders"])),
+                    (L("Order lines", "Righe d’ordine"), format_int_eu(summary["orders"])),
                     (
-                        L("Avg. Order Value", "Valore Medio Ordine"),
+                        L("Avg. value per order line", "Valore medio per riga d’ordine"),
                         native_kpi("average_order_value"),
                     )
                 ]

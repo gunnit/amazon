@@ -16,6 +16,7 @@ from app.schemas.market_research import (
     MarketResearchResponse,
     MarketResearchListItem,
     ComparisonMatrixResponse,
+    MarketMetricRequest,
     MarketSearchRequest,
     MarketSearchResult,
     MarketSearchResponse,
@@ -441,7 +442,7 @@ def _fill_reference_from_helium(item: dict, organization_id: UUID, country: str)
     try:
         provider = helium10.get_brand_client(organization_id)
         if not provider or not provider.available:
-            item["enrichment_status"] = "not_connected"
+            item["enrichment_status"] = "not_connected" if not provider else "unavailable"
             return
         asin = item["asin"]
         payload = provider.get_listing_details(asin, country, strict=True)
@@ -501,6 +502,101 @@ async def _complete_reference(db, account, item: dict, enrich: bool | None) -> N
     if item["price"] is not None:
         item.pop("price_unavailable_reason", None)
     item["missing_data"] = [k for k in (*_REFERENCE_FIELDS, "bsr") if item.get(k) is None] or None
+
+
+@router.post("/complete-metrics", response_model=List[MarketSearchResult])
+async def complete_market_metrics(
+    data: MarketMetricRequest,
+    current_user: CurrentUser,
+    organization: CurrentOrganization,
+    db: DbSession,
+):
+    """Return recent observations for up to five chosen listings, without updating a report."""
+    from app.core.amazon.credentials import resolve_credentials
+    from app.core.amazon.sp_api_client import SPAPIClient, resolve_marketplace
+    from app.models.amazon_account import AccountType, AmazonAccount
+    from app.services.market_search_evidence import fill_saved_market_rows
+
+    account = (await db.execute(sa_select(AmazonAccount).where(
+        AmazonAccount.id == data.account_id,
+        AmazonAccount.organization_id == organization.id,
+        AmazonAccount.is_active.is_(True),
+    ))).scalar_one_or_none()
+    if not account:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Active account not found")
+    country = account.marketplace_country.strip().upper()
+    requested = {target.asin: target.fields for target in data.targets}
+    if len(requested) != len(data.targets) or not country:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Expected unique ASINs and marketplace")
+    if data.report_id:
+        report = await MarketResearchService(db).get_report(data.report_id, organization.id)
+        if not report or report.account_id != account.id or report.status != "completed":
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "Completed report not found for this account")
+        snapshots = [report.product_snapshot or {}, *(report.competitor_data or [])]
+        allowed = {(row.get("asin") or "").strip().upper() for row in snapshots}
+        if (report.marketplace or "").strip().upper() != country or not requested.keys() <= allowed:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Report listing or marketplace mismatch")
+
+    # A fresh view starts empty, even if an old report had a value for this ASIN.
+    rows = [{"asin": asin} for asin in requested]
+    prices = [asin for asin, fields in requested.items() if "price" in fields]
+    if prices and account.account_type == AccountType.SELLER:
+        try:
+            client = SPAPIClient(
+                resolve_credentials(account, organization), resolve_marketplace(country),
+                account_type=account.account_type.value,
+            )
+            offers = await asyncio.wait_for(
+                asyncio.to_thread(client.get_market_prices_for_asins, prices), timeout=15,
+            )
+            for row in rows:
+                value = _metric_value("price", offers.get(row["asin"]))
+                if value is not None and row["asin"] in prices:
+                    row.update(price=value, metric_sources={"price": "amazon"})
+            _flag_sentinel_prices(rows)
+            for row in rows:
+                if row.pop("price_unreliable", False):
+                    row.pop("price")
+                    row.pop("metric_sources")
+        except Exception as exc:
+            logger.warning("Market comparison pricing unavailable (%s)", type(exc).__name__)
+
+    await fill_saved_market_rows(db, account, rows)
+    # Check one listing at a time. A quota or connectivity failure stops the
+    # batch, retaining the observations already recovered for every listing.
+    stop = None
+    deadline = time.monotonic() + 45
+    for index, row in enumerate(rows):
+        fields = requested[row["asin"]]
+        if not any(row.get(field) is None for field in fields):
+            continue
+        if stop:
+            row["enrichment_status"] = stop
+            continue
+        # Never let a late provider thread modify a timed-out response.
+        candidate = dict(row, metric_sources=dict(row.get("metric_sources") or {}))
+        try:
+            await asyncio.wait_for(
+                asyncio.to_thread(_fill_reference_from_helium, candidate, organization.id, country),
+                timeout=max(0, deadline - time.monotonic()),
+            )
+            rows[index] = row = candidate
+        except asyncio.TimeoutError:
+            row["enrichment_status"] = "unavailable"
+        if row.get("enrichment_status") in ("quota_exceeded", "not_connected", "unavailable"):
+            stop = row["enrichment_status"]
+        elif not any(row.get(field) is None for field in fields):
+            row.pop("enrichment_status", None)
+
+    _flag_sentinel_prices(rows)
+    for row in rows:
+        if row.get("price_unreliable"):
+            _mark_missing_price(row, "price_unreliable")
+        row["missing_data"] = [
+            field for field in _REFERENCE_FIELDS
+            if row.get(field) is None or (field == "price" and row.get("price_unreliable"))
+        ] or None
+    return [MarketSearchResult(**row) for row in rows]
 
 
 @router.post("/market-search", response_model=MarketSearchResponse)

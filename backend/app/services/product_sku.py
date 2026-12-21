@@ -178,20 +178,29 @@ async def _corroborated_party(db, account, orders):
 
 async def vendor_listing_identifiers(db, organization, account_id, asins):
     """Return only current marketplace SKUs, keeping historical PO codes separate."""
-    from app.core.amazon.credentials import resolve_credentials
-    from app.core.amazon.sp_api_client import SPAPIClient
-
     deadline = monotonic() + 16
     scope = await vendor_identifier_scope(db, organization.id, account_id, allow_discovery=True)
     if scope is None:
         return None
-    account, market, code = scope
+    account = scope[0]
     selected = (await db.scalars(
         select(Product.asin).where(Product.account_id == account.id, Product.asin.in_(asins),
                                    catalog_sku().is_(None)).order_by(Product.asin)
     )).all()
     if not selected:
         return {}
+    items = await read_vendor_listings(db, organization, scope, selected, deadline)
+    if items is None:
+        return None
+    return await scoped_listing_skus(db, account, selected, items)
+
+
+async def read_vendor_listings(db, organization, scope, selected, deadline):
+    """Read Listings for this account only. An inferred party never leaves this helper."""
+    from app.core.amazon.credentials import resolve_credentials
+    from app.core.amazon.sp_api_client import SPAPIClient
+
+    account, market, code = scope
     client = SPAPIClient(resolve_credentials(account, organization), market, account_type="vendor")
     if code is None:
         end = datetime.now(timezone.utc).date()
@@ -202,9 +211,13 @@ async def vendor_listing_identifiers(db, organization, account_id, asins):
         code = await _corroborated_party(db, account, orders)
         if code is None:
             return None
-    items = await asyncio.to_thread(
+    return await asyncio.to_thread(
         client.search_listings_by_asins, code, selected, deadline=deadline, max_pages=20,
     )
+
+
+async def scoped_listing_skus(db, account, selected, items):
+    """Reject ambiguous mappings across the live response and stored catalogue."""
     pairs = set()
     for item in items:
         sku = item.get("sku")

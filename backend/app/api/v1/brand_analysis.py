@@ -40,6 +40,7 @@ from app.services.brand_analysis_service import (
     BrandAnalysisJobRunningError,
     BrandAnalysisService,
     _canonical_mode,
+    brand_deck_for_download,
 )
 from app.services.brand_analysis_storage import BrandAnalysisStorage, StorageRef
 from app.config import settings
@@ -485,6 +486,9 @@ async def download_brand_analysis_pptx(
             detail="Brand analysis deck artifact is missing",
         )
 
+    bytes_data = await asyncio.to_thread(
+        brand_deck_for_download, bytes_data, job.metrics, job.narrative, job.language,
+    )
     filename = job.artifact_filename or f"brand_analysis_{job.id}.pptx"
     return StreamingResponse(
         io.BytesIO(bytes_data),

@@ -177,3 +177,42 @@ def test_limits_before_and_during_amazon_requests(monkeypatch):
         client.get_vendor_purchase_orders(today, today, deadline=monotonic() + 10, max_pages=1)
     api.search_listings_items.assert_called_once()
     api.get_purchase_orders.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_vendor_catalogue_preflight_reads_the_selected_batch_and_leaves_requests_untouched(scope):
+    from app.services.catalog_monitor.changes import variation_patches
+    from app.services.catalog_monitor.file_preflight import vendor_file_preflight
+
+    db, org, vendor, _, client = scope
+    db.add(CatalogApiCapability(account_id=vendor.id, vendor_code="OWN", results={}))
+    await db.flush()
+
+    def change(i, kind, field, data, *, status="file_only"):
+        return SimpleNamespace(
+            id=uuid4(), account_id=vendor.id, asin=asin(i), sku=None, product_type=kind, operation="PATCH",
+            kind="content_restore", status=status, summary={},
+            payload={"file_only": True, "patches": [{"op": "replace", "path": "/attributes/" + field,
+                                                     "value": [{**data, "marketplace_id": MARKET}]}]},
+        )
+
+    cuisine = change(1, "NOODLE", "cuisine", {"value": "Italian"})
+    weight = change(2, "PACKAGED_SOUP_AND_STEW", "item_package_weight", {"unit": "grams", "value": 400},
+                    status="approved")
+    family = change(3, "NOODLE", "parentage_level", {"value": "child"})
+    family.kind = "variation_restore"
+    family.summary = {"parent_asin": asin(4), "parent_sku_missing": True, "variation_theme": "SIZE_NAME"}
+    family.payload["patches"] = variation_patches(asin(4), "SIZE_NAME", MARKET)
+    rows = [cuisine, weight, family]
+    items = [listing(i, f"LIST-{i}") for i in (1, 2, 3)]
+    for row, item in zip(rows, items):
+        item["summaries"][0]["productType"] = row.product_type
+    client.search_listings_by_asins.return_value = items
+    result = await vendor_file_preflight(db, org, vendor, rows)
+    assert client.search_listings_by_asins.call_args.args == ("OWN", [asin(i) for i in (1, 2, 3, 4)])
+    assert len(client.mock_calls) == 1
+    assert [check["reason"] for check in result["checks"]] == ["approval", None, "parent"]
+    assert result["feed"]["messages"] == [{"messageId": 1, "sku": "LIST-2", "productType": weight.product_type,
+                                          "operationType": "PATCH", "patches": weight.payload["patches"]}]
+    assert [row.status for row in rows] == ["file_only", "approved", "file_only"]
+    assert not any(row.sku for row in rows) and not db.new and not db.dirty

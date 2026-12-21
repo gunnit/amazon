@@ -421,6 +421,14 @@ def test_powerpoint_keeps_exact_period_products_when_daily_totals_are_partial():
     assert "9/10" in _slide_text(prs)
 
 
+def test_powerpoint_labels_seller_order_lines_and_line_average():
+    prs, _, _ = _run_powerpoint_endpoint(_load_exports_module(), _OkRecService, _FakeExportService)
+    text = _slide_text(prs)
+    assert "Righe d’ordine" in text and "Valore medio per riga d’ordine" in text
+    assert "210 righe d’ordine" in text
+    assert "Ordini Totali" not in text and "Valore Medio Ordine" not in text
+
+
 def test_powerpoint_uses_vendor_labels_for_vendor_accounts():
     exports = _load_exports_module()
 
@@ -436,7 +444,7 @@ def test_powerpoint_uses_vendor_labels_for_vendor_accounts():
     prs, _, _ = _run_powerpoint_endpoint(exports, _OkRecService, _VendorExportService)
     text = _slide_text(prs)
     assert "Articoli Ordinati" not in text
-    assert "Valore Medio Ordine" not in text
+    assert "Valore medio per riga d’ordine" not in text
     assert "Vendor Central" in text
 
 @pytest.mark.asyncio

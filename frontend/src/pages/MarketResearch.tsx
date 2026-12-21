@@ -36,6 +36,7 @@ import { translateProgressStep } from '@/lib/progressSteps'
 import { useLanguageStore } from '@/store/languageStore'
 import AsinInput from '@/components/market-research/AsinInput'
 import CompetitorTable from '@/components/market-research/CompetitorTable'
+import { RecentComparison } from '@/components/market-research/MetricCompletion'
 import AIInsights from '@/components/market-research/AIInsights'
 import MarketTracker, { type MarketTrackerState } from '@/components/market-research/MarketTracker'
 import CompetitorTracking from '@/components/market-research/CompetitorTracking'
@@ -760,6 +761,17 @@ function LiveMarketResearch() {
             </Card>
           ) : selectedReport?.status === 'completed' ? (
             <div className="space-y-4">
+              {selectedReport.product_snapshot && accounts?.some(account =>
+                account.id === selectedReport.account_id && account.is_active &&
+                account.marketplace_country.toUpperCase() === selectedReport.marketplace?.toUpperCase(),
+              ) && (
+                <RecentComparison
+                  key={selectedReport.id}
+                  accountId={selectedReport.account_id}
+                  reportId={selectedReport.id}
+                  snapshots={reportSnapshots}
+                />
+              )}
               {/* PDF Export Button */}
               <div className="flex justify-end">
                 <PdfExportButton report={selectedReport} chartRefs={pdfChartRefs} />

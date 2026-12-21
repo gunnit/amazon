@@ -253,7 +253,7 @@ export default function ProductAnalytics() {
               <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
                 <KpiCell label={t('common.revenue')} value={formatRetailAmount(kpiRow.total_revenue)} />
                 <KpiCell label={t('common.units')} value={formatNumber(kpiRow.total_units)} />
-                {kpiRow.total_orders != null && <KpiCell label={t('common.orders')} value={formatNumber(kpiRow.total_orders)} />}
+                {kpiRow.total_orders != null && <KpiCell label={t('analytics.perProduct.col.orders')} value={formatNumber(kpiRow.total_orders)} />}
                 <KpiCell
                   label={t('analytics.productPage.avgPrice')}
                   value={avgPrice != null ? formatRetailAmount(avgPrice) : '—'}

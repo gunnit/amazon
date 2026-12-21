@@ -1074,6 +1074,14 @@ export const catalogMonitorApi = {
   },
 
   /** The batch's approved and file-only requests as a JSON_LISTINGS_FEED file for Vendor Central. */
+  checkVendorFile: async (accountId: string, batchId: string) => {
+    const response = await api.get<{
+      checks: Array<{ id: string; sku: string | null; product_type: string | null; parent_sku: string | null; reason: string | null }>
+      feed: { header: { sellerId: string }; messages: Array<{ sku: string; productType: string }> } | null
+    }>('/catalog-monitor/changes/file-preflight', { params: { account_id: accountId, batch_id: batchId }, timeout: 22000 })
+    return response.data
+  },
+
   downloadFeedFile: async (batchId: string): Promise<FeedFileDownload> => {
     const response = await withJsonError(
       api.get('/catalog-monitor/changes/feed-file', {
@@ -1499,6 +1507,15 @@ export const marketResearchApi = {
 
   delete: async (id: string): Promise<void> => {
     await api.delete(`/market-research/${id}`)
+  },
+
+  completeMetrics: async (params: {
+    account_id: string
+    report_id?: string
+    targets: { asin: string; fields: ('price' | 'rating' | 'review_count')[] }[]
+  }): Promise<MarketSearchResult[]> => {
+    const response = await api.post('/market-research/complete-metrics', params, { timeout: 90000 })
+    return response.data
   },
 
   marketSearch: async (params: {

@@ -245,8 +245,8 @@ export default function BrandPulse({ initialAccountId = '' }: { initialAccountId
           {!awaitingData && <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
             <KpiTile label={t('brandPulse.kpi.revenue')} value={formatCurrency(cur.revenue, currency)} change={changes?.revenue} vsPrev={vsPrev} />
             <KpiTile label={t('brandPulse.kpi.units')} value={formatNumber(cur.units)} change={changes?.units} vsPrev={vsPrev} />
-            <KpiTile label={it ? 'Righe ordine' : 'Order items'} value={isSeller ? formatNumber(cur.orders) : '—'} change={isSeller ? changes?.orders : undefined} vsPrev={vsPrev} />
-            <KpiTile label={it ? 'Valore medio per riga' : 'Average item value'} value={isSeller && cur.orders ? formatCurrency(cur.average_order_value, currency) : '—'} change={isSeller && cur.orders ? changes?.average_order_value : undefined} vsPrev={vsPrev} />
+            <KpiTile label={t('brandPulse.kpi.orders')} value={isSeller ? formatNumber(cur.orders) : '—'} change={isSeller ? changes?.orders : undefined} vsPrev={vsPrev} />
+            <KpiTile label={t('brandPulse.kpi.aov')} value={isSeller && cur.orders ? formatCurrency(cur.average_order_value, currency) : '—'} change={isSeller && cur.orders ? changes?.average_order_value : undefined} vsPrev={vsPrev} />
           </div>}
 
           <Card>

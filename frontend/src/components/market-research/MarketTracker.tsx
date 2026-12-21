@@ -28,6 +28,7 @@ import PriceDistributionChart from './PriceDistributionChart'
 import BsrPositionChart from './BsrPositionChart'
 import ProductDetailDialog from './ProductDetailDialog'
 import ProductMetrics from './ProductMetrics'
+import MetricCompletion, { fillMetricGaps } from './MetricCompletion'
 import type { MarketSearchResult } from '@/types'
 
 export interface MarketTrackerState {
@@ -110,11 +111,12 @@ export default function MarketTracker({
     },
   })
 
-  // Only the chosen row can spend a Helium 10 lookup. Never fan out to
-  // the full results table, and retain the source of any earlier observation.
+  // The single-ASIN action and the explicit sample action are mutually exclusive.
+  const [batchPending, setBatchPending] = useState(false)
   const complete = useMutation({ mutationFn: marketResearchApi.marketSearch, retry: false })
+  const completing = complete.isPending || batchPending
   const completeReference = () => {
-    if (demo || !reference || !searchResults || complete.isPending) return
+    if (demo || !reference || !searchResults || completing) return
     complete.mutate({
       account_id: selectedAccount, query: reference.asin, search_type: 'asin',
       language: analysisLanguage, reference_only: true, enrich_asin: true,
@@ -125,25 +127,7 @@ export default function MarketTracker({
           toast({ variant: 'destructive', title: t('marketResearch.completeAsinFailed') })
           return
         }
-        const updated = { ...reference, enrichment_status: result.enrichment_status }
-        for (const field of ['price', 'rating', 'review_count', 'estimated_monthly_sales', 'estimated_revenue'] as const) {
-          if (updated[field] != null || result[field] == null) continue
-          if (field === 'price') {
-            if (result.price_unreliable) continue
-            updated.price_unavailable_reason = null
-          }
-          updated[field] = result[field]
-          const source = result.metric_sources?.[field]
-          const date = result.metric_dates?.[field]
-          if (source) updated.metric_sources = { ...updated.metric_sources, [field]: source }
-          if (date) updated.metric_dates = { ...updated.metric_dates, [field]: date }
-          if (result.helium10_fields?.includes(field)) {
-            updated.helium10_fields = [...(updated.helium10_fields || []), field]
-          }
-        }
-        updated.missing_data = ['price', 'rating', 'review_count', 'bsr'].filter(
-          key => updated[key as keyof MarketSearchResult] == null,
-        )
+        const updated = fillMetricGaps(reference, result, searchResults)
         patchState({ searchResults: searchResults.map(row => row.asin === reference.asin ? updated : row) })
       },
       onError: () => toast({ variant: 'destructive', title: t('marketResearch.completeAsinFailed') }),
@@ -155,7 +139,7 @@ export default function MarketTracker({
       toast({ variant: 'destructive', title: t('marketResearch.selectAccountError') })
       return
     }
-    if (!query || searchMutation.isPending || complete.isPending) return
+    if (!query || searchMutation.isPending || completing) return
     if (type === 'asin' && !asin) {
       toast({ variant: 'destructive', title: t('marketTracker.asinInvalid') })
       return
@@ -247,7 +231,7 @@ export default function MarketTracker({
               <label className="text-sm font-medium">{t('marketTracker.searchType')}</label>
               <Select
                 value={searchType}
-                disabled={searchMutation.isPending || complete.isPending}
+                disabled={searchMutation.isPending || completing}
                 onValueChange={(v) => patchState({ searchType: v as MarketTrackerState['searchType'], searchResults: null, referenceAsin: null })}
               >
                 <SelectTrigger className="w-[150px]">
@@ -272,7 +256,7 @@ export default function MarketTracker({
               <Input
                 id="market-query"
                 value={searchQuery}
-                disabled={searchMutation.isPending || complete.isPending}
+                disabled={searchMutation.isPending || completing}
                 onChange={(e) => patchState({ searchQuery: e.target.value, searchResults: null, referenceAsin: null })}
                 placeholder={
                   demo ? ({ keyword: 'biberon', brand: DEMO_BRAND, asin: DEMO_ASIN })[searchType]
@@ -290,7 +274,7 @@ export default function MarketTracker({
 
             <Button
               onClick={handleSearch}
-              disabled={searchMutation.isPending || complete.isPending || !selectedAccount || !searchQuery.trim()}
+              disabled={searchMutation.isPending || completing || !selectedAccount || !searchQuery.trim()}
               className="shrink-0"
             >
               {searchMutation.isPending ? (
@@ -309,7 +293,7 @@ export default function MarketTracker({
                 className="mt-1 accent-primary"
                 checked={enrichAsin}
                 onChange={event => patchState({ enrichAsin: event.target.checked })}
-                disabled={searchMutation.isPending || complete.isPending}
+                disabled={searchMutation.isPending || completing}
               />
               <span>
                 {t('marketTracker.fillAsin', { asin })}
@@ -365,7 +349,7 @@ export default function MarketTracker({
                 </div>
                 <Button
                   onClick={handleGenerateFromSearch}
-                  disabled={isGenerating || complete.isPending || !reference}
+                  disabled={isGenerating || completing || !reference}
                   size="sm"
                 >
                   {isGenerating ? (
@@ -407,7 +391,7 @@ export default function MarketTracker({
               {reference && !demo && (!asin || reference.asin !== asin || !enrichAsin) &&
                 (reference.price == null || reference.rating == null || reference.review_count == null) && (
                   <div className="flex flex-wrap items-center gap-2">
-                    <Button size="sm" variant="outline" disabled={complete.isPending || isGenerating} onClick={completeReference}>
+                    <Button size="sm" variant="outline" disabled={completing || isGenerating} onClick={completeReference}>
                       {complete.isPending && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
                       {t('marketResearch.completeAsin')}
                     </Button>
@@ -415,6 +399,16 @@ export default function MarketTracker({
                   </div>
                 )}
 
+              {!demo && reference && searchResults.length > 1 && (
+                <MetricCompletion
+                  accountId={selectedAccount}
+                  rows={searchResults}
+                  reference={reference}
+                  disabled={isGenerating || completing}
+                  onBusy={setBatchPending}
+                  onChange={results => patchState({ searchResults: results })}
+                />
+              )}
               <MarketOverviewStats results={searchResults} />
               {prices.length > 0 && !searchResults.some(
                 (r) => r.bsr != null || r.review_count != null || r.rating != null
@@ -435,7 +429,7 @@ export default function MarketTracker({
               <MarketSearchResultsTable
                 results={searchResults}
                 referenceAsin={referenceAsin}
-                onSelectReference={complete.isPending ? undefined : handleSelectReference}
+                onSelectReference={completing ? undefined : handleSelectReference}
                 onProductClick={handleProductClick}
               />
             </div>
@@ -446,11 +440,11 @@ export default function MarketTracker({
       {/* Product detail dialog */}
       <ProductDetailDialog
         demo={demo}
-        product={detailProduct}
+        product={searchResults?.find(row => row.asin === detailProduct?.asin) ?? detailProduct}
         rows={searchResults ?? []}
         open={detailOpen}
         onClose={() => setDetailOpen(false)}
-        onSelectAsReference={complete.isPending ? undefined : handleSelectReference}
+        onSelectAsReference={completing ? undefined : handleSelectReference}
         averagePrice={avgPrice}
         averageBsr={avgBsr}
       />

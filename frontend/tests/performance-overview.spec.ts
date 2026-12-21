@@ -60,15 +60,15 @@ test('Vendor shows measured shipment metrics and coverage while secondary charts
     await expect(summary).toContainText('2,50')
     await expect(summary).toContainText('2 / 3')
     await expect(summary).not.toContainText('n/d')
-    await expect(summary.getByText('Valore medio ordine', { exact: true })).toHaveCount(0)
+    await expect(summary.getByText('Valore medio per riga d’ordine', { exact: true })).toHaveCount(0)
     await expect(summary).toContainText(/resi/i)
   } finally { release() }
 })
 
-test('Seller keeps real order value and verified zeroes, even for conversion and returns', async ({ page }) => {
+test('Seller shows average value per order line and verified zeroes, even for conversion and returns', async ({ page }) => {
   const summary = await open(page, 'seller', { ...vendorKpis, average_order_value: metric(27.54),
     conversion_rate: metric(0), return_rate: metric(0) })
-  await expect(summary).toContainText('27,54')
+  await expect(summary.getByText('Valore medio per riga d’ordine', { exact: true }).locator('..')).toContainText('27,54')
   await expect(summary.getByText('0,0%', { exact: true })).toHaveCount(2)
   await expect(summary).not.toContainText('n/d')
 })
@@ -76,7 +76,7 @@ test('Seller keeps real order value and verified zeroes, even for conversion and
 test('Seller with incomplete traffic uses reported days and explains missing rates', async ({ page }) => {
   const summary = await open(page, 'seller', { ...vendorKpis, average_order_value: metric(27.54),
     conversion_rate: { ...missing, unavailable_reason: 'incomplete_traffic_data' } })
-  await expect(summary).toContainText('27,54')
+  await expect(summary.getByText('Valore medio per riga d’ordine', { exact: true }).locator('..')).toContainText('27,54')
   await expect(summary).toContainText('2,50')
   await expect(summary).toContainText(/sessioni/i)
   await expect(summary).not.toContainText('n/d')

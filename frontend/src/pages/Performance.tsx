@@ -514,6 +514,9 @@ function PanoramicaTab({
   })
   const hourlyCoverage = ordersByHour?.[0]?.coverage
   const hourlyAvailable = hourlyCoverage !== 'none' && ordersByHour?.some(row => row.orders != null)
+  const hourlyTotal = hourlyAvailable && ordersByHour?.length === 24 && ordersByHour.every(row => row.orders != null)
+    ? ordersByHour.reduce((sum, row) => sum + Number(row.orders), 0)
+    : null
   const timezone = ordersByHour?.[0]?.timezone
 
   const { data: kpis, isLoading: kpisLoading, isError: kpisError, refetch: retryKpis } = useQuery({
@@ -817,6 +820,7 @@ function PanoramicaTab({
           <CardContent className="pt-6">
             <div className="text-2xl font-bold">{totalCount('total_orders')}</div>
             <p className="text-sm text-muted-foreground">{t('reports.totalOrders')}</p>
+            <p className="text-xs text-muted-foreground">{t('reports.orderLinesNote')}</p>
           </CardContent>
         </Card>}
       </div>
@@ -961,7 +965,7 @@ function PanoramicaTab({
                           onClick={() => handleSalesSort('total_orders')}
                           className="ml-auto flex items-center gap-1.5 font-medium"
                         >
-                          {t('common.orders')}
+                          {t('analytics.perProduct.col.orders')}
                           <ArrowUpDown className="h-3.5 w-3.5 text-muted-foreground" />
                         </button>
                       </th>}
@@ -1104,6 +1108,11 @@ function PanoramicaTab({
             : hourlyLoading ? <p role="status">{t('common.loading')}</p>
             : hourlyAvailable ? (
             <div className="space-y-2">
+              {hourlyTotal != null && (
+                <p className="text-sm">
+                  <strong className="tabular-nums">{formatNumber(hourlyTotal)}</strong> · {t('analytics.hourly.distinctOrders')}
+                </p>
+              )}
               {hourlyCoverage !== 'full' && <p className="text-sm text-muted-foreground">{t('analytics.hourly.partial')}</p>}
               {isMixed && <p className="text-sm text-muted-foreground">{t('analytics.hourly.vendorUnavailable')}</p>}
               <div className="h-[300px]">

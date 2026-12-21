@@ -7,6 +7,7 @@ import type { ProductSnapshot, CompetitorSnapshot } from '@/types'
 interface CompetitorTableProps {
   product: ProductSnapshot
   competitors: CompetitorSnapshot[]
+  metricsOnly?: boolean
 }
 
 function formatValue(val: number | null | undefined): string {
@@ -35,7 +36,7 @@ function cellClass(result: CompareResult): string {
   return ''
 }
 
-export default function CompetitorTable({ product, competitors }: CompetitorTableProps) {
+export default function CompetitorTable({ product, competitors, metricsOnly }: CompetitorTableProps) {
   const { t, language } = useTranslation()
 
   const rows = [
@@ -66,7 +67,7 @@ export default function CompetitorTable({ product, competitors }: CompetitorTabl
             <th className="text-left py-2 px-3 font-medium">{t('marketResearch.asin')}</th>
             <th className="text-left py-2 px-3 font-medium">{t('marketResearch.title2')}</th>
             <th className="text-right py-2 px-3 font-medium">{t('marketResearch.price')}</th>
-            <th className="text-right py-2 px-3 font-medium">{t('marketResearch.bsr')}</th>
+            {!metricsOnly && <th className="text-right py-2 px-3 font-medium">{t('marketResearch.bsr')}</th>}
             <th className="text-right py-2 px-3 font-medium">{t('marketResearch.reviews')}</th>
             <th className="text-right py-2 px-3 font-medium">{t('marketResearch.rating')}</th>
             {showEstimates && <th className="p-3 text-right font-medium">{language === 'it' ? 'Stime Helium 10' : 'Helium 10 estimates'}</th>}
@@ -83,7 +84,7 @@ export default function CompetitorTable({ product, competitors }: CompetitorTabl
                   <span className="font-mono text-xs">{data.asin}</span>
                   {isSource && (
                     <Badge variant="default" className="text-[10px] px-1.5 py-0">
-                      {t('marketResearch.yourProduct')}
+                      {t(metricsOnly ? 'marketTracker.reference' : 'marketResearch.yourProduct')}
                     </Badge>
                   )}
                 </div>
@@ -94,10 +95,10 @@ export default function CompetitorTable({ product, competitors }: CompetitorTabl
               <td className={`py-2 px-3 text-right ${isSource ? '' : cellClass(compare(productPrice, usablePriceOf(data), true))}`}>
                 <MarketMetric product={data} field="price" rows={pricedRows} />
               </td>
-              <td className={`py-2 px-3 text-right ${isSource || !product.bsr_category || product.bsr_category !== data.bsr_category ? '' : cellClass(compare(product.bsr, data.bsr, true))}`}>
+              {!metricsOnly && <td className={`py-2 px-3 text-right ${isSource || !product.bsr_category || product.bsr_category !== data.bsr_category ? '' : cellClass(compare(product.bsr, data.bsr, true))}`}>
                 {formatValue(data.bsr)}
                 {data.bsr != null && data.bsr_category && <div className="text-xs text-muted-foreground">{data.bsr_category}</div>}
-              </td>
+              </td>}
               <td className={`py-2 px-3 text-right ${isSource ? '' : cellClass(compare(product.review_count, data.review_count))}`}>
                 <MarketMetric product={data} field="review_count" />
               </td>

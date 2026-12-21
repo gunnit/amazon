@@ -29,7 +29,7 @@ export function PerformanceSummary({
   const { t } = useTranslation()
   const entries: [string, string][] = []
   const notes: string[] = []
-  const order = measured(kpis.average_order_value)
+  const lineValue = measured(kpis.average_order_value)
   const conversion = measured(kpis.conversion_rate)
   const returns = measured(kpis.return_rate)
   if (mixed) {
@@ -39,8 +39,8 @@ export function PerformanceSummary({
     if (shipped != null) entries.push([t('analytics.summary.vendor'), formatNumber(shipped)])
     notes.push(t('analytics.summary.mixedNote'))
   } else {
-    if (!vendor && order != null && kpis.currency) {
-      entries.push([t('analytics.avgOrderValue'), formatCurrency(order, kpis.currency)])
+    if (!vendor && lineValue != null && kpis.currency) {
+      entries.push([t('analytics.avgOrderValue'), formatCurrency(lineValue, kpis.currency)])
     } else if (kpis.average_unit_revenue != null && kpis.currency) {
       entries.push([t(vendor ? 'analytics.summary.shippedPrice' : 'analytics.summary.unitPrice'),
         formatCurrency(kpis.average_unit_revenue, kpis.currency)])

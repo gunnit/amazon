@@ -106,7 +106,7 @@ test.describe('Dashboard Validation', () => {
     await page.waitForTimeout(2000);
 
     // Both supported locales expose the same three KPI cards.
-    for (const label of [/^(Total Revenue|Fatturato totale)$/i, /^(Total Orders|Ordini totali)$/i, /^(Units Sold|Unità vendute)$/i]) {
+    for (const label of [/^(Total Revenue|Fatturato totale)$/i, /^(Order lines|Righe d’ordine)$/i, /^(Units Sold|Unità vendute)$/i]) {
       await expect(page.getByText(label).first()).toBeVisible();
     }
 

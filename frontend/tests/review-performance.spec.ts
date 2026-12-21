@@ -78,6 +78,9 @@ test('common days show their own paid share, organic estimate and spend ratios',
   await expect(page.getByText('TACoS', { exact: true }).locator('..')).toContainText('6,25%')
   await expect(page.getByText('ACoS', { exact: true }).locator('..')).toContainText('25,0%')
   await expect(page.getByText('ROAS', { exact: true }).locator('..')).toContainText('4,0×')
+  await expect(page.getByText('Righe d’ordine', { exact: true }).first().locator('..')).toContainText('120')
+  await expect(page.getByText(/Ordini Seller distinti registrati/)).toContainText('276')
+  await expect(page.getByText('Ordini totali', { exact: true })).toHaveCount(0)
   await expect(page.getByText(/Copertura parziale. Il grafico/)).toBeVisible()
   await expect(page.getByText(/Distribuzione per ora del giorno.*Europe\/Rome/)).toBeVisible()
   await page.getByText('Tabella degli ordini per ora').click()
@@ -321,6 +324,19 @@ test('missing conversions stay unknown in campaign rows, format totals and ASINs
     ['B0EXAMPLE3', 'Filtro', 'MT-42', '8', '300,00 €', '10,00 €', '40,00 €', '3', '25,0%', '4,00×'])
   await expect(page.locator('main')).not.toContainText('NaN')
   expect(errors).toEqual([])
+})
+
+test('Per ASIN separates reported rows from ASINs with sales and keeps zero-unit rows', async ({ page }) => {
+  await setup(page)
+  await page.route('**/analytics/per-product-performance?*', route => route.fulfill({ json: {
+    currency: 'EUR', total: 53, sold_asin_count: 49, catalog_total: 92,
+    items: [{ asin, total_units: 0, total_revenue: 0, total_orders: 0 }],
+  } }))
+  await page.goto('/performance?tab=per-asin')
+  await expect(page.getByText(/53 ASIN nel report del periodo/)).toContainText('49 con almeno un’unità venduta')
+  await expect(page.getByText(/53 ASIN nel report del periodo/)).toContainText('92 ASIN a catalogo')
+  await expect(page.getByRole('columnheader', { name: 'Righe d’ordine' })).toBeVisible()
+  await expect(page.getByRole('row', { name: new RegExp(asin) })).toContainText('0,00 €')
 })
 
 test('Per ASIN keeps EAN-13 and EAN-8 apart from SKUs and preserves historical codes on drilldown', async ({ page }) => {

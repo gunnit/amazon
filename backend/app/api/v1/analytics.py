@@ -251,7 +251,7 @@ async def _get_sales_period_metrics(
     *,
     dashboard_account_types: Optional[List[str]] = None,
 ) -> dict:
-    """Aggregate revenue, units, orders, and AOV for a period."""
+    """Legacy keys orders and average_order_value measure Seller lines and revenue per line."""
     query = _sales_period_query(accounts_query, start_date, end_date, category, brand)
     if dashboard_account_types is not None:
         # Count account-days at the same grain as the selected sales rows.
@@ -592,7 +592,7 @@ async def _build_period_comparison(
         ),
         _build_comparison_metric(
             "orders",
-            "Orders",
+            "Order lines",
             "number",
             current_sales["orders"],
             previous_sales["orders"],
@@ -728,11 +728,11 @@ async def get_dashboard_kpis(
         "units", "Units Sold", "number", sales_current["units"], sales_previous["units"]
     )
     orders_metric = _build_comparison_metric(
-        "orders", "Orders", "number", sales_current["orders"], sales_previous["orders"]
+        "orders", "Order lines", "number", sales_current["orders"], sales_previous["orders"]
     )
     aov_metric = _build_comparison_metric(
         "average_order_value",
-        "Average Order Value",
+        "Average value per order line",
         "currency",
         None if mixed_currency else sales_current["average_order_value"],
         sales_previous["average_order_value"] if comparable else None,
@@ -781,11 +781,12 @@ async def get_dashboard_kpis(
         conversion_metric.change_percent = None
         conversion_metric.trend = "stable"
 
-    # Count active ASINs and synced accounts (exclude sentinel)
+    # Only positive units indicate sales. Amazon also reports ASIN rows with zero units.
     asin_count_query = select(func.count(func.distinct(SalesData.asin))).where(
         SalesData.account_id.in_(accounts_query),
         SalesData.asin != DAILY_TOTAL_ASIN,
         has_display_sale(),
+        display_units_expr() > 0,
         SalesData.date.between(start_date, end_date),
     )
     if scoped:
@@ -1290,8 +1291,8 @@ async def get_per_product_performance(
 ):
     """Paginated per-product performance for the Analytics ‘Per product’ tab.
 
-    Returns a flat, sortable, searchable list of every ASIN with sales in the
-    range, joined left with ad metrics so products without ads still appear.
+    Lists all reported ASINs, including zero-unit rows. The count with positive
+    units uses the same search and period filters before pagination.
     When ``asin`` is supplied the aggregate is scoped to that single product,
     which powers the per-product analytics page.
     """
@@ -1560,7 +1561,12 @@ async def _product_performance_page(db, organization_id, start_date, end_date, a
         total_revenue = float(rows[0].period_revenue or 0) if rows else 0
     else:
         total_revenue = float(await db.scalar(select(func.sum(sales_subq.c.total_revenue))) or 0)
-        total = int(await db.scalar(select(func.count()).select_from(base.subquery())) or 0)
+        # Keep zero-unit rows visible. Count sales over the same filtered set
+        # before pagination, using the primary units shown in the table.
+        matching = base.subquery()
+        total, sold_asin_count = (await db.execute(select(
+            func.count(), func.count().filter(matching.c.total_units > 0),
+        ).select_from(matching))).one()
         catalog_total = int(await db.scalar(select(func.count(func.distinct(Product.asin))).where(
             Product.account_id.in_(accounts_query)
         )) or 0)
@@ -1638,6 +1644,7 @@ async def _product_performance_page(db, organization_id, start_date, end_date, a
         vendor_scope = await vendor_identifier_scope(db, organization_id, account_ids[0], allow_discovery=True)
     return PaginatedProductPerformance(
         currency=currency, items=items, total=total, offset=offset, limit=limit, catalog_total=catalog_total,
+        sold_asin_count=sold_asin_count,
         vendor_only=bool(accounts) and not seller_count,
         vendor_po_available=bool(vendor_scope and vendor_scope[2]),
         vendor_listings_available=vendor_scope is not None,

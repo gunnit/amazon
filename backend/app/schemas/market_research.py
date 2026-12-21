@@ -1,5 +1,6 @@
 """Market research schemas."""
 from typing import List, Literal, Optional
+from uuid import UUID
 from pydantic import BaseModel, Field
 
 
@@ -163,6 +164,18 @@ class MarketSearchRequest(BaseModel):
     enrich_asin: Optional[bool] = None
     reference_only: bool = False
     language: str = Field(default="it", pattern="^(en|it)$")
+
+
+class MarketMetricTarget(BaseModel):
+    asin: str = Field(pattern="^[A-Z0-9]{10}$")
+    fields: set[Literal["price", "rating", "review_count"]] = Field(min_length=1, max_length=3)
+
+
+class MarketMetricRequest(BaseModel):
+    """One explicit batch. Clients send field names, never historical values."""
+    account_id: UUID
+    report_id: Optional[UUID] = None
+    targets: List[MarketMetricTarget] = Field(min_length=1, max_length=5)
 
 
 class MarketSearchResult(MetricProvenance):

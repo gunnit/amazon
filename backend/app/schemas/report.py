@@ -39,7 +39,7 @@ class SalesDataAggregated(BaseModel):
     date: date
     total_units: int | None
     total_sales: Decimal | None
-    total_orders: int | None
+    total_orders: int | None = Field(description="Seller order lines (totalOrderItems), not distinct orders.")
     currency: str
     shipped_account_days: int = 0
     reported_account_days: int = 0
