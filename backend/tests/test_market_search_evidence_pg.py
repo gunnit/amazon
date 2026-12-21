@@ -132,3 +132,18 @@ async def test_vendor_can_use_dated_competitor_price_and_recent_review_history(a
     assert (item["price"], item["rating"], item["review_count"]) == (19.9, 4.5, 10)
     assert item["metric_sources"]["price"] == "competitor_history"
     assert item["metric_dates"] == {"price": str(TODAY), "rating": str(previous), "review_count": str(previous)}
+
+
+async def test_vendor_batch_preserves_field_provenance_for_distinct_market_products(accounts):
+    from app.services.market_search_evidence import fill_saved_market_rows
+
+    db, _, vendor, _ = accounts
+    for asin, price, rating in ((ASIN, 8.25, 3.2), ("B0TEST0002", 12.40, 4.9)):
+        db.add(Competitor(organization_id=vendor.organization_id, marketplace="UK", asin=asin,
+                          history=[CompetitorHistory(date=TODAY, price=price, rating=rating)]))
+    rows = [{"asin": ASIN}, {"asin": "B0TEST0002", "price": 13.7}, {"asin": "B0TEST0003"}]
+    await fill_saved_market_rows(db, vendor, rows)
+    assert rows[0]["price"] == 8.25 and rows[0]["rating"] == 3.2
+    assert rows[1]["price"] == 13.7 and rows[1]["rating"] == 4.9
+    assert rows[1]["metric_sources"] == {"rating": "competitor_history"}
+    assert rows[2] == {"asin": "B0TEST0003"}

@@ -3,7 +3,7 @@
 Slides drawn with the brand-analysis deck primitives: cover, KPI table (value,
 change against the previous quarter and the same quarter last year, provenance
 tag; the subtitle flags a quarter still in progress), monthly trend, top and
-bottom ASINs, catalogue health, search terms (one slide per country),
+bottom ASINs, search terms (one slide per country),
 competitors (twelve per slide), data notes, and actions supported by observations.
 Text is Italian by default, English on request; data.py and insights.py take
 their wording from ``COPY`` too.
@@ -51,7 +51,6 @@ COPY: dict[str, dict[str, str]] = {
         "gap_tacos_zero_revenue": "TACOS non calcolabile: ricavi pari a zero",
         "gap_return_rate_unavailable": "Tasso di reso non calcolabile. Servono resi verificati per il periodo e unità confrontabili superiori a zero.",
         "gap_quarter_in_progress": "{quarter} non è ancora concluso: dati fino al {today}",
-        "gap_catalogue_empty": "Nessuno stato del semaforo registrato per questo perimetro",
         "gap_search_terms_vendor": "Termini di ricerca Brand Analytics non disponibili per gli account vendor",
         "gap_search_terms_empty": "Nessun termine di ricerca Brand Analytics registrato",
         "gap_competitors_empty": "Nessun concorrente pertinente con osservazioni nel periodo",
@@ -99,27 +98,11 @@ COPY: dict[str, dict[str, str]] = {
         "ins_decliners_title": "ASIN in maggior calo",
         "ins_decliners_body": "Rispetto a {base_quarter} questi ASIN perdono {total} ({share} dei "
                               "ricavi di {base_quarter}): {items}.",
-        "ins_decliners_action": "Verifica disponibilità, prezzo, Buy Box e contenuti di questi ASIN e "
-                                "controlla le anomalie di catalogo aperte.",
-        "ins_red_title": "Schede prodotto con semaforo rosso",
-        "ins_red_body": "{red} schede su {total} ({share}) hanno il semaforo rosso.",
-        "ins_red_action": "Correggi per prime le regole obbligatorie in rosso, partendo dalle schede "
-                          "con più ricavi.",
-        "ins_anomalies_title": "Anomalie di catalogo aperte",
-        "ins_anomalies_body": "{count} anomalie aperte: {kinds}.",
-        "ins_anomalies_action": "Rivedi le anomalie nel Catalogo e richiedi il ripristino dei "
-                                "contenuti approvati dove serve.",
+        "ins_decliners_action": "Verifica disponibilità, prezzo, Buy Box e contenuti di questi ASIN.",
         "ins_stable_title": "Trimestre stabile",
         "ins_stable_body": "Nessun indicatore supera le soglie di variazione rispetto ai periodi "
                            "di confronto.",
-        "ins_stable_action": "Mantieni il monitoraggio settimanale di ricavi, TACOS e semaforo "
-                             "delle schede prodotto.",
-        # Anomaly kinds
-        "anomaly_content_changed": "Contenuto modificato",
-        "anomaly_child_detached": "Variante staccata",
-        "anomaly_family_broken": "Famiglia di variazioni rotta",
-        "anomaly_unexpected_child": "Variante inattesa",
-        "anomaly_theme_changed": "Tema di variazione cambiato",
+        "ins_stable_action": "Monitora ogni settimana ricavi, volumi di vendita e TACoS.",
         # Slides
         "cover_title": "Business review trimestrale",
         "presentation_title": "Risultati trimestrali",
@@ -127,7 +110,6 @@ COPY: dict[str, dict[str, str]] = {
         "presentation_coverage_unavailable": "Copertura Retail e Ads non disponibile per questo periodo.",
         "presentation_observed_ads": "Nei report Ads disponibili, spesa {spend} e vendite attribuite {sales}.",
         "presentation_currency": "Per visualizzare gli importi, seleziona marketplace con la stessa valuta.",
-        "presentation_anomalies_total": "Totale",
         "cover_countries": "Paesi: {countries}",
         "cover_brand": "Brand: {brand}",
         "cover_category": "Categoria: {category}",
@@ -143,7 +125,7 @@ COPY: dict[str, dict[str, str]] = {
         "col_source": "Fonte",
         "trend_title": "Andamento mensile",
         "trend_subtitle": "Ricavi per mese, {quarter} contro {last_year}",
-        "asins_title": "ASIN migliori e peggiori",
+        "asins_title": "Ricavi e variazioni per ASIN",
         "asins_subtitle": "Ricavi {quarter} e variazione rispetto a {previous}",
         "top_heading": "Top 10 per ricavi",
         "bottom_heading": "Maggiori cali di ricavi",
@@ -152,16 +134,6 @@ COPY: dict[str, dict[str, str]] = {
         "col_product": "Prodotto",
         "col_revenue": "Ricavi",
         "col_change": "Variazione",
-        "catalogue_title": "Salute del catalogo",
-        "catalogue_subtitle": "Semaforo delle schede prodotto (stato al {date}) e anomalie aperte",
-        "state_green": "Verde",
-        "state_yellow": "Giallo",
-        "state_red": "Rosso",
-        "state_grey": "Grigio",
-        "anomalies_heading": "Anomalie aperte",
-        "no_anomalies": "Nessuna anomalia aperta",
-        "col_kind": "Tipo",
-        "col_count": "Numero",
         "terms_title": "Termini di ricerca",
         "terms_subtitle": "Brand Analytics, {country}, settimana {start} – {end}",
         "col_term": "Termine",
@@ -192,7 +164,6 @@ COPY: dict[str, dict[str, str]] = {
         "source_terms": "Termini di ricerca: Brand Analytics, ultima settimana completa disponibile nel periodo. "
                         "Dato effettivo.",
         "source_competitors": "Concorrenti: API Catalog e Pricing di Amazon. Dato effettivo.",
-        "source_catalogue": "Semaforo e anomalie: scansione giornaliera del catalogo, ultimo stato.",
         "source_estimates": "Le stime (previsioni, Helium 10) sono marcate «Stima».",
         "no_data": "Nessun dato disponibile",
         "no_data_body": "Questa sezione non ha dati per il perimetro selezionato. Vedi le note "
@@ -223,7 +194,6 @@ COPY: dict[str, dict[str, str]] = {
         "gap_tacos_zero_revenue": "TACOS cannot be computed: zero revenue",
         "gap_return_rate_unavailable": "Return rate unavailable. The calculation requires verified returns for the period and a positive number of comparable units.",
         "gap_quarter_in_progress": "{quarter} is not over yet: data up to {today}",
-        "gap_catalogue_empty": "No listing traffic light recorded for this scope",
         "gap_search_terms_vendor": "Brand Analytics search terms are not available for vendor accounts",
         "gap_search_terms_empty": "No Brand Analytics search term recorded",
         "gap_competitors_empty": "No matching tracked competitor with observations in this period",
@@ -270,31 +240,17 @@ COPY: dict[str, dict[str, str]] = {
         "ins_decliners_title": "ASINs with the largest decline",
         "ins_decliners_body": "Against {base_quarter} these ASINs lose {total} ({share} of "
                               "{base_quarter} revenue): {items}.",
-        "ins_decliners_action": "Check stock, price, Buy Box and content of these ASINs and review "
-                                "the open catalogue anomalies.",
-        "ins_red_title": "Listings with a red traffic light",
-        "ins_red_body": "{red} of {total} listings ({share}) have a red traffic light.",
-        "ins_red_action": "Fix the mandatory red rules first, starting with the highest-revenue listings.",
-        "ins_anomalies_title": "Open catalogue anomalies",
-        "ins_anomalies_body": "{count} open anomalies: {kinds}.",
-        "ins_anomalies_action": "Review the anomalies in Catalogue and request a restore of the "
-                                "approved content where needed.",
+        "ins_decliners_action": "Check stock, price, Buy Box and content of these ASINs.",
         "ins_stable_title": "Stable quarter",
         "ins_stable_body": "No indicator moved beyond the change thresholds against the comparison "
                            "periods.",
-        "ins_stable_action": "Keep the weekly watch on revenue, TACOS and listing traffic lights.",
-        "anomaly_content_changed": "Content changed",
-        "anomaly_child_detached": "Child detached",
-        "anomaly_family_broken": "Variation family broken",
-        "anomaly_unexpected_child": "Unexpected child",
-        "anomaly_theme_changed": "Variation theme changed",
+        "ins_stable_action": "Monitor revenue, sales volume and TACoS each week.",
         "cover_title": "Quarterly business review",
         "presentation_title": "Quarterly results",
         "presentation_filtered": "Filtered product selection",
         "presentation_coverage_unavailable": "Retail and Ads coverage is unavailable for this period.",
         "presentation_observed_ads": "Available Ads reports show {spend} in spend and {sales} in attributed sales.",
         "presentation_currency": "Select marketplaces with the same currency to view monetary figures.",
-        "presentation_anomalies_total": "Total",
         "cover_countries": "Countries: {countries}",
         "cover_brand": "Brand: {brand}",
         "cover_category": "Category: {category}",
@@ -310,7 +266,7 @@ COPY: dict[str, dict[str, str]] = {
         "col_source": "Source",
         "trend_title": "Monthly trend",
         "trend_subtitle": "Revenue by month, {quarter} against {last_year}",
-        "asins_title": "Top and bottom ASINs",
+        "asins_title": "Revenue and change by ASIN",
         "asins_subtitle": "Revenue {quarter} and change against {previous}",
         "top_heading": "Top 10 by revenue",
         "bottom_heading": "Largest revenue declines",
@@ -319,16 +275,6 @@ COPY: dict[str, dict[str, str]] = {
         "col_product": "Product",
         "col_revenue": "Revenue",
         "col_change": "Change",
-        "catalogue_title": "Catalogue health",
-        "catalogue_subtitle": "Listing traffic lights (as of {date}) and open anomalies",
-        "state_green": "Green",
-        "state_yellow": "Yellow",
-        "state_red": "Red",
-        "state_grey": "Grey",
-        "anomalies_heading": "Open anomalies",
-        "no_anomalies": "No open anomalies",
-        "col_kind": "Type",
-        "col_count": "Count",
         "terms_title": "Search terms",
         "terms_subtitle": "Brand Analytics, {country}, week {start} – {end}",
         "col_term": "Term",
@@ -358,7 +304,6 @@ COPY: dict[str, dict[str, str]] = {
         "source_returns": "Returns: Amazon returns reports. Actual.",
         "source_terms": "Search terms from Brand Analytics, latest complete week in the period. Actual.",
         "source_competitors": "Competitors: Amazon Catalog and Pricing APIs. Actual.",
-        "source_catalogue": "Traffic lights and anomalies: daily catalogue scan, latest state.",
         "source_estimates": "Estimates (forecasts, Helium 10) are tagged \"Estimate\".",
         "no_data": "No data available",
         "no_data_body": "This section has no data for the selected scope. See the data notes.",
@@ -659,50 +604,6 @@ def _asins(deck, ctx: _Context) -> None:
                      ctx.t("no_decliners", previous=ctx.previous), "", accent=DeckTheme.POSITIVE)
 
 
-_STATE_COLORS = {
-    "green": DeckTheme.POSITIVE,
-    "yellow": DeckTheme.GOLD,
-    "red": DeckTheme.BRAND_PRIMARY,
-    "grey": DeckTheme.NEUTRAL_BAR,
-}
-
-
-def _anomaly_label(ctx: _Context, kind: str) -> str:
-    key = f"anomaly_{kind}"
-    return ctx.t(key) if key in COPY["it"] else kind
-
-
-def _catalogue(deck, ctx: _Context) -> None:
-    from app.services.brand_analysis.deck import charts
-
-    catalogue = ctx.data.catalogue or {}
-    slide = _content_slide(deck, ctx.t("catalogue_title"),
-                           ctx.t("catalogue_subtitle", date=_day(catalogue.get("as_of"))))
-    states = catalogue.get("states") or {}
-    total = catalogue.get("total") or 0
-    if total:
-        segments = [(f"{ctx.t(f'state_{state}')} {states.get(state, 0)}", states.get(state, 0), color)
-                    for state, color in _STATE_COLORS.items()]
-        png = charts.donut(segments, center=ctx.fmt.integer(total), w_in=5.0, h_in=4.4)
-        deck.picture(slide, png, DeckTheme.MARGIN, _TOP, 5.4, 4.75)
-    else:
-        _no_data(deck, slide, ctx, w=5.4)
-    anomalies = catalogue.get("open_anomalies") or {}
-    x = DeckTheme.MARGIN + 6.0
-    deck.text(slide, x, _TOP - 0.1, 6.0, 0.35, ctx.t("anomalies_heading"),
-              size=DeckTheme.TYPE["body"] + 2, bold=True, color=DeckTheme.INK)
-    if anomalies:
-        if ctx.data.scope.presentation_mode:
-            rows = [[ctx.t("presentation_anomalies_total"), ctx.fmt.integer(anomalies["total"])]]
-        else:
-            rows = [[_anomaly_label(ctx, kind), ctx.fmt.integer(count)]
-                    for kind, count in sorted(anomalies.items(), key=lambda item: -item[1])]
-        deck.table(slide, x, _TOP + 0.35, [ctx.t("col_kind"), ctx.t("col_count")], rows, [4.6, 1.6])
-    else:
-        deck.callout(slide, x, _TOP + 0.35, 6.2, 1.2, ctx.t("no_anomalies"), "",
-                     accent=DeckTheme.POSITIVE)
-
-
 def _share(fmt: Formatter, value: Optional[float]) -> str:
     return EMPTY if value is None else fmt.share(value * 100)
 
@@ -775,14 +676,6 @@ def _insights(deck, ctx: _Context) -> None:
             f"{name} · {top['asin']} · {ctx.fmt.currency(top['revenue'])}",
             "Controlla disponibilità, prezzo e immagini della scheda prima della prossima promozione." if it else
             "Check listing availability, price and images ahead of the next promotion.", "rules"))
-    total = ctx.data.catalogue.get("total", 0)
-    if total:
-        green = ctx.data.catalogue.get("states", {}).get("green", 0)
-        items.append(Insight(
-            "Qualità delle schede" if it else "Listing quality",
-            f"{green} schede su {total} con semaforo verde." if it else f"{green} green listings out of {total}.",
-            "Controlla le regole obbligatorie e ripeti la scansione dopo gli aggiornamenti." if it else
-            "Review mandatory listing rules and rescan after updating content.", "rules"))
     coverage = ctx.data.current_coverage
     if coverage and not coverage.retail_complete:
         items.insert(0, Insight(
@@ -792,7 +685,7 @@ def _insights(deck, ctx: _Context) -> None:
             "Retrieve missing report days and reconcile sales before comparing periods.", "rules"))
     if not items:
         return
-    slide = _content_slide(deck, "Spazio di lavoro" if it else ctx.t("insights_title"),
+    slide = _content_slide(deck, ctx.t("insights_title"),
                            "Cosa emerge e quale verifica fare per prima" if it else "Findings and next steps")
     for idx, item in enumerate(items[:3]):
         y = 1.65 + idx * 1.75
@@ -816,12 +709,12 @@ def _notes(deck, ctx: _Context) -> None:
     deck.callout(slide, DeckTheme.MARGIN, 1.6, _HALF_W, 5.2, ctx.t("gaps_heading"), gaps,
                  accent=DeckTheme.ORANGE)
     sources = [ctx.t(key) for key in ("source_sales", "source_ads", "source_returns", "source_terms",
-                                      "source_competitors", "source_catalogue", "source_estimates")]
+                                      "source_competitors", "source_estimates")]
     deck.callout(slide, DeckTheme.MARGIN + _HALF_W + 0.3, 1.6, _HALF_W, 5.2,
                  ctx.t("sources_heading"), sources, accent=DeckTheme.STEEL_BLUE)
 
 
-_SLIDES = (_cover, _kpis, _trend, _asins, _catalogue, _search_terms, _competitors, _notes, _insights)
+_SLIDES = (_cover, _kpis, _trend, _asins, _search_terms, _competitors, _notes, _insights)
 
 
 def build_quarterly_deck(data: "QuarterData", insights: list["Insight"]) -> bytes:
@@ -833,7 +726,7 @@ def build_quarterly_deck(data: "QuarterData", insights: list["Insight"]) -> byte
     if data.scope.presentation_mode:
         data = presentation_figures(data)
         insights = []
-        slides = (_cover, _kpis, _trend, _catalogue)
+        slides = (_cover, _kpis, _trend)
     scope = data.scope
     periods = report_periods(scope)
     ctx = _Context(
@@ -851,7 +744,7 @@ def build_quarterly_deck(data: "QuarterData", insights: list["Insight"]) -> byte
     dates = f"{_day(start)} – {_day(min(end, date.today()))}"
     sources = {
         _trend: "Amazon Seller / Vendor Central", _asins: "Amazon Seller / Vendor Central",
-        _catalogue: f"Catalog · {_day(data.catalogue.get('as_of'))}", _search_terms: "Amazon Brand Analytics",
+        _search_terms: "Amazon Brand Analytics",
         _competitors: "Amazon Catalog & Pricing",
     }
     for render in slides:

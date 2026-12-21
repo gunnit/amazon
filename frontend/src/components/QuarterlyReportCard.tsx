@@ -227,8 +227,8 @@ export function QuarterlyReportCard({ initialAccountIds = [] }: { initialAccount
         </fieldset>
         <CardDescription aria-live="polite" className="pt-1">
           {standard && (it
-            ? 'Seleziona un periodo o un trimestre per analizzare vendite, pubblicità, prodotti e catalogo.'
-            : 'Choose a date range or quarter to review sales, advertising, products and catalogue performance.')}
+            ? 'Seleziona un periodo o un trimestre per analizzare vendite, pubblicità e ricavi per prodotto.'
+            : 'Choose a date range or quarter to review sales, advertising and revenue by product.')}
           {monthly && (it
             ? 'Confronta vendite, spesa pubblicitaria e ROAS con il mese precedente. Include le campagne e i prodotti migliori.'
             : 'Compare sales, ad spend and ROAS with the previous month, including top campaigns and products.')}

@@ -100,6 +100,7 @@ from app.services.catalog_monitor.changes import (
     build_listings_feed,
     can_approve,
     can_reject,
+    feed_item_skip_reason,
     is_file_only,
     passed_validation,
     restore_patches,
@@ -942,7 +943,7 @@ def mark_uploaded_skip_reason(row: Any) -> Optional[str]:
         return f"status_{row.status}"
     if not is_file_only(row):
         return "not_file_only"
-    return "not_in_file" if parent_sku_missing(row) else None
+    return "not_in_file" if parent_sku_missing(row) or feed_item_skip_reason(row) else None
 
 
 def mark_uploaded(rows: list[Any], user_id: Any, now: datetime) -> None:

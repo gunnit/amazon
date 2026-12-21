@@ -87,6 +87,7 @@ import { PerformanceSummary } from '@/components/analytics/PerformanceSummary'
 import { HistoryCoverage } from '@/components/analytics/HistoryCoverage'
 import { knownReturnDetail, returnDetails } from '@/lib/returnDetails'
 import { ReturnsCoverageNote } from '@/components/analytics/ReturnsCoverageNote'
+import { AmazonProductLinks } from '@/components/analytics/AmazonProductLinks'
 import { VendorReportPanel } from '@/components/analytics/VendorReportPanel'
 import type {
   AdsConnectionState,
@@ -113,7 +114,8 @@ const VENDOR_COLOR = CHART_SERIES[2]
 type SalesRow = SalesAggregated & { origin: 'seller' | 'vendor' }
 
 // Map old ?tab= deep-links and origin pages onto the merged tab set.
-const vendorAnalyticsEnabled = import.meta.env.VITE_VENDOR_ANALYTICS === 'true'
+// Keep experimental Vendor reports available for local validation only.
+const vendorAnalyticsEnabled = import.meta.env.DEV && import.meta.env.VITE_VENDOR_ANALYTICS === 'true'
 
 const TAB_ALIASES: Record<string, PerformanceTab> = {
   overview: 'overview',
@@ -275,7 +277,8 @@ function AdsVsOrganicKpiCard({
   partial?: boolean
 }) {
   const { t } = useTranslation()
-  const trend = metric?.trend || 'stable'
+  if (metric?.value == null || metric.is_available === false) return null
+  const trend = metric.trend || 'stable'
   const Icon = trend === 'up' ? ArrowUpRight : trend === 'down' ? ArrowDownRight : Minus
   const iconClass =
     trend === 'up'
@@ -287,11 +290,11 @@ function AdsVsOrganicKpiCard({
   return (
     <div className="rounded-lg border p-4">
       <p className="text-sm text-muted-foreground">{label}</p>
-      <p className="mt-2 text-2xl font-bold">{metric?.value != null && metric.is_available !== false ? formatter(metric.value) : t('comparison.valueNotAvailable')}</p>
-      {partial && metric?.value != null && metric.is_available !== false && (
+      <p className="mt-2 text-2xl font-bold">{formatter(metric.value)}</p>
+      {partial && (
         <p className="mt-2 text-xs text-muted-foreground">{t('analytics.reportedDatesOnly')}</p>
       )}
-      {comparisonLabel && metric?.value != null && metric.is_available !== false && metric.change_percent != null && (
+      {comparisonLabel && metric.change_percent != null && (
         <div className="mt-3 flex items-center gap-2 text-xs text-muted-foreground">
           <Icon className={`h-3.5 w-3.5 ${iconClass}`} />
           <span>
@@ -498,19 +501,19 @@ function PanoramicaTab({
   })
 
   const salesSplit = useSalesSplit({ active, dateRange, accountIds })
+  // Vendor Orders timestamps describe replenishment by Amazon. Only Seller
+  // orders in this feed carry a customer purchase time.
   const { data: ordersByHour, isLoading: hourlyLoading, isError: hourlyError, refetch: retryHourly } = useQuery<HourlyOrdersData[]>({
-    queryKey: ['orders-by-hour', dateRange, accountIds],
+    queryKey: ['orders-by-hour', dateRange, sellerAccountIds],
     queryFn: () => analyticsApi.getOrdersByHour({
       start_date: dateRange.start,
       end_date: dateRange.end,
-      account_ids: accountIds.length > 0 ? accountIds : undefined,
+      account_ids: sellerAccountIds,
     }),
-    enabled: active,
+    enabled: active && hasSeller,
   })
   const hourlyCoverage = ordersByHour?.[0]?.coverage
-  const hasHourlySeller = hasSeller && ordersByHour?.some(row => row.orders != null)
-  const hasHourlyVendor = hasVendor && ordersByHour?.some(row => row.vendor_purchase_orders != null)
-  const hourlyAvailable = hourlyCoverage !== 'none' && (hasHourlySeller || hasHourlyVendor)
+  const hourlyAvailable = hourlyCoverage !== 'none' && ordersByHour?.some(row => row.orders != null)
   const timezone = ordersByHour?.[0]?.timezone
 
   const { data: kpis, isLoading: kpisLoading, isError: kpisError, refetch: retryKpis } = useQuery({
@@ -1089,7 +1092,7 @@ function PanoramicaTab({
         </CardContent>
       </Card>
 
-      <Card>
+      {hasSeller && <Card>
         <CardHeader>
           <CardTitle>{t('analytics.ordersByHour')}</CardTitle>
           <CardDescription>
@@ -1102,9 +1105,7 @@ function PanoramicaTab({
             : hourlyAvailable ? (
             <div className="space-y-2">
               {hourlyCoverage !== 'full' && <p className="text-sm text-muted-foreground">{t('analytics.hourly.partial')}</p>}
-              {isMixed && !hasHourlySeller && <p className="text-sm text-muted-foreground">{t('analytics.hourly.sellerUnavailable')}</p>}
-              {isMixed && !hasHourlyVendor && <p className="text-sm text-muted-foreground">{t('analytics.hourly.vendorUnavailable')}</p>}
-              {hasHourlyVendor && <p className="text-sm text-muted-foreground">{t('analytics.hourly.vendorNote')}</p>}
+              {isMixed && <p className="text-sm text-muted-foreground">{t('analytics.hourly.vendorUnavailable')}</p>}
               <div className="h-[300px]">
               <ResponsiveContainer width="100%" height="100%">
                 <BarChart data={ordersByHour}>
@@ -1116,8 +1117,7 @@ function PanoramicaTab({
                     formatter={(value: number, name: string) => [formatNumber(value), name]}
                   />
                   <Legend />
-                  {hasHourlySeller && <Bar name={t('analytics.hourly.seller')} dataKey="orders" fill={BAR_V_FILL} radius={[4, 4, 0, 0]} maxBarSize={32} />}
-                  {hasHourlyVendor && <Bar name={t('analytics.hourly.vendor')} dataKey="vendor_purchase_orders" fill={VENDOR_COLOR} radius={[4, 4, 0, 0]} maxBarSize={32} />}
+                  <Bar name={t('analytics.hourly.seller')} dataKey="orders" fill={BAR_V_FILL} radius={[4, 4, 0, 0]} maxBarSize={32} />
                 </BarChart>
               </ResponsiveContainer>
               </div>
@@ -1128,16 +1128,14 @@ function PanoramicaTab({
                     <thead className="sticky top-0 bg-muted">
                       <tr>
                         <th scope="col" className="px-3 py-2 text-left">{t('analytics.hourly.hour')}</th>
-                        {hasHourlySeller && <th scope="col" className="px-3 py-2">{t('analytics.hourly.seller')}</th>}
-                        {hasHourlyVendor && <th scope="col" className="px-3 py-2">{t('analytics.hourly.vendor')}</th>}
+                        <th scope="col" className="px-3 py-2">{t('analytics.hourly.seller')}</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y">
                       {ordersByHour?.map(row => (
                         <tr key={row.hour}>
                           <th scope="row" className="px-3 py-1.5 text-left font-normal">{String(row.hour).padStart(2, '0')}:00</th>
-                          {hasHourlySeller && <td className="px-3 py-1.5">{row.orders == null ? unavailable : formatNumber(row.orders)}</td>}
-                          {hasHourlyVendor && <td className="px-3 py-1.5">{row.vendor_purchase_orders == null ? unavailable : formatNumber(row.vendor_purchase_orders)}</td>}
+                          <td className="px-3 py-1.5">{row.orders == null ? unavailable : formatNumber(row.orders)}</td>
                         </tr>
                       ))}
                     </tbody>
@@ -1145,9 +1143,9 @@ function PanoramicaTab({
                 </div>
               </details>
             </div>
-          ) : <p className="text-sm text-muted-foreground">{t(vendorOnly ? 'analytics.hourly.vendorUnavailable' : 'analytics.ordersByHourEmpty')}</p>}
+          ) : <p className="text-sm text-muted-foreground">{t('analytics.ordersByHourEmpty')}</p>}
         </CardContent>
-      </Card>
+      </Card>}
 
       {kpisError ? <QueryError message={t('dashboard.kpiLoadError')} retry={retryKpis} />
         : kpisLoading ? <p role="status">{t('common.loading')}</p>
@@ -1534,7 +1532,7 @@ function ResiTab({ active, dateRange, accountIds }: TabProps) {
   const returnTrendAxisMax = getChartAxisMax(
     returnTrendChartData.map((point) => point.returned_units || 0)
   )
-  const showReturnTitle = returnsAnalytics?.top_asins_by_returns?.some(item => item.title)
+  const showReturnTitle = returnsAnalytics?.top_asins_by_returns?.some(item => item.title || item.marketplace_countries?.length)
   const highestReturnRateAsin = returnsAnalytics?.top_asins_by_return_rate?.[0]
 
   if (returnsError) return <QueryError message={t('reports.returnsError')} retry={retryReturns} />
@@ -1755,7 +1753,7 @@ function ResiTab({ active, dateRange, accountIds }: TabProps) {
                         )}
                       </td>
                       {showReturnTitle && <td className="min-w-40 max-w-sm break-words px-2 py-3 align-top">
-                        {item.title || '—'}
+                        <AmazonProductLinks asin={item.asin} countries={item.marketplace_countries ?? []} title={item.title} />
                       </td>}
                       <td className="px-2 py-3 text-right align-top">
                         {formatNumber(item.quantity_returned)}
@@ -1842,13 +1840,8 @@ function AdsVsOrganicTab({
   const ads = adsVsOrganicData?.ads_coverage
   const hasRetailReports = retail === 'full' || retail === 'partial'
   const hasAdsReports = ads === 'full' || ads === 'partial'
-  const { full: fullCoverage, excess, split: hasAdsSplit, separate } = salesComparison(adsVsOrganicData)
-  // Partial reports already show the three derived metrics in the card
-  // for matching dates. The independent source totals below cannot replace them.
-  const matchedDays = !fullCoverage && (adsVsOrganicData?.comparable_days ?? 0) > 0 &&
-    !!adsVsOrganicData?.comparable_summary && !!currency && adsVsOrganicData.granularity !== 'mixed' &&
-    (adsVsOrganicData.currencies?.length ?? 0) <= 1
-  const hasAdsShare = hasAdsSplit && (adsVsOrganicData?.summary.total_sales.value ?? 0) > 0
+  const { full: fullCoverage, excess, split, separate } = salesComparison(adsVsOrganicData)
+  const hasAdsSplit = !!split
   const periodLabel = t('analytics.vsPreviousPeriod')
   const adsComparisonLabel = ads === 'full' && adsVsOrganicData?.previous_ads_coverage === 'full' ? periodLabel : undefined
   const retailComparisonLabel = retail === 'full' && adsVsOrganicData?.previous_retail_coverage === 'full' ? periodLabel : undefined
@@ -1866,12 +1859,13 @@ function AdsVsOrganicTab({
 
   const adsEffectiveGroupBy = adsVsOrganicData?.group_by ?? analyticsGroupBy
   const adsChartData = hasAdsSplit || separate ? (adsVsOrganicData?.time_series || []).flatMap(point => {
-    if (point.total_sales == null || point.ad_sales == null || (!separate && point.organic_sales == null)) return []
+    if (point.total_sales == null || point.ad_sales == null) return []
     return [{
       ...point,
       total_sales: point.total_sales,
+      organic_sales: separate ? null : Math.round((point.total_sales - point.ad_sales) * 100) / 100,
       displayDate: formatTimeBucketLabel(point.date, adsEffectiveGroupBy, language),
-      chartTotal: separate ? point.ad_sales : point.ad_sales + (point.organic_sales ?? 0),
+      chartTotal: separate ? point.ad_sales : point.total_sales,
     }]
   }) : []
   const adsChartAxisMax = getChartAxisMax(
@@ -1922,7 +1916,7 @@ function AdsVsOrganicTab({
         <Alert>
           <AlertDescription>
             <p>{t(adsVsOrganicData.granularity === 'mixed' ? 'analytics.commonDays.mixed'
-              : adsVsOrganicData.comparable_summary && !fullCoverage ? 'analytics.commonDays.partial'
+              : adsVsOrganicData.comparable_summary && (adsVsOrganicData.comparable_days ?? 0) > 0 ? 'analytics.commonDays.partial'
               : fullCoverage ? 'analytics.splitIncomparable' : 'analytics.splitRequiresReports')}</p>
             {retail !== 'full' && (
               <p>
@@ -1963,22 +1957,22 @@ function AdsVsOrganicTab({
           comparisonLabel={adsComparisonLabel}
           partial={ads === 'partial'}
         />
-        {!excess && !matchedDays && <>
+        {split && <>
           <AdsVsOrganicKpiCard
             label={t('analytics.organicSales')}
-            metric={hasAdsSplit ? adsVsOrganicData?.summary.organic_sales : undefined}
+            metric={split.organic}
             formatter={formatSalesAmount}
             comparisonLabel={splitComparisonLabel}
           />
           <AdsVsOrganicKpiCard
             label={t('analytics.shareFromAds')}
-            metric={hasAdsShare ? adsVsOrganicData?.summary.ad_share_pct : undefined}
+            metric={split.adShare}
             formatter={formatPercentValue}
             comparisonLabel={shareComparisonLabel}
           />
           <AdsVsOrganicKpiCard
             label={t('analytics.shareOrganic')}
-            metric={hasAdsShare ? adsVsOrganicData?.summary.organic_share_pct : undefined}
+            metric={split.organicShare}
             formatter={formatPercentValue}
             comparisonLabel={shareComparisonLabel}
           />

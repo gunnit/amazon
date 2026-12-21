@@ -1,7 +1,7 @@
 import { useTranslation } from '@/i18n'
 import { Badge } from '@/components/ui/badge'
 import { isUsablePrice } from '@/lib/market-research'
-import { MarketMetric } from './ProductMetrics'
+import { hasMarketEstimates, MarketEstimates, MarketMetric } from './ProductMetrics'
 import type { ProductSnapshot, CompetitorSnapshot } from '@/types'
 
 interface CompetitorTableProps {
@@ -36,7 +36,7 @@ function cellClass(result: CompareResult): string {
 }
 
 export default function CompetitorTable({ product, competitors }: CompetitorTableProps) {
-  const { t } = useTranslation()
+  const { t, language } = useTranslation()
 
   const rows = [
     { label: 'yourProduct', data: product, isSource: true },
@@ -55,6 +55,7 @@ export default function CompetitorTable({ product, competitors }: CompetitorTabl
     if (data.price == null || data.price_unreliable) return null
     return isUsablePrice(data.price, pricedRows) ? data.price : null
   }
+  const showEstimates = pricedRows.some(hasMarketEstimates)
   const productPrice = usablePriceOf(product)
 
   return (
@@ -68,6 +69,7 @@ export default function CompetitorTable({ product, competitors }: CompetitorTabl
             <th className="text-right py-2 px-3 font-medium">{t('marketResearch.bsr')}</th>
             <th className="text-right py-2 px-3 font-medium">{t('marketResearch.reviews')}</th>
             <th className="text-right py-2 px-3 font-medium">{t('marketResearch.rating')}</th>
+            {showEstimates && <th className="p-3 text-right font-medium">{language === 'it' ? 'Stime Helium 10' : 'Helium 10 estimates'}</th>}
           </tr>
         </thead>
         <tbody>
@@ -102,6 +104,7 @@ export default function CompetitorTable({ product, competitors }: CompetitorTabl
               <td className={`py-2 px-3 text-right ${isSource ? '' : cellClass(compare(product.rating, data.rating))}`}>
                 <MarketMetric product={data} field="rating" />
               </td>
+              {showEstimates && <td className="p-3 text-right"><MarketEstimates product={data} /></td>}
             </tr>
           ))}
         </tbody>

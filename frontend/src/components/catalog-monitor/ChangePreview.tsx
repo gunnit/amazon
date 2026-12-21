@@ -7,6 +7,7 @@ import type { TabProps } from '@/components/catalog/types'
 import {
   REQUEST_STATUS_CLASS,
   fieldLabel,
+  hasFeedIdentifiers,
   isError,
   isManualUpload,
   manualImageRemoval,
@@ -41,7 +42,9 @@ const FLAG_ERROR = 'border-red-300 bg-red-50 text-red-800 dark:border-red-800 da
 /** What the operator must know before acting: file only, manual steps, missing validation. */
 export function RequestFlags({ request, t }: { request: ChangeRequest; t: T }) {
   const flags: Array<{ key: string; text: string; className: string }> = []
-  if (request.file_only && request.status !== 'file_only') {
+  if (request.file_only && !hasFeedIdentifiers(request) && !parentSkuMissing(request)) {
+    flags.push({ key: 'missing', text: t('cm.skip.not_in_file'), className: FLAG_ERROR })
+  } else if (request.file_only && request.status !== 'file_only') {
     flags.push({ key: 'file', text: t('cm.badge.fileOnly'), className: FLAG_WARN })
   }
   if (parentSkuMissing(request)) {
@@ -133,8 +136,10 @@ export function ChangePreview({ request, t }: { request: ChangeRequest; t: T }) 
           <AlertDescription>{t('cm.badge.parentSkuMissing')}</AlertDescription>
         </Alert>
       )}
-      {request.file_only && (
-        <p className="rounded-md bg-muted px-3 py-2 text-sm">{t('cm.preview.fileOnlyHint')}</p>
+      {request.file_only && !parentSkuMissing(request) && !isManualUpload(request) && (
+        <p className="rounded-md bg-muted px-3 py-2 text-sm">
+          {t(hasFeedIdentifiers(request) ? 'cm.preview.fileOnlyHint' : 'cm.skip.not_in_file')}
+        </p>
       )}
       {removal.length > 0 && (
         <Alert variant="warning">

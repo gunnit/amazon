@@ -242,3 +242,59 @@ def test_download_error_does_not_leak_signed_url(status):
         client._download_report_location(URL + "1?X-Amz-Signature=private")
     assert "private" not in str(exc.value)
     client.close()
+
+
+@pytest.mark.parametrize("kind", ["sp_search_terms", "sb_search_terms"])
+def test_on_demand_terms_are_campaign_scoped_and_merge_daily_rows(kind, monkeypatch):
+    from types import SimpleNamespace
+    from app.services import campaign_search_terms as terms
+
+    source = Source("vendor")
+    source.kind = kind
+    source.overrides = {"searchTerm.value": "pasta senza glutine"}
+    monkeypatch.setattr(terms, "AdvertisingAPIClient", lambda **kw: source.client())
+    monkeypatch.setattr(terms, "resolve_advertising_credentials", lambda *args: {"profile_id": PROFILE})
+    monkeypatch.setattr(terms, "_pending", {})
+    org = SimpleNamespace(id="org")
+    account = SimpleNamespace(id="account", advertising_profile_id=PROFILE, marketplace_country="IT", account_type="vendor")
+    args = (account, org, "103", kind, *PERIOD)
+    assert terms._request(*args, False).status == "expired"
+    assert not source.wire
+    assert terms._request(*args, True).status == "pending"
+    assert len(source.wire) == 1
+    query = source.wire[0]["query"]
+    assert "searchTerm.value" in query["fields"]
+    assert query["filter"]["and"]["filters"][-1]["on"]["values"] == ["103"]
+    source.status = "PROCESSING"
+    assert terms._request(*args, False).status == "pending"
+    assert terms._request(account, org, "999", kind, *PERIOD, False).status == "expired"
+    assert terms._request(account, SimpleNamespace(id="other"), "103", kind, *PERIOD, False).status == "expired"
+    assert terms._request(account, org, "103", kind, PERIOD[0], PERIOD[0], False).status == "expired"
+    source.status = "COMPLETED"
+    report = terms._request(*args, False)
+    assert report.status == "ready" and report.currency == "EUR"
+    assert report.total == len(report.items) == 1
+    row = report.items[0]
+    assert row.term == "pasta senza glutine" and row.clicks == 36 and row.orders == 10
+    assert str(row.spend) == "27.34" and str(row.sales) == "156.30"
+    assert len(source.wire) == 1
+    assert terms._request(*args, False).status == "expired"
+    assert kind not in REPORTS
+
+
+@pytest.mark.parametrize("bad", [
+    {"campaign.id": "another"}, {"campaign.country": "DE"}, {"advertiserAccount.id": "another"},
+    {"metric.clicks": None}, {"metric.sales": "NaN"}, {"date.value": "2026-10-02"},
+])
+def test_campaign_search_term_report_rejects_mis_scoped_or_incomplete_results(bad):
+    from app.services.campaign_search_terms import TermReport
+
+    source = Source()
+    source.kind = "sp_search_terms"
+    client = source.client()
+    report = TermReport(client, "seller", "103")
+    identifier = report.submit(PROFILE, source.kind, *PERIOD)
+    source.overrides = {"searchTerm.value": "term", **bad}
+    with pytest.raises(AmazonAPIError):
+        report.download_if_ready(PROFILE, identifier)
+    client.close()

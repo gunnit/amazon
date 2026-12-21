@@ -4,7 +4,7 @@ import { ArrowUpDown, ArrowUp, ArrowDown } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { useTranslation } from '@/i18n'
 import { formatBsr, usablePrices } from '@/lib/market-research'
-import { MarketMetric } from './ProductMetrics'
+import { hasMarketEstimates, MarketEstimates, MarketMetric } from './ProductMetrics'
 import type { MarketSearchResult } from '@/types'
 
 interface MarketSearchResultsTableProps {
@@ -23,10 +23,11 @@ export default function MarketSearchResultsTable({
   onSelectReference,
   onProductClick,
 }: MarketSearchResultsTableProps) {
-  const { t } = useTranslation()
+  const { t, language } = useTranslation()
   const [sortField, setSortField] = useState<SortField | null>(null)
   const [sortDir, setSortDir] = useState<SortDir>('asc')
 
+  const showEstimates = results.some(hasMarketEstimates)
   const prices = usablePrices(results)
   const bsrs = comparableRanks(results).map((r) => r.bsr!)
   const avgPrice = prices.length > 0 ? prices.reduce((a, b) => a + b, 0) / prices.length : null
@@ -150,6 +151,7 @@ export default function MarketSearchResultsTable({
             </th>
             <th className="text-right p-3 font-medium">{t('marketResearch.reviews')}</th>
             <th className="text-right p-3 font-medium">{t('marketResearch.rating')}</th>
+            {showEstimates && <th className="p-3 text-right font-medium">{language === 'it' ? 'Stime Helium 10' : 'Helium 10 estimates'}</th>}
           </tr>
         </thead>
         <tbody>
@@ -213,6 +215,7 @@ export default function MarketSearchResultsTable({
                 <td className="p-3 text-right font-mono text-xs">
                   <MarketMetric product={result} field="rating" />
                 </td>
+                {showEstimates && <td className="p-3 text-right"><MarketEstimates product={result} /></td>}
               </tr>
             )
           })}

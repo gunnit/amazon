@@ -4,6 +4,7 @@ import { useQuery } from '@tanstack/react-query'
 import { ArrowLeft, Loader2 } from 'lucide-react'
 import { isAxiosError } from 'axios'
 import { campaignAlias } from '@/components/CampaignLink'
+import { CampaignSearchTerms } from '@/components/analytics/CampaignSearchTerms'
 import { CampaignPrivacyToggle } from '@/components/CampaignPrivacyToggle'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
@@ -243,6 +244,7 @@ export default function CampaignDetails() {
             <TabsList className="h-auto max-w-full flex-wrap">
               <TabsTrigger value="products">{t('campaign.products')}</TabsTrigger>
               <TabsTrigger value="keywords">{t('campaign.keywords')}</TabsTrigger>
+              {(sp || sb) && <TabsTrigger value="search-terms">{t('analytics.searchTermsTab')}</TabsTrigger>}
               <TabsTrigger value="daily">{t('campaign.daily')}</TabsTrigger>
             </TabsList>
             <p className="text-xs text-muted-foreground">
@@ -287,6 +289,9 @@ export default function CampaignDetails() {
                 />
               </Card>
             </TabsContent>
+            {(sp || sb) && <TabsContent value="search-terms">
+              <CampaignSearchTerms detail={data} masked={masked} days={periodDays} />
+            </TabsContent>}
             <TabsContent value="daily">
               <Card>
                 <DetailTable

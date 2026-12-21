@@ -2,7 +2,7 @@
 
 ``rule_insights`` is deterministic and names the products and competitors
 behind each finding. In order of importance: revenue against the previous
-quarter, red listings, open catalogue anomalies, the ASINs with the largest
+quarter, the ASINs with the largest
 decline, the TACOS trend, competitors cutting price or gaining rank, the search
 term where our click share is lowest, the return rate, revenue against the same
 quarter last year. At most ``MAX_INSIGHTS``, the number of cards on the deck's
@@ -33,7 +33,6 @@ from app.services.quarterly_report.data import (
     relative_change,
 )
 from app.services.quarterly_report.deck import (
-    COPY,
     MAX_INSIGHTS,
     format_change,
     format_value,
@@ -53,7 +52,6 @@ AI_TIMEOUT_S = 10.0
 REVENUE_CHANGE_PCT = 5.0  # revenue change worth an insight, either way (inclusive)
 TACOS_CHANGE_PP = 2.0
 RETURN_RATE_CHANGE_PP = 1.0
-RED_SHARE = 0.10  # share of red listings worth an insight
 DECLINE_SHARE = 0.03  # named decliners must lose this share of last quarter's revenue
 COMPETITOR_PRICE_DROP_PCT = 10.0
 COMPETITOR_BSR_GAIN_PCT = 30.0  # BSR at least this much lower than at quarter start
@@ -154,28 +152,6 @@ def _revenue(rules: _Rules, period: str) -> Optional[Insight]:
     ) if part)
     return rules.insight(f"ins_rev_{direction}_{suffix}_title", body,
                          rules.ads_action(f"ins_rev_{direction}_action"))
-
-
-def _red_share(rules: _Rules) -> Optional[Insight]:
-    catalogue = rules.data.catalogue or {}
-    total = catalogue.get("total") or 0
-    red = (catalogue.get("states") or {}).get("red", 0)
-    if not total or red / total < RED_SHARE:
-        return None
-    body = rules.t("ins_red_body", red=red, total=total, share=rules.fmt.share(red / total * 100))
-    return rules.insight("ins_red_title", body, "ins_red_action")
-
-
-def _anomalies(rules: _Rules) -> Optional[Insight]:
-    anomalies = (rules.data.catalogue or {}).get("open_anomalies") or {}
-    if not anomalies:
-        return None
-    kinds = ", ".join(
-        f"{rules.t(f'anomaly_{kind}') if f'anomaly_{kind}' in COPY['it'] else kind} {count}"
-        for kind, count in sorted(anomalies.items(), key=lambda item: -item[1])
-    )
-    body = rules.t("ins_anomalies_body", count=sum(anomalies.values()), kinds=kinds)
-    return rules.insight("ins_anomalies_title", body, "ins_anomalies_action")
 
 
 def _decliners(rules: _Rules) -> Optional[Insight]:
@@ -284,19 +260,17 @@ def spend_efficiency(data: QuarterData) -> Optional[Insight]:
 def rule_insights(data: QuarterData) -> list[Insight]:
     rules = _Rules(data)
     revenue = _revenue(rules, "previous")
-    red, anomalies = _red_share(rules), _anomalies(rules)
     tacos, competitors, term = _tacos(rules), _competitors(rules), _search_term(rules)
     if data.scope.start_date:
-        # Only three actions fit. Prefer a measured commercial opportunity
-        # over a second listing issue or another comparison of the same sales.
+        # Prefer measured commercial opportunities over repeat sales comparisons.
         by_importance = (
-            revenue, red or anomalies, term, tacos, competitors,
+            revenue, term, tacos, competitors,
             spend_efficiency(data) if not tacos else None,
-            _decliners(rules), _returns(rules), anomalies if red else None, _revenue(rules, "last_year"),
+            _decliners(rules), _returns(rules), _revenue(rules, "last_year"),
         )
     else:
         by_importance = (
-            revenue, red, anomalies, _decliners(rules), tacos, competitors, term,
+            revenue, _decliners(rules), tacos, competitors, term,
             _returns(rules), _revenue(rules, "last_year"),
         )
     insights = [insight for insight in by_importance if insight is not None][:MAX_INSIGHTS]
@@ -328,7 +302,6 @@ def _prompt(data: QuarterData, rules: list[Insight]) -> str:
         "monthly": data.monthly,
         "top_asins": data.top_asins,
         "bottom_asins": data.bottom_asins,
-        "catalogue": data.catalogue,
         "search_terms": data.search_terms,
         "competitors": data.competitors,
         "data_gaps": data.data_gaps,

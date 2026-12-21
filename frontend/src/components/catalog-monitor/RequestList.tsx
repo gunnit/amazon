@@ -31,7 +31,7 @@ function AmazonCell({ request, t }: { request: ChangeRequest; t: T }) {
   const errors = issues.filter(isError).length
   const warnings = issues.length - errors
   if (issues.length === 0) {
-    if (Array.isArray(request.validation_issues)) {
+    if (!request.file_only && request.status !== 'failed' && Array.isArray(request.validation_issues)) {
       return <span className="text-xs text-green-700 dark:text-green-400">{t('cm.requests.amazonOk')}</span>
     }
     return <span className="text-xs text-muted-foreground">—</span>

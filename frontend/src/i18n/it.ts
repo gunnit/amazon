@@ -116,7 +116,7 @@ const it: Record<string, string> = {
   'quarterlyReport.asinsPlaceholder': 'Un ASIN per riga, oppure separati da virgola',
   'quarterlyReport.asinsHint': '{n} di {max} ASIN',
   'quarterlyReport.presentationMode': 'Modalità presentazione',
-  'quarterlyReport.presentationHint': 'Esporta solo KPI aggregati, andamento e totali del catalogo. Gli identificativi di account e prodotti sono esclusi.',
+  'quarterlyReport.presentationHint': 'Esporta solo KPI aggregati, copertura dei dati e andamento. Gli identificativi di account e prodotti sono esclusi.',
   'quarterlyReport.generate': 'Genera report trimestrale',
   'quarterlyReport.generating': 'Generazione in corso...',
   'quarterlyReport.ready': 'Report trimestrale pronto',

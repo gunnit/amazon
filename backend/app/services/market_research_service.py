@@ -2,6 +2,7 @@
 import asyncio
 import logging
 import math
+import re
 import time
 from datetime import datetime
 from typing import Any, Callable, List, Optional
@@ -56,8 +57,7 @@ except ImportError:  # pragma: no cover - keeps pure unit tests independent of S
 from app.core.amazon.catalog_metrics import catalog_fields
 from app.core import helium10
 from app.models.market_research import MarketResearchReport
-from app.models.amazon_account import AccountType, AmazonAccount
-from app.models.product import Product
+from app.models.amazon_account import AmazonAccount
 from app.schemas.market_research import MarketResearchCreate
 
 logger = logging.getLogger(__name__)
@@ -150,45 +150,6 @@ def _backfill_missing_prices(client, snapshots: List[dict]) -> None:
         price = price_map.get(str(snapshot.get("asin", "")).upper())
         if price is not None:
             snapshot["price"] = float(price)
-
-
-async def _backfill_missing_prices_from_catalog(
-    db: AsyncSession,
-    account_id: UUID,
-    snapshots: List[dict],
-) -> None:
-    """Fill missing prices from the account's saved catalog when available."""
-    missing = [
-        str(s["asin"]).upper()
-        for s in snapshots
-        if s.get("asin") and _snapshot_price(s) is None
-    ]
-    if not missing:
-        return
-
-    result = await db.execute(
-        select(Product.asin, Product.current_price)
-        .join(AmazonAccount, AmazonAccount.id == Product.account_id)
-        .where(
-            AmazonAccount.account_type == AccountType.SELLER,
-            Product.is_active.is_(True),
-            Product.account_id == account_id,
-            Product.asin.in_(list(dict.fromkeys(missing))),
-            Product.current_price.is_not(None),
-        )
-    )
-    price_map: dict[str, float] = {}
-    for asin, current_price in result.all():
-        price = _snapshot_price({"price": current_price})
-        if price is not None and price > 0:
-            price_map[str(asin).upper()] = price
-
-    for snapshot in snapshots:
-        if _snapshot_price(snapshot) is not None:
-            continue
-        price = price_map.get(str(snapshot.get("asin", "")).upper())
-        if price is not None:
-            snapshot["price"] = price
 
 
 def _metric_value(field: str, value: Any) -> Optional[float | int]:
@@ -339,12 +300,14 @@ class MarketResearchService:
         return result.scalar_one_or_none()
 
     async def list_reports(
-        self, org_id: UUID, limit: int = 20, offset: int = 0,
+        self, org_id: UUID, limit: int = 20, offset: int = 0, account_id: Optional[UUID] = None,
     ) -> List[MarketResearchReport]:
-        """List reports for an organization."""
+        """Filter before pagination so older account reports remain discoverable."""
+        query = select(MarketResearchReport).where(MarketResearchReport.organization_id == org_id)
+        if account_id is not None:
+            query = query.where(MarketResearchReport.account_id == account_id)
         result = await self.db.execute(
-            select(MarketResearchReport)
-            .where(MarketResearchReport.organization_id == org_id)
+            query
             .order_by(MarketResearchReport.created_at.desc())
             .offset(offset)
             .limit(limit)
@@ -705,7 +668,7 @@ def process_report_background(
                         if source_title:
                             report.title = f"Market Search: {source_title[:80]}"
 
-                        if seeded_competitor_asins:
+                        if seeded_competitor_asins or market_search_results:
                             comp_asins = [
                                 asin for asin in seeded_competitor_asins
                                 if asin != reference_asin
@@ -715,18 +678,14 @@ def process_report_background(
                             await _set_progress("Discovering related products...", 25)
                             search_kw = source_title[:80] if source_title else search_query
                             raw = _safe_catalog_search(search_kw, max_results=15)
-                            comp_asins = [
-                                r["asin"] for r in raw
-                                if r["asin"] != reference_asin
-                            ][:10]
+                            comp_asins = [r["asin"] for r in related_catalog_rows(product_snapshot, raw)][:10]
                     else:
-                        if seeded_competitor_asins and selected_reference_asin:
+                        if (seeded_competitor_asins or market_search_results) and selected_reference_asin:
                             await _set_progress("Fetching reference product...", 20)
                             reference_asin = selected_reference_asin
                             product_snapshot = _fetch_product_data(
                                 client, reference_asin, organization_id=report.organization_id
                             )
-                            sample_size = len(seeded_competitor_asins) + 1
                             comp_asins = [
                                 asin for asin in seeded_competitor_asins
                                 if asin != reference_asin
@@ -753,7 +712,6 @@ def process_report_background(
                             product_snapshot = _fetch_product_data(
                                 client, reference_asin, organization_id=report.organization_id
                             )
-                            sample_size = len(raw)
                             comp_asins = [
                                 r["asin"] for r in raw
                                 if r["asin"] != reference_asin
@@ -762,11 +720,17 @@ def process_report_background(
                         report.product_snapshot = product_snapshot
                         report.source_asin = reference_asin
                         source_category = product_snapshot.get("category")
-                        report.title = (
-                            f"Market Search: {search_query[:60]} "
-                            f"({sample_size} products)"
-                        )
 
+                    # A broad keyword or brand search can span multiple
+                    # categories. Compare within the chosen reference's category.
+                    if market_search_results and source_category:
+                        expected = source_category.strip().casefold()
+                        conflicting = {
+                            (row.get("asin") or "").upper()
+                            for row in market_search_results
+                            if row.get("category") and row["category"].strip().casefold() != expected
+                        }
+                        comp_asins = [asin for asin in comp_asins if asin not in conflicting]
                     # Fetch competitor data. _fetch_product_data already
                     # captures per-ASIN errors via the ``fetch_errors`` field
                     # on the snapshot, so one bad ASIN doesn't sink the report.
@@ -779,6 +743,14 @@ def process_report_background(
                         )
                         comp_data.append(_fetch_product_data(client, asin, organization_id=report.organization_id))
                         time.sleep(0.5)
+                    if source_category:
+                        comp_data = [
+                            row for row in comp_data
+                            if not row.get("category")
+                            or row["category"].strip().casefold() == source_category.strip().casefold()
+                        ]
+                    if search_type != "asin":
+                        report.title = f"Market Search: {search_query[:60]} ({len(comp_data) + 1} products)"
                     report.competitor_data = comp_data
                     if discovery_errors and isinstance(report.product_snapshot, dict):
                         snapshot_copy = dict(report.product_snapshot)
@@ -816,6 +788,7 @@ def process_report_background(
                         source_asin=report.source_asin,
                         source_title=source_title,
                         source_brand=source_brand,
+                        source_category=source_category,
                         max_results=AUTO_DISCOVER_COUNT,
                     )
 
@@ -865,7 +838,8 @@ def process_report_background(
                 snapshots = [product_snapshot, *comp_data]
                 _backfill_missing_prices(client, snapshots)
                 _seed_market_search_snapshots(snapshots, market_search_results)
-                await _backfill_missing_prices_from_catalog(db, report.account_id, snapshots)
+                from app.services.market_search_evidence import fill_saved_market_rows
+                await fill_saved_market_rows(db, account, snapshots)
                 _flag_sentinel_prices(snapshots)
                 report.product_snapshot = product_snapshot
                 report.competitor_data = comp_data
@@ -936,12 +910,48 @@ def process_report_background(
         loop.close()
 
 
+def related_catalog_rows(source: dict, candidates: List[dict]) -> List[dict]:
+    """Prefer exact Amazon browse categories and never cross known category boundaries.
+
+    A keyword response can include ads, accessories or unrelated past searches.
+    Where Amazon omits a category, require shared terms outside the brand.
+    """
+    def terms(row: dict) -> set[str]:
+        def words(key):
+            return set(re.findall(r"[^\W\d_]{4,}", str(row.get(key) or "").casefold()))
+        return words("title") - words("brand") - {
+            "with", "from", "pack", "size", "pieces", "pezzi", "senza", "confezione",
+            "formato", "made", "italia", "italy", "nero", "bianco", "colore",
+        }
+
+    source_category = (source.get("category") or "").strip().casefold()
+    keywords = terms(source)
+    exact, inferred = [], []
+    seen = {(source.get("asin") or "").strip().upper()}
+    for row in candidates:
+        asin = (row.get("asin") or "").strip().upper()
+        if not asin or asin in seen:
+            continue
+        category = (row.get("category") or "").strip().casefold()
+        if source_category and category:
+            if source_category != category:
+                continue
+            exact.append(row)
+        elif keywords & terms(row):
+            inferred.append(row)
+        else:
+            continue
+        seen.add(asin)
+    return exact + inferred
+
+
 def _discover_competitors(
     client,
     source_asin: str,
     source_title: str,
     source_brand: Optional[str],
     max_results: int = 8,
+    source_category: Optional[str] = None,
 ) -> List[str]:
     """Auto-discover competitor ASINs via SP-API catalog search.
 
@@ -994,7 +1004,8 @@ def _discover_competitors(
         )
         return []
 
-    return [r["asin"] for r in results]
+    source = {"asin": source_asin, "category": source_category, "title": source_title, "brand": source_brand}
+    return [r["asin"] for r in related_catalog_rows(source, results)]
 
 
 def _retry_delay_from_headers(exc: Exception, default_delay: float = 2.0) -> float:

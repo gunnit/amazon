@@ -3,7 +3,7 @@ import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import type { ChangeBatchResponse } from '@/types'
 import type { TabProps } from '@/components/catalog/types'
-import { fieldLabel, parentSkuMissing, skipReasonLabel } from './changeLabels'
+import { fieldLabel, hasFeedIdentifiers, skipReasonLabel } from './changeLabels'
 
 interface Props {
   result: ChangeBatchResponse
@@ -16,7 +16,8 @@ interface Props {
 export function RestoreResult({ result, onOpenApprovals, onDismiss, t }: Props) {
   const created = result.requests.length
   const invalid = result.requests.filter((r) => r.status === 'invalid').length
-  const fileOnly = result.requests.filter((r) => r.file_only).length
+  const fileOnly = result.requests.filter((r) => r.file_only && hasFeedIdentifiers(r)).length
+  const excluded = result.requests.filter((r) => r.file_only && !hasFeedIdentifiers(r))
   const notices = [...result.not_restorable, ...result.skipped]
   return (
     <Alert variant={created > 0 ? 'default' : 'warning'}>
@@ -27,9 +28,11 @@ export function RestoreResult({ result, onOpenApprovals, onDismiss, t }: Props) 
         {created > 0 && <p>{t('cm.restore.createdHint')}</p>}
         {invalid > 0 && <p>{t('cm.restore.invalid', { count: invalid })}</p>}
         {fileOnly > 0 && <p>{t('cm.restore.fileOnly', { count: fileOnly })}</p>}
-        {result.requests.some(parentSkuMissing) && (
-          <p className="font-medium">{t('cm.badge.parentSkuMissing')}</p>
-        )}
+        {excluded.map(request => (
+          <p key={request.id} className="font-medium">
+            {request.asin ?? request.sku} · {t('cm.skip.not_in_file')}
+          </p>
+        ))}
         {notices.length > 0 && (
           <ul className="list-disc space-y-0.5 pl-5 text-xs">
             {notices.map((n) => (

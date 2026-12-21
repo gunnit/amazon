@@ -87,12 +87,16 @@ async def test_pending_restore_keeps_its_anomaly_linked(db, account):
 
 @pytest.mark.asyncio
 async def test_marked_upload_persists_as_submitted(db, account):
+    # A Vendor with a SKU but no API vendor code can prepare a manual feed.
+    account.account_type = AccountType.VENDOR
+    account.seller_id = None
     item = ChangeItem(
-        asin="B0TEST0002", sku=None, product_type="LUGGAGE", kind="bulk_update",
+        asin="B0TEST0002", sku="TEST-SKU-002", product_type="LUGGAGE", kind="bulk_update",
         patches=[{"op": "replace", "path": "/attributes/item_name", "value": []}],
     )
     service = ChangeRequestService(db)
-    [row] = await service.create(account, [item], None)  # no SKU: file only
+    [row] = await service.create(account, [item], None)
+    assert row.status == "file_only"
     await service.approve([row], None, True)
     [locked] = await api._requests_for_update(db, account.organization_id, [row.id])
     assert api.mark_uploaded_skip_reason(locked) is None

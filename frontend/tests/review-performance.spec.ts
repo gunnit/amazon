@@ -95,6 +95,45 @@ test('common days show their own paid share, organic estimate and spend ratios',
   expect(errors).toEqual([])
 })
 
+test('Vendor overview skips PO hours and both tabs derive shares on verified dates only', async ({ page }) => {
+  const missingSplit = { ...common, organic_sales: metric(null), ad_share_pct: metric(null), organic_share_pct: metric(null) }
+  const errors = await setup(page, true, {
+    granularity: 'monthly', group_by: 'month', ads_coverage: 'full', comparable_days: 16,
+    comparable_to: end, comparable_summary: missingSplit, summary: missingSplit,
+    time_series: [{ date: start, total_sales: 800, ad_sales: 200, organic_sales: null }],
+  })
+  const calls: string[] = []
+  page.on('request', request => { if (request.url().includes('/orders-by-hour')) calls.push(request.url()) })
+  await page.goto('/performance')
+  await expect(page.getByText('Vendite organiche stimate').locator('..')).toContainText(/600,00.*75,0%/)
+  await expect(page.getByText('Ordini per ora', { exact: true })).toHaveCount(0)
+  await expect(page.locator('div[style*="width: 25%"]')).toHaveCount(0)
+  expect(calls).toEqual([])
+  await page.getByRole('tab', { name: 'Ads vs Organico' }).click()
+  await expect(page.getByText('% Organico', { exact: true }).locator('..')).toContainText('75.0%')
+  await expect(page.getByText('% da Ads', { exact: true }).locator('..')).toContainText('25.0%')
+  await expect(page.getByText('Vendite organiche', { exact: true }).first().locator('..')).toContainText('600,00')
+  await expect(page.locator('.recharts-bar-rectangle')).toHaveCount(2)
+  expect(errors).toEqual([])
+})
+
+test('a measured zero Ads amount remains different from unknown attribution', async ({ page }) => {
+  const summary = { ...common, ad_sales: metric(0), organic_sales: metric(null),
+    ad_share_pct: metric(null), organic_share_pct: metric(null) }
+  await setup(page, false, { ads_coverage: 'full', comparable_days: 16, comparable_summary: summary, summary })
+  await page.goto('/performance?tab=ads-vs-organic')
+  await expect(page.getByText('% Organico', { exact: true }).locator('..')).toContainText('100.0%')
+  await expect(page.getByText('% da Ads', { exact: true }).locator('..')).toContainText('0.0%')
+  await page.route('**/analytics/ads-vs-organic?**', route => route.fulfill({ json: {
+    currency: 'EUR', currencies: ['EUR'], retail_coverage: 'full', ads_coverage: 'full',
+    summary: { ...summary, ad_sales: metric(null) }, time_series: [],
+  } }))
+  await page.reload()
+  await expect(page.getByText(/non consentono di calcolare/)).toBeVisible()
+  await expect(page.getByText('% Organico', { exact: true })).toHaveCount(0)
+  await expect(page.getByText('% da Ads', { exact: true })).toHaveCount(0)
+})
+
 test('Vendor attribution above shipped revenue compares the two sources without negative organic sales', async ({ page }) => {
   const summary = {
     ...common, ad_sales: metric(950), total_sales: metric(800), organic_sales: metric(null),
@@ -152,7 +191,7 @@ for (const vendor of [false, true]) {
   test((vendor ? 'Vendor' : 'Seller') + ' keeps measured returns and only supported details', async ({ page }) => {
     const errors = await setup(page, vendor)
     await page.goto('/performance')
-    if (vendor) await expect(page.getByText(/Gli account Vendor non riportano/)).toBeVisible()
+    if (vendor) await expect(page.getByRole('heading', { name: 'Ordini per ora' })).toHaveCount(0)
     await page.getByRole('tab', { name: 'Analisi Resi' }).click()
     await expect(page.getByRole('cell', { name: asin })).toBeVisible()
     await expect(page.getByRole('columnheader', { name: /disposition/i })).toHaveCount(0)
@@ -167,6 +206,32 @@ for (const vendor of [false, true]) {
     expect(errors).toEqual([])
   })
 }
+
+test('returns link only to stores reporting that ASIN and keep internal analytics navigation', async ({ page }) => {
+  const errors = await setup(page, true)
+  await page.route('**/analytics/returns?*', route => route.fulfill({ json: {
+    summary: { total_returns: 5, coverage: 'full', sources: ['vendor_sourcing'] },
+    top_asins_by_returns: [
+      { asin, title: 'Brodo vegetale', marketplace_countries: ['IT'], quantity_returned: 2, sku: '4006381333931' },
+      { asin: 'B0EXAMPLE2', marketplace_countries: ['GB', 'UK', 'DE', 'invalid.example'], quantity_returned: 2 },
+      { asin: '../invalid', title: 'Invalid ASIN', marketplace_countries: ['IT'], quantity_returned: 1 },
+    ],
+    reason_breakdown: [], return_rate_over_time: [],
+  } }))
+  await page.goto('/performance?tab=returns')
+  const links = page.getByRole('link', { name: /Apri su Amazon/ })
+  await expect(links).toHaveCount(3)
+  const product = links.filter({ hasText: 'Brodo vegetale' })
+  await expect(product).toHaveAttribute('href', 'https://www.amazon.it/dp/' + asin)
+  await expect(product).toHaveAttribute('target', '_blank')
+  await expect(product).toHaveAttribute('rel', 'noopener noreferrer')
+  await expect(page.getByRole('link', { name: /Apri su Amazon.*UK/ })).toHaveAttribute('href', 'https://www.amazon.co.uk/dp/B0EXAMPLE2')
+  await expect(page.getByRole('link', { name: /Apri su Amazon.*DE/ })).toHaveAttribute('href', 'https://www.amazon.de/dp/B0EXAMPLE2')
+  await expect(page.getByRole('link', { name: asin, exact: true })).toHaveAttribute('href', '/analytics/product/' + asin)
+  await expect(page.getByText('EAN 4006381333931')).toBeVisible()
+  await expect(page.getByText('Invalid ASIN')).toBeVisible()
+  expect(errors).toEqual([])
+})
 
 test('weekly reader and local import stay hidden while sales forecasts, inventory and bulk remain', async ({ page }) => {
   const errors = await setup(page)

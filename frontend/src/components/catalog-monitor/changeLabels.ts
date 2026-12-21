@@ -171,12 +171,12 @@ export const CHANGES_LIST_CAP = 500
 export const isManualUpload = (request: ChangeRequest) =>
   request.status === 'submitted' && request.submission_result?.manual === true
 
-/**
- * Goes into the Vendor Central file: a file-only request an admin approved, unless its
- * parent SKU is missing. API requests never travel as a file (backend in_feed_file).
- */
+/** Keep downloads and manual upload confirmations aligned with the data required by the feed. */
+export const hasFeedIdentifiers = (request: ChangeRequest) =>
+  Boolean(request.sku?.trim() && request.product_type?.trim()) && !parentSkuMissing(request)
+
 export const inFeedFile = (request: ChangeRequest) =>
-  request.status === 'approved' && request.file_only && !parentSkuMissing(request)
+  request.status === 'approved' && request.file_only && hasFeedIdentifiers(request)
 
 /** An approved file-only request still waiting for the operator's manual upload: the file's requests. */
 export const awaitsManualUpload = inFeedFile

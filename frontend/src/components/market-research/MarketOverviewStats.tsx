@@ -34,7 +34,7 @@ export default function MarketOverviewStats({ results }: MarketOverviewStatsProp
     {
       label: t('marketTracker.avgPrice'),
       value: avgPrice != null ? formatMarketPrice(avgPrice, marketplace) : t('marketResearch.noData'),
-      sub: minPrice != null && maxPrice != null ? `${formatMarketPrice(Math.round(minPrice), marketplace)} - ${formatMarketPrice(Math.round(maxPrice), marketplace)}` : undefined,
+      sub: minPrice != null && maxPrice != null ? `${formatMarketPrice(minPrice, marketplace)} - ${formatMarketPrice(maxPrice, marketplace)}` : undefined,
       icon: Euro,
       color: 'text-emerald-600 dark:text-emerald-400',
       bg: 'bg-emerald-50 dark:bg-emerald-950/30',

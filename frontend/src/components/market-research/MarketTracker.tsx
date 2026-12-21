@@ -1,3 +1,5 @@
+import { DEMO_ID, DEMO_BRAND, DEMO_ASIN } from '@/lib/demoAccount'
+import { demoMarketSearch } from '@/lib/demoMarket'
 import { comparableRanks } from '@/lib/market-research'
 import { useState } from 'react'
 import { useMutation } from '@tanstack/react-query'
@@ -59,7 +61,8 @@ export default function MarketTracker({
   onGenerateReport,
   isGenerating,
 }: MarketTrackerProps) {
-  const { t } = useTranslation()
+  const { t, language } = useTranslation()
+  const demo = selectedAccount === DEMO_ID
   const { toast } = useToast()
 
   const [detailProduct, setDetailProduct] = useState<MarketSearchResult | null>(null)
@@ -107,17 +110,62 @@ export default function MarketTracker({
     },
   })
 
+  // Only the chosen row can spend a Helium 10 lookup. Never fan out to
+  // the full results table, and retain the source of any earlier observation.
+  const complete = useMutation({ mutationFn: marketResearchApi.marketSearch, retry: false })
+  const completeReference = () => {
+    if (demo || !reference || !searchResults || complete.isPending) return
+    complete.mutate({
+      account_id: selectedAccount, query: reference.asin, search_type: 'asin',
+      language: analysisLanguage, reference_only: true, enrich_asin: true,
+    }, {
+      onSuccess: ({ results }) => {
+        const result = results.find(row => row.asin === reference.asin)
+        if (!result) {
+          toast({ variant: 'destructive', title: t('marketResearch.completeAsinFailed') })
+          return
+        }
+        const updated = { ...reference, enrichment_status: result.enrichment_status }
+        for (const field of ['price', 'rating', 'review_count', 'estimated_monthly_sales', 'estimated_revenue'] as const) {
+          if (updated[field] != null || result[field] == null) continue
+          if (field === 'price') {
+            if (result.price_unreliable) continue
+            updated.price_unavailable_reason = null
+          }
+          updated[field] = result[field]
+          const source = result.metric_sources?.[field]
+          const date = result.metric_dates?.[field]
+          if (source) updated.metric_sources = { ...updated.metric_sources, [field]: source }
+          if (date) updated.metric_dates = { ...updated.metric_dates, [field]: date }
+          if (result.helium10_fields?.includes(field)) {
+            updated.helium10_fields = [...(updated.helium10_fields || []), field]
+          }
+        }
+        updated.missing_data = ['price', 'rating', 'review_count', 'bsr'].filter(
+          key => updated[key as keyof MarketSearchResult] == null,
+        )
+        patchState({ searchResults: searchResults.map(row => row.asin === reference.asin ? updated : row) })
+      },
+      onError: () => toast({ variant: 'destructive', title: t('marketResearch.completeAsinFailed') }),
+    })
+  }
+
   const handleSearch = () => {
     if (!selectedAccount) {
       toast({ variant: 'destructive', title: t('marketResearch.selectAccountError') })
       return
     }
-    if (!query || searchMutation.isPending) return
+    if (!query || searchMutation.isPending || complete.isPending) return
     if (type === 'asin' && !asin) {
       toast({ variant: 'destructive', title: t('marketTracker.asinInvalid') })
       return
     }
 
+    if (demo) {
+      const results = demoMarketSearch(query, type)
+      patchState({ searchResults: results, referenceAsin: results[0]?.asin ?? null })
+      return
+    }
     patchState({
       searchResults: null,
       referenceAsin: null,
@@ -140,8 +188,10 @@ export default function MarketTracker({
 
   const handleGenerateFromSearch = () => {
     if (!query || !reference) return
+    const category = reference.category?.trim().toLowerCase()
     const competitorAsins = (searchResults || [])
-      .filter((product) => product.asin !== referenceAsin)
+      .filter((product) => product.asin !== referenceAsin &&
+        (!category || !product.category || product.category.trim().toLowerCase() === category))
       .map((product) => product.asin)
       .slice(0, 10)
     const selectedSnapshots = (searchResults || [])
@@ -184,7 +234,10 @@ export default function MarketTracker({
             {t('marketTracker.title')}
           </CardTitle>
           <CardDescription>
-            {t('marketTracker.emptyDesc')}
+            {demo ? (language === 'it'
+              ? 'Cerca “biberon”, il brand Nuvella o un ASIN della tabella. Il report confronta il riferimento con gli altri cinque prodotti simulati.'
+              : 'Search for “biberon”, the Nuvella brand or an ASIN from the table. The report compares your selection with the five other simulated products.')
+              : t('marketTracker.emptyDesc')}
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-5">
@@ -194,7 +247,7 @@ export default function MarketTracker({
               <label className="text-sm font-medium">{t('marketTracker.searchType')}</label>
               <Select
                 value={searchType}
-                disabled={searchMutation.isPending}
+                disabled={searchMutation.isPending || complete.isPending}
                 onValueChange={(v) => patchState({ searchType: v as MarketTrackerState['searchType'], searchResults: null, referenceAsin: null })}
               >
                 <SelectTrigger className="w-[150px]">
@@ -208,7 +261,7 @@ export default function MarketTracker({
               </Select>
             </div>
 
-            <div className="space-y-1.5 flex-1 min-w-[250px]">
+            <div className="space-y-1.5 flex-1 min-w-[min(250px,100%)]">
               <label htmlFor="market-query" className="text-sm font-medium">
                 {searchType === 'keyword'
                   ? t('marketTracker.enterKeyword')
@@ -219,10 +272,11 @@ export default function MarketTracker({
               <Input
                 id="market-query"
                 value={searchQuery}
-                disabled={searchMutation.isPending}
+                disabled={searchMutation.isPending || complete.isPending}
                 onChange={(e) => patchState({ searchQuery: e.target.value, searchResults: null, referenceAsin: null })}
                 placeholder={
-                  searchType === 'keyword'
+                  demo ? ({ keyword: 'biberon', brand: DEMO_BRAND, asin: DEMO_ASIN })[searchType]
+                  : searchType === 'keyword'
                     ? 'e.g. wireless earbuds'
                     : searchType === 'brand'
                       ? 'e.g. Sony'
@@ -236,7 +290,7 @@ export default function MarketTracker({
 
             <Button
               onClick={handleSearch}
-              disabled={searchMutation.isPending || !selectedAccount || !searchQuery.trim()}
+              disabled={searchMutation.isPending || complete.isPending || !selectedAccount || !searchQuery.trim()}
               className="shrink-0"
             >
               {searchMutation.isPending ? (
@@ -248,14 +302,14 @@ export default function MarketTracker({
             </Button>
           </div>
 
-          {asin && (
+          {asin && !demo && (
             <label className="flex items-start gap-2 text-sm">
               <input
                 type="checkbox"
                 className="mt-1 accent-primary"
                 checked={enrichAsin}
                 onChange={event => patchState({ enrichAsin: event.target.checked })}
-                disabled={searchMutation.isPending}
+                disabled={searchMutation.isPending || complete.isPending}
               />
               <span>
                 {t('marketTracker.fillAsin', { asin })}
@@ -311,7 +365,7 @@ export default function MarketTracker({
                 </div>
                 <Button
                   onClick={handleGenerateFromSearch}
-                  disabled={isGenerating || !reference}
+                  disabled={isGenerating || complete.isPending || !reference}
                   size="sm"
                 >
                   {isGenerating ? (
@@ -335,9 +389,13 @@ export default function MarketTracker({
                     <Badge variant="default">{referenceAsin}</Badge>
                   </div>
                   <ProductMetrics product={reference} rows={searchResults} />
-                  <p className="text-xs text-muted-foreground">
-                    {t('marketTracker.referenceHelp')}
-                  </p>
+                  {!demo && <p className="text-xs text-muted-foreground">
+                    {reference.category
+                      ? (language === 'it'
+                        ? 'Il report esclude gli ASIN che Amazon classifica in una categoria diversa dal riferimento.'
+                        : 'The report excludes ASINs Amazon classifies in a different category from the reference.')
+                      : t('marketTracker.referenceHelp')}
+                  </p>}
                 </section>
               ) : asin && (
                 <Alert>
@@ -345,6 +403,17 @@ export default function MarketTracker({
                   <AlertDescription>{t('marketTracker.asinMissing', { asin })}</AlertDescription>
                 </Alert>
               )}
+
+              {reference && !demo && (!asin || reference.asin !== asin || !enrichAsin) &&
+                (reference.price == null || reference.rating == null || reference.review_count == null) && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Button size="sm" variant="outline" disabled={complete.isPending || isGenerating} onClick={completeReference}>
+                      {complete.isPending && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
+                      {t('marketResearch.completeAsin')}
+                    </Button>
+                    <p className="max-w-lg text-xs text-muted-foreground">{t('marketResearch.completeAsinHelp')}</p>
+                  </div>
+                )}
 
               <MarketOverviewStats results={searchResults} />
               {prices.length > 0 && !searchResults.some(
@@ -366,7 +435,7 @@ export default function MarketTracker({
               <MarketSearchResultsTable
                 results={searchResults}
                 referenceAsin={referenceAsin}
-                onSelectReference={handleSelectReference}
+                onSelectReference={complete.isPending ? undefined : handleSelectReference}
                 onProductClick={handleProductClick}
               />
             </div>
@@ -376,11 +445,12 @@ export default function MarketTracker({
 
       {/* Product detail dialog */}
       <ProductDetailDialog
+        demo={demo}
         product={detailProduct}
         rows={searchResults ?? []}
         open={detailOpen}
         onClose={() => setDetailOpen(false)}
-        onSelectAsReference={handleSelectReference}
+        onSelectAsReference={complete.isPending ? undefined : handleSelectReference}
         averagePrice={avgPrice}
         averageBsr={avgBsr}
       />

@@ -1,5 +1,7 @@
 import { QueryError } from '@/components/QueryError'
 import { marketCurrency } from '@/lib/utils'
+import { getProductCodeType } from '@/lib/productCode'
+import { AmazonProductLinks } from '@/components/analytics/AmazonProductLinks'
 import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { ArrowDown, ArrowUp, ArrowUpDown, ChevronLeft, ChevronRight, Download, ImageOff, Info, Loader2, Package } from 'lucide-react'
@@ -149,24 +151,25 @@ export default function Catalog() {
   const priceKind = (p: Product) => p.source === 'manual_import'
     ? t('catalog.products.manualPrice')
     : p.account_type === 'vendor' ? t('catalog.products.listPrice') : t('catalog.products.listingPrice')
-  const priceCurrency = (p: Product) => {
-    const country = accountsQuery.data?.find((account) => account.id === p.account_id)?.marketplace_country
-    return marketCurrency(country)
-  }
+  const productCountry = (p: Product) =>
+    accountsQuery.data?.find((account) => account.id === p.account_id)?.marketplace_country
+  const priceCurrency = (p: Product) => marketCurrency(productCountry(p))
+  const selectedCountry = selectedProduct && productCountry(selectedProduct)
   const formatPrice = (p: Product) => {
     const currency = priceCurrency(p)
     return new Intl.NumberFormat(undefined, currency ? { style: 'currency', currency } : {}).format(Number(p.current_price))
   }
 
   const handleExport = () => {
-    const headers = ['ASIN', 'SKU', t('catalog.products.col.title'), t('catalog.products.col.brand'), t('catalog.products.col.price'), t('catalog.products.priceKind'), t('catalog.products.currency'), t('catalog.products.col.bsr'), t('catalog.products.col.status')]
+    const headers = ['ASIN', 'SKU', 'EAN', t('catalog.products.col.title'), t('catalog.products.col.brand'), t('catalog.products.col.price'), t('catalog.products.priceKind'), t('catalog.products.currency'), t('catalog.products.col.bsr'), t('catalog.products.col.status')]
     const escape = (value: unknown) => {
       const str = value == null ? '' : String(value)
       return /[",\n]/.test(str) ? `"${str.replace(/"/g, '""')}"` : str
     }
     const rows = sortedProducts.map((p) => [
       p.asin,
-      p.sku ?? '',
+      p.sku && getProductCodeType(p.sku) === 'SKU' ? p.sku : '',
+      p.sku && getProductCodeType(p.sku) === 'EAN' ? p.sku : '',
       p.title ?? '',
       p.brand ?? '',
       p.current_price ?? '',
@@ -336,7 +339,7 @@ export default function Catalog() {
                         {t('catalog.products.col.title')}
                       </SortableHead>
                       <SortableHead sortKey="sku" activeKey={sortKey} direction={sortDirection} onSort={handleSort}>
-                        SKU
+                        SKU / EAN
                       </SortableHead>
                       <SortableHead sortKey="brand" activeKey={sortKey} direction={sortDirection} onSort={handleSort}>
                         {t('catalog.products.col.brand')}
@@ -382,11 +385,7 @@ export default function Catalog() {
                           )}
                         </TableCell>
                         <TableCell className="font-mono text-xs">
-                          {p.sku
-                            ? p.sku
-                            : p.account_type === 'vendor'
-                              ? <span className="text-muted-foreground" title={t('catalog.products.skuVendorNa')}>N/A</span>
-                              : '—'}
+                          {p.sku ? `${getProductCodeType(p.sku)} ${p.sku}` : '—'}
                         </TableCell>
                         <TableCell>{p.brand ?? '—'}</TableCell>
                         <TableCell>
@@ -522,18 +521,23 @@ export default function Catalog() {
       </Tabs>
 
       <Dialog open={selectedProduct !== null} onOpenChange={(open) => !open && setSelectedProduct(null)}>
-        <DialogContent>
+        <DialogContent className="max-h-[90vh] overflow-y-auto break-words">
           {selectedProduct && (
             <>
               <DialogHeader>
                 <DialogTitle>{selectedProduct.title ?? selectedProduct.asin}</DialogTitle>
                 <DialogDescription className="font-mono">{selectedProduct.asin}</DialogDescription>
               </DialogHeader>
-              <dl className="grid grid-cols-[140px_1fr] gap-x-4 gap-y-2 text-sm">
-                <dt className="text-muted-foreground">SKU</dt>
-                <dd>{selectedProduct.sku ?? '—'}</dd>
-                <dt className="text-muted-foreground">{t('catalog.products.col.title')}</dt>
-                <dd>{selectedProduct.title ?? '—'}</dd>
+              {selectedCountry && <AmazonProductLinks asin={selectedProduct.asin} countries={[selectedCountry]} />}
+              <dl className="grid grid-cols-[140px_minmax(0,1fr)] gap-x-4 gap-y-2 text-sm">
+                {selectedProduct.sku && <>
+                  <dt className="text-muted-foreground">{getProductCodeType(selectedProduct.sku)}</dt>
+                  <dd>{selectedProduct.sku}</dd>
+                </>}
+                {selectedProduct.category && <>
+                  <dt className="text-muted-foreground">{t('quarterlyReport.category')}</dt>
+                  <dd>{selectedProduct.category}</dd>
+                </>}
                 <dt className="text-muted-foreground">{t('catalog.products.col.brand')}</dt>
                 <dd>{selectedProduct.brand ?? '—'}</dd>
                 <dt className="text-muted-foreground">

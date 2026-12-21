@@ -1,4 +1,5 @@
 import { lazy, Suspense, useEffect, useState } from 'react'
+import { demoDestination, isDemoRoute } from '@/lib/demoAccount'
 import { Button } from '@/components/ui/button'
 import { useTranslation } from '@/i18n'
 import { Loader2 } from 'lucide-react'
@@ -12,6 +13,7 @@ import ForgotPassword from '@/pages/ForgotPassword'
 import ResetPassword from '@/pages/ResetPassword'
 import AmazonOAuthForward from '@/pages/AmazonOAuthForward'
 
+const DemoReport = lazy(() => import('@/pages/DemoReport'))
 const Dashboard = lazy(() => import('@/pages/Dashboard'))
 const Performance = lazy(() => import('@/pages/Performance'))
 const ProductAnalytics = lazy(() => import('@/pages/ProductAnalytics'))
@@ -34,9 +36,10 @@ const NotFound = lazy(() => import('@/pages/NotFound'))
 
 function ProtectedRoute({ children }: { children: React.ReactNode }) {
   const { isAuthenticated } = useAuthStore()
+  const location = useLocation()
 
   if (!isAuthenticated) {
-    return <Navigate to="/login" replace />
+    return <Navigate to="/login" replace state={isDemoRoute(location) ? { demo: location.pathname } : null} />
   }
 
   return <>{children}</>
@@ -50,6 +53,8 @@ function LegacyPerformanceLink() {
 function App() {
   const { isAuthenticated, loadUser, logout, error, isLoading } = useAuthStore()
   const { t, language } = useTranslation()
+  const location = useLocation()
+  const demo = isDemoRoute(location)
   const [authChecked, setAuthChecked] = useState(false)
 
   useEffect(() => {
@@ -92,7 +97,7 @@ function App() {
       <Suspense fallback={loading}>
         <Routes>
           <Route path="/login" element={
-            isAuthenticated ? <Navigate to="/" replace /> : <Login />
+            isAuthenticated ? <Navigate to={demoDestination(location.state)} replace /> : <Login />
           } />
           <Route path="/forgot-password" element={
             isAuthenticated ? <Navigate to="/" replace /> : <ForgotPassword />
@@ -109,7 +114,7 @@ function App() {
           }>
             <Route index element={<Dashboard />} />
             <Route path="accounts" element={<Accounts />} />
-            <Route path="performance" element={<Performance />} />
+            <Route path="performance" element={demo ? <DemoReport /> : <Performance />} />
             <Route path="reports" element={<LegacyPerformanceLink />} />
             <Route path="analytics" element={<LegacyPerformanceLink />} />
             <Route path="analytics/product/:asin" element={<ProductAnalytics />} />
@@ -124,13 +129,13 @@ function App() {
               path="brand-analysis"
               element={
                 <ErrorBoundary>
-                  <BrandAnalysis />
+                  {demo ? <DemoReport /> : <BrandAnalysis />}
                 </ErrorBoundary>
               }
             />
             <Route path="brand-intelligence" element={<Navigate to="/performance" replace />} />
             <Route path="brand-pulse" element={<Navigate to="/performance?tab=ads-vs-organic" replace />} />
-            <Route path="catalog" element={<Catalog />} />
+            <Route path="catalog" element={demo ? <DemoReport /> : <Catalog />} />
             <Route path="recommendations" element={<Recommendations />} />
             <Route path="alerts" element={<Alerts />} />
             <Route path="settings" element={<Settings />} />

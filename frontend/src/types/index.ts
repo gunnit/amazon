@@ -556,6 +556,7 @@ export interface ReturnReasonBreakdown {
 }
 
 export interface ReturnAsinMetric {
+  marketplace_countries?: string[]
   asin: string
   title?: string | null
   sku: string | null
@@ -769,6 +770,13 @@ export interface CampaignMetrics {
   roas: number | string | null
   acos: number | string | null
   conversion_rate: number | string | null
+}
+
+export interface CampaignSearchReport {
+  status: 'pending' | 'ready' | 'busy' | 'unavailable' | 'expired'
+  currency: string | null
+  total: number
+  items: { term: string; clicks: number; spend: string; sales: string; orders: number }[]
 }
 
 export interface CampaignDetail {
@@ -1019,6 +1027,8 @@ export interface ProductSnapshot extends MarketSearchResult {
 }
 
 export interface MarketSearchResult {
+  estimated_monthly_sales?: number | null
+  estimated_revenue?: number | null
   bsr_category?: string | null
   asin: string
   title: string | null

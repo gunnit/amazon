@@ -7,7 +7,7 @@ import type { ActionReport } from './useApprovalActions'
 /** The outcome of the last approval action, with every request it left out and why. */
 export function ApprovalReport({ report, onClose, t }: { report: ActionReport; onClose: () => void; t: TabProps['t'] }) {
   return (
-    <Alert variant={report.skipped.length > 0 ? 'warning' : 'default'}>
+    <Alert variant={report.failed || report.skipped.length > 0 ? 'warning' : 'default'}>
       <AlertTitle>{report.title}</AlertTitle>
       <AlertDescription className="space-y-1.5">
         {report.lines.map((line) => (

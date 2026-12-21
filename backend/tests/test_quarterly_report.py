@@ -209,8 +209,9 @@ async def test_populated_custom_download_matches_scheduled_slide_contents(monkey
     assert "Cosa emerge" in texts[2] and "Prodotto 1" in texts[2]
     assert "sul periodo precedente" in texts[2] and "01/09/26 – 30/09/26" in texts[2]
     assert "Grafico rispetto all’anno precedente (01/10/25 – 31/10/25)" in texts[2]
-    assert "Spazio di lavoro" in texts[-1] and "€ 12.000" in texts[-1]
-    assert "Schede prodotto con semaforo rosso" in texts[-1]
+    assert "Insight e azioni" in texts[-1] and "€ 12.000" in texts[-1]
+    assert "Ricavi e variazioni per ASIN" in texts[3]
+    assert not any("semaforo" in text.lower() or "salute del catalogo" in text.lower() for text in texts)
     assert "Termine di ricerca da presidiare" in texts[-1] and "«test term»" in texts[-1]
     assert "Anomalie di catalogo aperte" not in texts[-1]
     assert quarter_bounds(2024, 3) == (date(2024, 7, 1), date(2024, 9, 30))
@@ -472,6 +473,9 @@ async def test_catalogue_counts_and_vendor_search_terms_gap(monkeypatch):
 
     data = await collect_quarter_data(None, QuarterScope(ORG, [ACC], 2026, 3))
 
+    assert not data.catalogue
+    assert not any("semaforo" in gap for gap in data.data_gaps)
+    data = await collect_quarter_data(None, QuarterScope(ORG, [ACC], 2026, 3), include_catalogue=True)
     assert data.catalogue["states"] == {"green": 2, "yellow": 0, "red": 1, "grey": 1}
     assert data.catalogue["total"] == 4
     assert data.catalogue["as_of"] == date(2026, 11, 21)
@@ -723,13 +727,13 @@ def test_rule_insights_are_capped_in_order_of_importance():
     assert MAX_INSIGHTS == 6
     assert titles == [
         REV_DOWN_PREV,
-        "Schede prodotto con semaforo rosso",
-        "Anomalie di catalogo aperte",
         "ASIN in maggior calo",
         "TACOS in aumento",
         "Concorrenti più aggressivi",
+        "Termine di ricerca da presidiare",
+        "Tasso di reso in aumento",
     ]
-    # The three rules cut above (search term, returns, revenue vs last year) do fire, in order.
+    # With room in the list, the prior year comparison also appears.
     data.kpis = [_metric("revenue", 800.0, previous=None, last_year=500.0), data.kpis[3]]
     data.catalogue, data.bottom_asins, data.competitors = {}, [], []
     assert _titles(rule_insights(data)) == [
@@ -794,7 +798,7 @@ async def test_populated_client_deck_needs_neither_weekly_intelligence_nor_a_wor
     result = await qservice.generate_quarterly_deck(None, data.scope)
     slides = Presentation(io.BytesIO(result)).slides
     assert "€ 12.000" in _slide_text(slides[1])
-    assert "Spazio di lavoro" in _slide_text(slides[-1])
+    assert "Insight e azioni" in _slide_text(slides[-1])
     assert REV_UP_PREV in _slide_text(slides[-1])
     bi.assert_not_awaited()
     if provider == "missing":
@@ -911,8 +915,8 @@ async def test_presentation_archive_contains_only_localized_aggregate_figures(mo
                 assert identifier.lower().encode() not in part, path
 
     slides = Presentation(io.BytesIO(contents)).slides
-    assert len(slides) == 4
-    cover, kpis, trend, catalogue = [_slide_text(slide) for slide in slides]
+    assert len(slides) == 3
+    cover, kpis, trend = [_slide_text(slide) for slide in slides]
     assert ("RISULTATI TRIMESTRALI" if language == "it" else "QUARTERLY RESULTS") in cover
     assert ("Selezione di prodotti filtrata" if language == "it" else "Filtered product selection") in cover
     assert "IT" in cover and "Q3 2026" in cover
@@ -920,9 +924,8 @@ async def test_presentation_archive_contains_only_localized_aggregate_figures(mo
     assert ("23 giorni su 92" if language == "it" else "23 of 92") in kpis
     assert ("parziale" if language == "it" else "partial") in kpis
     assert ("Andamento mensile" if language == "it" else "Monthly trend") in trend
-    assert "73" in catalogue
-    for chart_slide in (slides[2], slides[3]):
-        assert any(shape.shape_type == MSO_SHAPE_TYPE.PICTURE for shape in chart_slide.shapes)
+    assert any(shape.shape_type == MSO_SHAPE_TYPE.PICTURE for shape in slides[2].shapes)
+    assert not any("salute del catalogo" in s.lower() or "catalogue health" in s.lower() for s in (cover, kpis, trend))
     assert data.scope.brand == "PrivateMarkerBrand" and data.top_asins[0]["title"] == "PrivateMarkerProduct"
 
 
@@ -954,7 +957,7 @@ def test_deck_is_valid_pptx_with_expected_slide_count():
     prs = Presentation(io.BytesIO(deck))
     texts = [_slide_text(slide) for slide in prs.slides]
 
-    assert len(prs.slides) >= 8
+    assert len(prs.slides) == 8
     kpi_slide = next(text for text in texts if "Indicatori chiave" in text)
     assert "Dato effettivo" in kpi_slide
     assert "Stima" in kpi_slide
@@ -972,11 +975,9 @@ def test_deck_is_valid_pptx_with_expected_slide_count():
     ("price", "prezzo -15"),
     ("spend", "Efficienza pubblicitaria"),
 ])
-def test_custom_actions_offer_an_alternative_to_second_catalogue_issue(opportunity, expected):
+def test_custom_actions_prioritize_measured_commercial_opportunities(opportunity, expected):
     data = _full_data()
-    assert _titles(rule_insights(data))[:3] == [
-        REV_UP_PREV, "Schede prodotto con semaforo rosso", "Anomalie di catalogo aperte",
-    ]
+    assert "Schede prodotto con semaforo rosso" not in _titles(rule_insights(data))
     data.scope.start_date, data.scope.end_date = date(2026, 7, 1), date(2026, 9, 30)
     data.search_terms = []
     if opportunity != "tacos":
@@ -1004,7 +1005,7 @@ def test_empty_deck_in_english_omits_unsubstantiated_competitors_search_and_acti
     prs = Presentation(io.BytesIO(deck))
     texts = "\n".join(_slide_text(slide) for slide in prs.slides)
 
-    assert len(prs.slides) == 6
+    assert len(prs.slides) == 5
     assert "Tracked competitors" not in texts and "Insights and actions" not in texts
     assert "Key indicators" in texts
     assert "No data available" in texts
@@ -1027,6 +1028,7 @@ def test_full_deck_in_english():
     assert any("Insights and actions" in text and insights[0].title in text for text in texts)
     assert insights[0].title == "Revenue up on the previous quarter"
     assert not any("Ricavi" in text for text in texts)
+    assert not any("catalogue health" in text.lower() or "traffic light" in text.lower() for text in texts)
 
 
 def test_search_terms_get_a_slide_per_country_and_competitors_are_paged():
@@ -1054,7 +1056,7 @@ def test_search_terms_get_a_slide_per_country_and_competitors_are_paged():
     competitor_slides = [text for text in texts if "Concorrenti monitorati" in text]
     assert len(competitor_slides) == 2
     assert all(any(f"B0TEST{200 + i:04d}" in text for text in competitor_slides) for i in range(13))
-    assert len(prs.slides) == 11
+    assert len(prs.slides) == 10
 
 
 def test_quarter_in_progress_is_flagged_on_the_kpi_slide():
@@ -1189,7 +1191,7 @@ async def test_collect_quarter_data_against_postgres(pg):
     ])
     await pg.flush()
 
-    whole = await collect_quarter_data(pg, QuarterScope(org.id, [], 2026, 3))
+    whole = await collect_quarter_data(pg, QuarterScope(org.id, [], 2026, 3), include_catalogue=True)
     kpis = _kpis(whole)
     assert kpis["revenue"].value == pytest.approx(1400)  # 1000 ordered + 400 shipped
     assert kpis["revenue"].previous == pytest.approx(2000)
@@ -1212,7 +1214,8 @@ async def test_collect_quarter_data_against_postgres(pg):
     assert sorted(row.search_term for row in one_each) == ["pentola test", "testbegriff"]
     assert whole.competitors[0]["price_change_pct"] == pytest.approx(20.0)
 
-    branded = await collect_quarter_data(pg, QuarterScope(org.id, [acc], 2026, 3, brand="testbrand"))
+    branded = await collect_quarter_data(pg, QuarterScope(org.id, [acc], 2026, 3, brand="testbrand"),
+                                         include_catalogue=True)
     kpis = _kpis(branded)
     assert kpis["revenue"].value == pytest.approx(950)
     assert kpis["revenue"].previous is None

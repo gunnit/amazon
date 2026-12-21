@@ -332,7 +332,7 @@ async def test_bulk_export_edit_upload_approve_submit(stack):
 
 
 @pytest.mark.asyncio
-async def test_a_change_marked_as_uploaded_by_hand_keeps_the_baseline(stack):
+async def test_a_change_without_a_vendor_sku_cannot_be_marked_as_uploaded(stack):
     response = await stack.client.get("/api/v1/catalog-monitor/export", params={"account_id": stack.vendor_id})
     workbook = load_workbook(io.BytesIO(response.content))
     sheet = workbook["Catalogo"]
@@ -353,8 +353,8 @@ async def test_a_change_marked_as_uploaded_by_hand_keeps_the_baseline(stack):
     before = await stack.baseline(stack.vendor_id, "B0TEST0004")
     await stack.post("/catalog-monitor/changes/approve", {"ids": [request["id"]]})
     marked = await stack.post("/catalog-monitor/changes/mark-uploaded", {"ids": [request["id"]]})
-    assert [r["status"] for r in marked["requests"]] == ["submitted"]
-    # We cannot know it went live: the baseline stays, the next scan decides.
+    assert [r["status"] for r in marked["requests"]] == ["approved"]
+    assert marked["skipped"] == {request["id"]: "not_in_file"}
     assert await stack.baseline(stack.vendor_id, "B0TEST0004") == before
 
 
@@ -419,7 +419,11 @@ async def test_quarterly_report_and_dashboard_brand_filter(stack):
     assert response.status_code == 200, response.text
     assert response.headers["content-type"] == PPTX
     deck = Presentation(io.BytesIO(response.content))
-    assert len(deck.slides) >= 8
+    assert len(deck.slides) == 7
+    text = "\n".join(shape.text for slide in deck.slides for shape in slide.shapes if shape.has_text_frame)
+    assert "Insight e azioni" in text
+    assert "salute del catalogo" not in text.lower()
+    assert "Anomalie di catalogo aperte" not in text
     tables = [
         [[cell.text for cell in row.cells] for row in shape.table.rows]
         for slide in deck.slides for shape in slide.shapes if shape.has_table
