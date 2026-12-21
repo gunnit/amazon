@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { format, subMonths } from 'date-fns'
 import { Download, Loader2, CalendarIcon, FileSpreadsheet, Presentation, FileText } from 'lucide-react'
@@ -171,6 +171,7 @@ export function ExportModal({ open, onOpenChange, accountIds }: ExportModalProps
   const [selectedTemplate, setSelectedTemplate] = useState<TemplateType>('corporate')
   const [isExporting, setIsExporting] = useState(false)
   const [calendarOpen, setCalendarOpen] = useState(false)
+  const showCalendarAfterPreset = useRef(false)
 
   const { data: accounts, isLoading: accountsLoading, isError: accountsFailed, refetch } = useQuery<AmazonAccount[]>({
     queryKey: ['accounts'],
@@ -198,10 +199,7 @@ export function ExportModal({ open, onOpenChange, accountIds }: ExportModalProps
   const handlePresetChange = (value: string) => {
     setDatePreset(value as DatePreset)
     handleCalendarOpenChange(false)
-    if (value === 'custom') {
-      // Let the Select dismiss before opening the calendar Popover.
-      setTimeout(() => setCalendarOpen(true), 60)
-    }
+    showCalendarAfterPreset.current = value === 'custom'
   }
 
   const handleDateSelect = (_range: DateRange | undefined, day: Date) => {
@@ -394,7 +392,13 @@ export function ExportModal({ open, onOpenChange, accountIds }: ExportModalProps
                     {dateDisplayLabel || t(PRESET_OPTIONS.find((p) => p.value === datePreset)?.key || '')}
                   </SelectValue>
                 </SelectTrigger>
-                <SelectContent>
+                <SelectContent onCloseAutoFocus={event => {
+                  // The preset's focus restoration can otherwise dismiss the newly opened calendar.
+                  if (!showCalendarAfterPreset.current) return
+                  event.preventDefault()
+                  showCalendarAfterPreset.current = false
+                  setCalendarOpen(true)
+                }}>
                   {PRESET_OPTIONS.map((preset) => (
                     <SelectItem key={preset.value} value={preset.value}>
                       {t(preset.key)}
