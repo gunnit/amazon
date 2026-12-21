@@ -89,8 +89,8 @@ class IncompleteMarketError(Helium10Error):
     """The provider did not return every row in the selected market."""
 
 
-class PartialMarketRows(IncompleteMarketError):
-    """All declared pages arrived, but the provider omitted some products."""
+class _MarketPageMismatch(IncompleteMarketError):
+    """Keep observations for validating one independent, differently sorted read."""
 
     def __init__(self, rows: list[dict], expected: int, pages: int):
         super().__init__(f"Helium 10 returned {len(rows)} of {expected} market products")
@@ -99,25 +99,40 @@ class PartialMarketRows(IncompleteMarketError):
         self.pages = pages
 
 
-def _same_market_rows(short: PartialMarketRows, alternate: list[dict]) -> bool:
+class PartialMarketRows(_MarketPageMismatch):
+    """All declared pages arrived, but the provider omitted some products."""
+
+
+class _OverlappingMarketPages(_MarketPageMismatch):
+    """Overlapping pages are never usable as a partial product report."""
+
+
+def _consistent_product(row: dict, original: Optional[dict]) -> bool:
+    if original is not None and row.get("brand") != original.get("brand"):
+        return False
+    try:
+        for key in ("totalSales", "totalRevenue"):
+            value = float(row[key])
+            if isinstance(row[key], bool) or not math.isfinite(value) or value < 0:
+                return False
+            if original is not None and (
+                isinstance(original[key], bool) or float(original[key]) < 0
+                or not math.isclose(value, float(original[key]), rel_tol=1e-12, abs_tol=1e-8)
+            ):
+                return False
+    except (KeyError, ValueError, TypeError, OverflowError):
+        return False
+    return True
+
+
+def _same_market_rows(short: _MarketPageMismatch, alternate: list[dict]) -> bool:
     """Only trust a complete second result that confirms every known product."""
     known = {row["asin"].strip().upper(): row for row in short.rows}
     if len(alternate) != short.expected:
         return False
-    try:
-        for row in alternate:
-            original = known.pop(row["asin"].strip().upper(), None)
-            for key in ("totalSales", "totalRevenue"):
-                value = float(row[key])
-                if isinstance(row[key], bool) or not math.isfinite(value) or value < 0:
-                    return False
-                if original is not None and (
-                    isinstance(original[key], bool) or float(original[key]) < 0
-                    or not math.isclose(value, float(original[key]), rel_tol=1e-12, abs_tol=1e-8)
-                ):
-                    return False
-    except (KeyError, ValueError, TypeError, OverflowError):
-        return False
+    for row in alternate:
+        if not _consistent_product(row, known.pop(row["asin"].strip().upper(), None)):
+            return False
     return not known
 
 
@@ -449,16 +464,16 @@ class Helium10Client:
             limit = min(max_pages, MT360_MAX_PAGES)
             try:
                 rows = self._market_pages(*key, limit)
-            except PartialMarketRows as short:
-                # Sorting by revenue can hide zero-sales ASINs even when
-                # the provider includes them in its advertised product count.
+            except _MarketPageMismatch as short:
+                # Sorting by revenue can hide zero-sales ASINs or move
+                # products with tied values across page boundaries.
                 # Keep the original overall call cap across both attempts.
                 remaining = limit - short.pages
                 if remaining < math.ceil(short.expected / MT360_PAGE_SIZE):
                     raise
                 try:
-                    alternate = self._market_pages(*key, remaining, sort="-createdAt")
-                except PartialMarketRows:
+                    alternate = self._market_pages(*key, remaining, sort="-createdAt", expected=short.expected)
+                except _MarketPageMismatch:
                     raise short from None
                 if not _same_market_rows(short, alternate):
                     raise
@@ -471,9 +486,8 @@ class Helium10Client:
                 self._market_cache[key] = (time.monotonic() + 1800, rows)
             return rows
 
-    def _market_pages(self, market_id, date_from, date_to, parent_data_mode, max_pages, *, sort=None):
+    def _market_pages(self, market_id, date_from, date_to, parent_data_mode, max_pages, *, sort=None, expected=0):
         rows = {}
-        expected = 0
         for page in range(1, max_pages + 1):
             data = self._data(
                 self.call_tool(
@@ -493,20 +507,35 @@ class Helium10Client:
             if not isinstance(data, dict) or not isinstance(data.get("data"), list):
                 raise IncompleteMarketError("Invalid Helium 10 product page")
             batch = data["data"]
-            expected = max(expected, _positive_id(data.get("total")) or 0)
+            total = _positive_id(data.get("total"))
+            if expected and total != expected:
+                raise IncompleteMarketError("Helium 10 market product count changed during pagination")
+            expected = total or 0
+            seen_on_page = set()
+            overlap = False
             for item in batch:
                 asin = str(item.get("asin") or "").strip().upper() if isinstance(item, dict) else ""
-                if not re.fullmatch(r"[A-Z0-9]{10}", asin) or asin in rows:
+                if not re.fullmatch(r"[A-Z0-9]{10}", asin) or asin in seen_on_page:
                     raise IncompleteMarketError("Missing or repeated ASIN in Helium 10 pages")
+                seen_on_page.add(asin)
+                if asin in rows:
+                    if not expected or not _consistent_product(item, rows[asin]):
+                        raise IncompleteMarketError("Inconsistent Helium 10 product across pages")
+                    overlap = True
+                    continue
                 rows[asin] = item
+            if expected and len(rows) > expected:
+                raise IncompleteMarketError("Helium 10 market product count changed during pagination")
+            if overlap:
+                # Never merge two incomplete reads. Verify the entire batch,
+                # including products following the first repeated ASIN.
+                raise _OverlappingMarketPages(list(rows.values()), expected, page)
             # Only explicit end-of-pagination with a short count is usable
             # for a limited, product-only export. Never cache it as a market.
-            if (batch and 0 < len(rows) < expected == _positive_id(data.get("total"))
+            if (batch and 0 < len(rows) < expected
                     and page == _positive_id(data.get("last_page"))
                     and str(data.get("has_more")).lower() in {"false", "0"}):
                 raise PartialMarketRows(list(rows.values()), expected, page)
-            if expected and len(rows) > expected:
-                raise IncompleteMarketError("Helium 10 market product count changed during pagination")
             more = _has_more(data, page) or len(rows) < expected
             if not more:
                 return list(rows.values())
