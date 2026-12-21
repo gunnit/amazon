@@ -277,6 +277,74 @@ def _org_without_ads_client_creds():
     return SimpleNamespace(id=uuid4(), settings={})
 
 
+_IT, _DE = uuid4(), uuid4()
+
+
+@pytest.fixture
+def reporting_scope(monkeypatch):
+    monkeypatch.setattr(accounts, "select", lambda *_: FakeQuery())
+    monkeypatch.setattr(accounts.AmazonAccount, "organization_id", column("organization_id"), raising=False)
+    monkeypatch.setattr(accounts.AmazonAccount, "created_at", column("created_at"), raising=False)
+    org = _org_with_ads_client_creds()
+    rows = [
+        _make_account(profile_id, name=f"Profile {country}", organization_id=org.id,
+                      account_type=StubAccountType.VENDOR, marketplace_country=country)
+        for country, profile_id in (("IT", _IT), ("DE", _DE))
+    ]
+    org.settings["reporting_account_group"] = {
+        "name": " Sample Brand ", "countries": {r.marketplace_country: str(r.id) for r in rows},
+        "ignored": True,
+    }
+    rows.append(_make_account(uuid4(), name="Other", organization_id=org.id,
+                              account_type=StubAccountType.VENDOR))
+    return org, rows
+
+
+@pytest.mark.asyncio
+async def test_reporting_group_only_labels_list_responses(reporting_scope):
+    org, rows = reporting_scope
+    result = await accounts.list_accounts(None, org, FakeDb(rows))
+    assert [r.reporting_group for r in result] == ["Sample Brand", "Sample Brand", None]
+    assert [(r.id, r.account_name) for r in result] == [(r.id, r.account_name) for r in rows]
+    assert all(r.has_ads_client_credentials for r in result)
+    assert all(not hasattr(r, "reporting_group") for r in rows)
+    assert accounts._account_to_response(rows[0], org).reporting_group is None
+    assert org.settings["reporting_account_group"]["name"] == " Sample Brand "
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("config", [
+    None, [],
+    {"name": " ", "countries": {"IT": str(_IT), "DE": str(_DE)}},
+    {"name": "Group", "countries": [str(_IT), str(_DE)]},
+    {"name": "Group", "countries": {"IT": str(_IT)}},
+    {"name": "Group", "countries": {"IT": str(_IT), "DE": str(_IT)}},
+    {"name": "Group", "countries": {"IT": str(_IT), "DE": "invalid"}},
+    {"name": "Group", "countries": {"IT": str(_IT), "DE": []}},
+    {"name": "Group", "countries": {"IT": str(_IT), "DE": str(uuid4())}},
+])
+async def test_invalid_group_configuration_keeps_profiles_separate(reporting_scope, config):
+    org, rows = reporting_scope
+    org.settings["reporting_account_group"] = config
+    result = await accounts.list_accounts(None, org, FakeDb(rows))
+    assert all(r.reporting_group is None for r in result)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("index,field,value", [
+    (2, "account_name", "sample brand"),
+    (1, "is_active", False),
+    (1, "account_type", StubAccountType.SELLER),
+    (1, "organization_id", uuid4()),
+    (1, "marketplace_country", "FR"),
+])
+async def test_reporting_group_is_all_or_nothing(reporting_scope, index, field, value):
+    org, rows = reporting_scope
+    setattr(rows[index], field, value)
+    result = await accounts.list_accounts(None, org, FakeDb(rows))
+    assert all(r.reporting_group is None for r in result)
+
+
 def test_ads_connection_state_missing_client_credentials():
     account = _make_account(uuid4(), name="MyStore")
     response = accounts._account_to_response(account, _org_without_ads_client_creds())

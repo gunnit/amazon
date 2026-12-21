@@ -13,6 +13,9 @@ import { useToast } from '@/components/ui/use-toast'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Checkbox } from '@/components/ui/checkbox'
+import { AccountCountryFilter } from '@/components/filters/AccountCountryFilter'
+import { SingleProfilePicker } from '@/components/filters/SingleProfilePicker'
+import { reportingAccounts, selectedProfiles, withProfiles } from '@/lib/reportingAccounts'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
@@ -114,7 +117,7 @@ export function QuarterlyReportCard({ initialAccountIds = [] }: { initialAccount
   const [year, setYear] = useState(initial.year)
   const [quarter, setQuarter] = useState(initial.quarter)
   const [selectedIds, setSelectedIds] = useState<string[]>(initialAccountIds)
-  const [singleId, setSingleId] = useState('')
+  const [singleId, setSingleId] = useState<string>()
   const [competitors, setCompetitors] = useState('')
   const [brand, setBrand] = useState('')
   const [category, setCategory] = useState('')
@@ -126,7 +129,9 @@ export function QuarterlyReportCard({ initialAccountIds = [] }: { initialAccount
     queryKey: ['accounts'],
     queryFn: () => accountsApi.list(),
   })
-  const accountId = singleId || (selectedIds.length === 1 ? selectedIds[0] : accounts.length === 1 ? accounts[0].id : '')
+  const options = reportingAccounts(accounts)
+  const hasGroup = options.some(option => option.profiles.length > 1)
+  const accountId = singleId ?? (selectedIds.length === 1 ? selectedIds[0] : accounts.length === 1 ? accounts[0].id : '')
   const accountIds = standard ? selectedIds : accounts.filter(({ id }) => id === accountId).map(({ id }) => id)
   const { data: brands = [] } = useQuery<string[]>({
     queryKey: ['catalog-brands', accountIds],
@@ -184,12 +189,14 @@ export function QuarterlyReportCard({ initialAccountIds = [] }: { initialAccount
     setAsinsText('')
     setCompetitors('')
   }
-  const toggleAccount = (id: string) => {
+  const changeAccounts = (ids: string[]) => {
     resetProductFilters()
-    setSingleId('')
-    setSelectedIds((current) =>
-      current.includes(id) ? current.filter((value) => value !== id) : [...current, id]
-    )
+    setSingleId(undefined)
+    setSelectedIds(ids)
+  }
+  const chooseProfile = (id: string) => {
+    resetProductFilters()
+    setSingleId(id)
   }
 
   return (
@@ -312,27 +319,33 @@ export function QuarterlyReportCard({ initialAccountIds = [] }: { initialAccount
         {standard ? <div className="grid gap-2">
           <Label>{t('quarterlyReport.accounts')}</Label>
           <div className="grid max-h-44 gap-2 overflow-y-auto rounded-lg border p-3 sm:grid-cols-2">
-            {accounts.map((account) => (
-              <label key={account.id} className="flex items-center gap-2 text-sm">
+            {options.map(option => (
+              <label key={option.profiles[0].id} className="flex items-center gap-2 text-sm">
                 <Checkbox
-                  checked={accountIds.includes(account.id)}
-                  onCheckedChange={() => toggleAccount(account.id)}
+                  checked={selectedProfiles(option, accountIds).length > 0}
+                  onCheckedChange={checked => changeAccounts(withProfiles(option, accountIds, checked ? option.profiles : []))}
                 />
                 <span>
-                  {account.account_name} ({account.marketplace_country})
+                  {option.name}{option.profiles.length === 1 && ` (${option.profiles[0].marketplace_country})`}
                 </span>
               </label>
             ))}
           </div>
+          {options.filter(option => option.profiles.length > 1 && selectedProfiles(option, accountIds).length).map(option => (
+            <div key={option.name} className="flex">
+              <AccountCountryFilter option={option} ids={accountIds} onChange={changeAccounts} />
+            </div>
+          ))}
           <p className="text-xs text-muted-foreground">{t('quarterlyReport.accountsHint')}</p>
+        </div> : hasGroup ? <div className="flex flex-wrap gap-3">
+          <SingleProfilePicker options={options} label="Account"
+            placeholder={it ? 'Seleziona un account' : 'Choose an account'}
+            value={singleId} initialIds={selectedIds} onChange={chooseProfile} />
         </div> : <div className="grid min-w-0 gap-2">
           <Label htmlFor="report-account">{it ? 'Account e paese' : 'Account and country'}</Label>
           <Select
             value={accountIds[0] ?? ''}
-            onValueChange={(id) => {
-              resetProductFilters()
-              setSingleId(id)
-            }}
+            onValueChange={chooseProfile}
           >
             <SelectTrigger id="report-account">
               <SelectValue placeholder={it ? 'Seleziona un account' : 'Choose an account'} />
