@@ -111,6 +111,7 @@ def test_fractional_estimates_and_zero_revenue_competitors_match_the_deck():
     assert metrics["market_share_2025"] is None
     assert metrics["market_size_2025"] is None
     assert metrics["market_analysis"]["status"] == "not_available"
+    assert "SP-API" not in metrics["market_analysis"]["limitation"]
     assert metrics["seller_buy_box_summary"]["offer_count_available"] is False
     assert assess_data_completeness(before, after)["optional_fields_complete"] is True
     after.rows["sellers"] = None

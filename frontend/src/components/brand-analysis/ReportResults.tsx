@@ -116,6 +116,9 @@ export function ReportResults({ job: selectedJob, account: selectedAccountObj }:
   }
   const share = metric(selectedJob, 'market_share_2025')
   const units = metric(selectedJob, 'total_units_sold_2025')
+  const scope = objectMetric<{ account_type: string }>(selectedJob, 'report_scope')
+  const unitsLabel = dataSource !== 'internal' ? 'brandAnalysis.label.estimatedUnits2025'
+    : scope.account_type === 'vendor' ? 'brandAnalysis.label.shippedUnits2025' : 'brandAnalysis.label.units2025'
   const prospect = selectedJob?.metrics?.prospect as { source?: { scope?: string; currency?: string; marketplace?: string } } | undefined
   const displayCurrency = dataSource === 'helium10' ? prospect?.source?.currency ?? null : 'EUR'
   const readiness = objectMetric<ReadinessReport>(selectedJob, 'data_readiness')
@@ -295,7 +298,7 @@ export function ReportResults({ job: selectedJob, account: selectedAccountObj }:
             />
             {typeof share !== 'number' && typeof units === 'number' ? (
               <KpiTile
-                label={t(dataSource === 'internal' ? 'brandAnalysis.label.units2025' : 'brandAnalysis.label.estimatedUnits2025')}
+                label={t(unitsLabel)}
                 value={formatNumber(units)}
               />
             ) : (
@@ -330,21 +333,24 @@ export function ReportResults({ job: selectedJob, account: selectedAccountObj }:
         {selectedJob.metrics && hasResults ? (
           <section className="grid gap-x-10 gap-y-6 lg:grid-cols-3">
             <InsightTile
-              label={t('brandAnalysis.result.market')}
+              label={t(prospect?.source?.scope === 'market' ? 'brandAnalysis.label.marketSize' : 'brandAnalysis.result.market')}
               body={
-                marketAnalysis.status === 'calculated_from_external_market_export'
+                prospect?.source?.scope === 'market'
+                  ? t('brandAnalysis.result.wholeMarket')
+                  : marketAnalysis.status === 'calculated_from_external_market_export'
                   ? `${t('brandAnalysis.label.marketSize')}: ${formatCurrency(
                       marketAnalysis.market_size_2025, displayCurrency,
                     )}`
-                  : marketAnalysis.limitation || t('brandAnalysis.result.marketNa')
+                  : dataSource === 'helium10' ? t('brandAnalysis.result.marketNa')
+                    : marketAnalysis.limitation || t('brandAnalysis.result.marketNa')
               }
             />
             <InsightTile
               label={t('brandAnalysis.result.content')}
-              body={t('brandAnalysis.result.contentSummary', {
-                titles: contentHealth.short_title_count ?? 'N/A',
-                descriptions: contentHealth.asins_missing_description ?? 'N/A',
-              })}
+              body={[
+                contentHealth.short_title_count != null && t('brandAnalysis.result.shortTitles', { n: formatNumber(contentHealth.short_title_count) }),
+                contentHealth.asins_missing_description != null && t('brandAnalysis.result.missingDescriptions', { n: formatNumber(contentHealth.asins_missing_description) }),
+              ].filter(Boolean).join(' · ') || t('brandAnalysis.result.contentNa')}
             />
             <InsightTile
               label={t('brandAnalysis.result.buyBox')}

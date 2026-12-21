@@ -63,8 +63,15 @@ class CatalogHealthBlock(BaseBlock):
             (ctx.t("kpi_asins_2025"), ctx.fmt.integer(ctx.m("total_asins_2025"))),
             (ctx.t("kpi_active_2025"), ctx.fmt.integer(ctx.m("active_asins_2025"))),
             (ctx.t("kpi_inactive_2025"), ctx.fmt.integer(ctx.m("inactive_asins_2025"))),
-            (ctx.t("kpi_new_yoy"), ctx.fmt.integer(ctx.m("new_asins_yoy"))),
         ]
+        scope = ctx.m("report_scope") or {}
+        if scope.get("selection") == "asin_list":
+            # A fixed selection is present in both years by construction.
+            # Its set difference cannot establish when products were launched.
+            label = "kpi_shipped_units_2025" if scope.get("account_type") == "vendor" else "kpi_units_2025"
+            kpis.append((ctx.t(label), ctx.fmt.integer(ctx.m("total_units_sold_2025"))))
+        else:
+            kpis.append((ctx.t("kpi_new_yoy"), ctx.fmt.integer(ctx.m("new_asins_yoy"))))
         kpis = [k for k in kpis if k[1] != fmt.EMPTY]
         gap = 0.24
         card_w = min((DeckTheme.content_w() - gap * (max(len(kpis), 1) - 1)) / max(len(kpis), 1), 4.2)

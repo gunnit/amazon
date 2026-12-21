@@ -253,7 +253,7 @@ export function BrandOverviewCharts({
   className?: string
 }) {
   return (
-    <div className={cn('grid gap-3 lg:grid-cols-2', className)}>
+    <div className={cn('grid min-w-0 grid-cols-1 gap-3 lg:grid-cols-2', className)}>
       <RevenueYoYChart
         currency={currency}
         revenue2024={metrics.total_revenue_2024}
@@ -263,7 +263,7 @@ export function BrandOverviewCharts({
         activeAsins={metrics.active_asins_2025}
         inactiveAsins={metrics.inactive_asins_2025}
       />
-      <div className="lg:col-span-2">
+      <div className="min-w-0 lg:col-span-2">
         <TopAsinsChart topAsins={metrics.top_5_asins} currency={currency} />
       </div>
     </div>
