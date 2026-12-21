@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import event, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.models.amazon_account import AccountType, AmazonAccount
@@ -119,7 +119,7 @@ async def test_performance_currency_scope_and_top_rankings():
             db.add_all(accounts)
             await db.flush()
             day = date(2026, 11, 12)
-            first, second = "B0EXAMPLE1", "B0EXAMPLE2"
+            first, second, third = "B0EXAMPLE1", "B0EXAMPLE2", "B0EXAMPLE3"
             for account, currency, rank in zip(accounts, ["GBP", "USD"], [40, 90]):
                 db.add(Product(account_id=account.id, asin=first, current_bsr=rank))
                 db.add(SalesData(account_id=account.id, date=day, asin=first, units_ordered=1,
@@ -128,6 +128,7 @@ async def test_performance_currency_scope_and_top_rankings():
                        captured_at=datetime.now(timezone.utc), metrics={
                            first: {"units": 6, "orders": 3, "revenue": "18", "currency": currency},
                            second: {"units": 2, "orders": 1, "revenue": "40", "currency": currency},
+                           third: {"units": 2, "orders": 1, "revenue": "5", "currency": currency},
                        }))
             await db.flush()
             async def page(account_ids):
@@ -135,12 +136,34 @@ async def test_performance_currency_scope_and_top_rankings():
                                                          0, 50, "revenue", "desc", None, None)
             solo = await page([accounts[0].id])
             assert solo.currency == "GBP"
-            assert [(r.asin, r.total_revenue) for r in solo.items] == [(second, 40), (first, 18)]
+            assert [(r.asin, r.total_revenue) for r in solo.items] == [(second, 40), (first, 18), (third, 5)]
             assert solo.items[1].current_bsr == 40
-            solo_top = await get_top_performers(None, org, db, day, day, [accounts[0].id], 1)
-            assert solo_top.by_revenue[0].asin == second
-            assert solo_top.by_units[0].asin == first
-            assert solo_top.by_revenue[0].revenue_share == pytest.approx(40 / 58 * 100)
+            # When the two winners differ, retrieving both rankings must not
+            # re-run the product report after the first page fills up.
+
+            async def ranked(limit):
+                queries = 0
+
+                def count_query(*args):
+                    nonlocal queries
+                    queries += 1
+
+                event.listen(engine.sync_engine, "before_cursor_execute", count_query)
+                try:
+                    top = await get_top_performers(None, org, db, day, day, [accounts[0].id], limit)
+                    return top, queries
+                finally:
+                    event.remove(engine.sync_engine, "before_cursor_execute", count_query)
+
+            full, full_queries = await ranked(3)
+            solo_top, limited_queries = await ranked(1)
+            assert full.by_revenue == solo.items
+            assert [r.asin for r in full.by_units] == [first, second, third]
+            assert limited_queries <= full_queries
+            assert solo_top.by_revenue == [solo.items[0]]
+            assert solo_top.by_units == [solo.items[1]]
+            # The third ASIN contributes to revenue share even though it won neither ranking.
+            assert solo_top.by_revenue[0].revenue_share == pytest.approx(40 / 63 * 100)
             ids = [a.id for a in accounts]
             mixed = await page(ids)
             assert mixed.currency is None

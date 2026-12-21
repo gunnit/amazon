@@ -37,6 +37,7 @@ export function ComparableSales({ data, requestedDays, compact = false }: {
   const excess = attributedExcess(summary)
   const split = total != null && total > 0 && paid != null && paid >= 0 && paid <= total && value(summary.organic_sales) != null
   const share = split ? value(summary.ad_share_pct) : null
+  const organicShare = split ? value(summary.organic_share_pct) : null
   const missing = t('comparison.valueNotAvailable')
   const format = new Intl.NumberFormat(language === 'it' ? 'it-IT' : 'en-US', { minimumFractionDigits: 1, maximumFractionDigits: 2 })
   const number = (amount: number | null, unit: string) => amount == null ? missing : format.format(amount) + unit
@@ -62,15 +63,19 @@ export function ComparableSales({ data, requestedDays, compact = false }: {
           <dl className={excess != null ? 'grid gap-3 sm:grid-cols-3' : 'grid gap-3 sm:grid-cols-2 xl:grid-cols-4'}>
             {[
               [t('analytics.totalSales'), money(total), ''],
-              [t('analytics.advertisingSales'), money(paid), share == null ? '' : number(share, '%')],
+              [t('analytics.advertisingSales'), money(paid), share == null ? '' : number(share, '%'), t('analytics.shareFromAds')],
               ...(excess != null ? [] : [[t('analytics.commonDays.estimated'), money(split ? value(summary.organic_sales) : null),
-                split ? number(value(summary.organic_share_pct), '%') : '']]),
+                organicShare == null ? '' : number(organicShare, '%'), t('analytics.shareOrganic')]]),
               [t('analytics.adSpend'), money(spend), ''],
-            ].map(([label, amount, percent]) => (
+            ].map(([label, amount, percent, shareLabel]) => (
               <div key={label}>
                 <dt className="text-sm text-muted-foreground">{label}</dt>
                 <dd className="flex flex-wrap items-baseline gap-x-2 text-lg font-semibold tabular-nums">
-                  {amount}{percent && <span className="text-sm font-medium text-muted-foreground">{percent}</span>}
+                  {amount}
+                  {percent && <span className="inline-flex items-center gap-1.5 rounded-md bg-muted px-2 py-1 text-sm">
+                    <span className="font-medium text-muted-foreground">{shareLabel}</span>
+                    {percent}
+                  </span>}
                 </dd>
               </div>
             ))}

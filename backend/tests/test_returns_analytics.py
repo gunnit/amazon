@@ -58,8 +58,8 @@ async def test_returns_endpoint_aggregates_counts_and_rates(monkeypatch):
             SimpleNamespace(reason="No Longer Needed", quantity=2),
         ]),
         FakeResult(rows=[
-            SimpleNamespace(asin="B001TEST", sku="SKU-1", quantity_returned=4),
-            SimpleNamespace(asin="B002TEST", sku="SKU-2", quantity_returned=2),
+            SimpleNamespace(asin="B001TEST", sku="SKU-1", title=None, quantity_returned=4),
+            SimpleNamespace(asin="B002TEST", sku="SKU-2", title=None, quantity_returned=2),
         ]),
         FakeResult(rows=[
             SimpleNamespace(asin="B001TEST", reason="Damaged", disposition="SELLABLE", quantity=4),
@@ -104,7 +104,7 @@ async def test_returns_endpoint_gracefully_falls_back_without_order_data(monkeyp
             SimpleNamespace(reason="Unknown", quantity=3),
         ]),
         FakeResult(rows=[
-            SimpleNamespace(asin="B009TEST", sku="SKU-9", quantity_returned=3),
+            SimpleNamespace(asin="B009TEST", sku="SKU-9", title=None, quantity_returned=3),
         ]),
         FakeResult(rows=[
             SimpleNamespace(asin="B009TEST", reason="Unknown", disposition="SELLABLE", quantity=3),

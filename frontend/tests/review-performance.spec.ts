@@ -251,10 +251,129 @@ test('missing conversions stay unknown in campaign rows, format totals and ASINs
   await expect(page.getByRole('row', { name: /B0EXAMPLE2/ })).toContainText('Nessuna vendita Ads')
   await expect(page.getByRole('row', { name: /B0EXAMPLE4/ })).toContainText('Nessuna spesa')
   await expect(page.getByRole('row', { name: /B0EXAMPLE4/ })).toContainText('Codice storico')
-  await expect(page.getByText(/Quando lo SKU manca/)).toBeVisible()
+  await expect(page.getByText(/Se manca il codice/)).toBeVisible()
   await expect(page.getByRole('row', { name: /B0EXAMPLE3/ }).getByRole('cell')).toHaveText(
     ['B0EXAMPLE3', 'Filtro', 'MT-42', '8', '300,00 €', '10,00 €', '40,00 €', '3', '25,0%', '4,00×'])
   await expect(page.locator('main')).not.toContainText('NaN')
+  expect(errors).toEqual([])
+})
+
+test('Per ASIN keeps EAN-13 and EAN-8 apart from SKUs and preserves historical codes on drilldown', async ({ page }) => {
+  const errors = await setup(page)
+  const rows = [
+    { asin, sku: '0036000291452', historical_sku: true },
+    { asin: 'B0EXAMPLE2', sku: '96385074' },
+    { asin: 'B0EXAMPLE3', sku: '0036000291453' }, // invalid check digit
+    { asin: 'B0EXAMPLE4', sku: 'ART-01' },
+    { asin: 'B0EXAMPLE5', sku: '0000000000000' },
+  ].map(row => ({ ...row, total_units: 1, total_revenue: 10 }))
+  await page.route('**/analytics/per-product-performance?*', route => {
+    const search = new URL(route.request().url()).searchParams.get('search')
+    const items = search ? rows.filter(r => r.sku === search) : rows
+    return route.fulfill({ json: { currency: 'EUR', items, total: items.length } })
+  })
+  await page.goto('/performance?tab=per-asin')
+  const row = (id: string) => page.getByRole('row').filter({ hasText: id })
+  await expect(page.getByRole('columnheader', { name: 'EAN', exact: true })).toBeVisible()
+  await expect(page.getByRole('columnheader', { name: 'SKU', exact: true })).toBeVisible()
+  await expect(row(asin).getByRole('cell').nth(2)).toContainText(/0036000291452.*Codice storico/)
+  await expect(row('B0EXAMPLE2').getByRole('cell').nth(2)).toHaveText('96385074')
+  for (const item of rows.slice(2)) {
+    await expect(row(item.asin).getByRole('cell').nth(2)).toHaveText('—')
+    await expect(row(item.asin).getByRole('cell').nth(3)).toHaveText(item.sku)
+  }
+  const search = page.getByPlaceholder(/Cerca.*EAN/)
+  await search.fill(rows[0].sku)
+  await search.press('Enter')
+  await expect(page.getByRole('columnheader', { name: 'SKU', exact: true })).toHaveCount(0)
+  await row(asin).click()
+  await expect(page.getByText(asin + ' · EAN 0036000291452 · Codice storico')).toBeVisible()
+  expect(errors).toEqual([])
+})
+
+test('English product detail keeps an ordinary SKU distinct from an EAN', async ({ page }) => {
+  const errors = await setup(page)
+  await page.addInitScript(() => {
+    localStorage.setItem('language-storage', JSON.stringify({ state: { language: 'en' }, version: 0 }))
+  })
+  await page.route('**/analytics/per-product-performance?*', route => route.fulfill({ json: {
+    currency: 'EUR', total: 1, items: [{ asin, sku: 'ART-01', total_units: 1, total_revenue: 10 }],
+  } }))
+  await page.goto('/performance?tab=per-asin')
+  await expect(page.getByPlaceholder('Search by ASIN, SKU, EAN or title')).toBeVisible()
+  await expect(page.getByRole('columnheader', { name: 'SKU', exact: true })).toBeVisible()
+  await expect(page.getByRole('columnheader', { name: 'EAN', exact: true })).toHaveCount(0)
+  await page.getByRole('row', { name: /ART-01/ }).click()
+  await expect(page.getByText(asin + ' · SKU ART-01')).toBeVisible()
+  const link = page.getByRole('link', { name: /Open on Amazon.*IT/ })
+  await expect(link).toHaveAttribute('href', 'https://www.amazon.it/dp/' + asin)
+  await expect(link).toHaveAttribute('target', '_blank')
+  await expect(link).toHaveAttribute('rel', 'noopener noreferrer')
+  expect(errors).toEqual([])
+})
+
+test('product links follow the account scope and offer each supported Amazon store once', async ({ page }) => {
+  const errors = await setup(page)
+  const profiles = ['IT', 'GB', 'UK', 'BE', 'FR', 'untrusted.test'].map((country, i) => ({
+    id: i ? '20000000-0000-4000-8000-00000000000' + i : id,
+    account_name: 'Test ' + country, marketplace_country: country, account_type: 'seller', is_active: country !== 'FR',
+  }))
+  await page.route('**/api/v1/accounts', route => route.fulfill({ json: profiles }))
+  await page.route('**/analytics/ads-vs-organic?*', route =>
+    route.fulfill({ json: { summary: {}, time_series: [] } }))
+  await page.route('**/analytics/per-product-performance?*', route => route.fulfill({ json: {
+    currency: 'EUR', total: 1, items: [{ asin, title: 'Test product', total_units: 1, total_revenue: 10 }],
+  } }))
+  await page.goto('/analytics/product/' + asin.toLowerCase())
+  const links = page.getByRole('link', { name: /Apri su Amazon/ })
+  await expect(links).toHaveCount(1)
+  await expect(links).toHaveAttribute('href', 'https://www.amazon.it/dp/' + asin)
+  await page.getByRole('button', { name: 'Test IT', exact: true }).click()
+  await page.locator('label').filter({ hasText: 'Test IT' }).click()
+  await page.keyboard.press('Escape')
+  await expect(links).toHaveCount(3)
+  await expect(page.getByRole('link', { name: /Apri su Amazon.*UK/ })).toHaveAttribute('href', 'https://www.amazon.co.uk/dp/' + asin)
+  await expect(page.getByRole('link', { name: /Apri su Amazon.*BE/ })).toHaveAttribute('href', 'https://www.amazon.com.be/dp/' + asin)
+  await page.goto('/analytics/product/INVALID')
+  await expect(page.getByRole('heading', { name: 'INVALID' })).toBeVisible()
+  await expect(links).toHaveCount(0)
+  expect(errors).toEqual([])
+})
+
+test('Vendor EAN from Listings and orders stays searchable and keeps its source on drilldown', async ({ page }) => {
+  const errors = await setup(page, true)
+  const rows = [
+    { asin, sku: 'OLD-1', historical_sku: true, total_units: 1, total_revenue: 125 },
+    { asin: 'B0EXAMPLE2', total_units: 1, total_revenue: 90 },
+  ]
+  await page.route('**/analytics/per-product-performance?*', route => {
+    const params = new URL(route.request().url()).searchParams
+    const query = params.get('asin') ?? params.get('search')
+    const items = query ? rows.filter(row => row.asin === query) : rows
+    return route.fulfill({ json: {
+      currency: 'EUR', total: items.length, vendor_only: true, vendor_po_available: true,
+      vendor_listings_available: true, items,
+    } })
+  })
+  await page.route('**/analytics/vendor-listing-identifiers', route =>
+    route.fulfill({ json: { identifiers: { [asin]: '4006381333931' } } }))
+  await page.route('**/analytics/vendor-po-identifiers?*', route =>
+    route.fulfill({ json: { start_date: start, end_date: end, identifiers: { B0EXAMPLE2: '0036000291452' } } }))
+  await page.goto('/performance?tab=per-product')
+  await page.getByRole('button', { name: /Verifica.*Amazon/ }).click()
+  await expect(page.getByRole('columnheader', { name: 'EAN', exact: true })).toBeVisible()
+  await expect(page.getByRole('row', { name: /B0EXAMPLE1/ })).toContainText(/4006381333931.*Amazon Listings/)
+  await page.getByRole('button', { name: /Controlla gli ordini di acquisto/ }).click()
+  await expect(page.getByRole('row', { name: /B0EXAMPLE2/ })).toContainText(/0036000291452.*ordine Vendor/)
+  const search = page.getByPlaceholder(/Cerca.*EAN/)
+  await search.fill('4006381333931')
+  await search.press('Enter')
+  await expect(page.getByRole('row', { name: /B0EXAMPLE2/ })).toHaveCount(0)
+  await page.getByRole('row', { name: /B0EXAMPLE1/ }).click()
+  await expect(page.getByText(/B0EXAMPLE1 · EAN 4006381333931 · .*Amazon Listings/)).toBeVisible()
+  await page.goBack()
+  await page.getByRole('row', { name: /B0EXAMPLE2/ }).click()
+  await expect(page.getByText(/B0EXAMPLE2 · EAN 0036000291452 · Codice storico da ordine Vendor/)).toBeVisible()
   expect(errors).toEqual([])
 })
 
@@ -316,18 +435,18 @@ test('Vendor Listings checks the visible page on request and keeps current, hist
     await route.fulfill({ json: { identifiers: { [asin]: 'L-1', B0EXAMPLE2: 'L-2', B0EXAMPLE3: 'L-3', B0EXAMPLE6: 'l-3' } } })
   })
   await page.goto('/performance?tab=per-product')
-  const lookup = page.getByRole('button', { name: 'Verifica gli SKU su Amazon' })
+  const lookup = page.getByRole('button', { name: 'Verifica i codici su Amazon' })
   const orders = page.getByRole('button', { name: /Controlla gli ordini di acquisto/ })
   await expect(lookup).toBeVisible()
   await expect(orders).toHaveCount(0)
   expect(requests).toHaveLength(0)
   await lookup.click()
-  await expect(page.getByText(/SKU Amazon verificati.*2\/4/)).toBeVisible()
+  await expect(page.getByText(/Codici Amazon verificati.*2\/4/)).toBeVisible()
   await expect(page.getByRole('row', { name: /B0EXAMPLE1/ })).toContainText('L-1')
   await expect(page.getByRole('row', { name: /B0EXAMPLE2/ })).toContainText('CAT-2')
   await expect(page.getByRole('row', { name: /B0EXAMPLE3/ })).toContainText('L-3')
   await expect(page.getByRole('row', { name: /B0EXAMPLE4/ })).toContainText('OLD-4')
-  await expect(page.getByText('SKU da Amazon Listings')).toHaveCount(2)
+  await expect(page.getByText('Amazon Listings', { exact: true })).toHaveCount(2)
   await expect(page.getByText('Codice storico', { exact: true })).toHaveCount(1)
   await expect(orders).toBeVisible()
   const search = page.getByPlaceholder(/Cerca ASIN, SKU/)
@@ -339,7 +458,7 @@ test('Vendor Listings checks the visible page on request and keeps current, hist
   await search.press('Enter')
   await expect(lookup).toBeVisible()
   await lookup.click()
-  await expect(page.getByText(/SKU Amazon verificati.*0\/1/)).toBeVisible()
+  await expect(page.getByText(/Codici Amazon verificati.*0\/1/)).toBeVisible()
   await search.fill('B0EXAMPLE3')
   await search.press('Enter')
   await expect(page.getByRole('row', { name: /B0EXAMPLE3/ })).toContainText('OLD-3')
@@ -577,4 +696,40 @@ test('observed spend comparison only enables console checks for documented perio
   await expect(page.getByText('Inserisci un importo valido.')).toBeVisible()
   expect(actions).toEqual([])
   expect(errors).toEqual([])
+})
+
+test('partial reports show Ads and organic shares for the common dates without conflicting empty KPIs', async ({ page }) => {
+  await setup(page, true, {
+    granularity: 'monthly', retail_coverage: 'partial', ads_coverage: 'full',
+    summary: { ...common, total_sales: metric(800), ad_sales: metric(310), organic_sales: metric(null),
+      ad_share_pct: metric(null), organic_share_pct: metric(null) },
+  })
+  await page.goto('/performance?tab=ads-vs-organic')
+  await expect(page.getByText(/Giorni confrontabili.*10 su 16/)).toBeVisible()
+  await expect(page.getByText('% da Ads', { exact: true }).locator('..')).toContainText('25,0%')
+  await expect(page.getByText('% Organico', { exact: true }).locator('..')).toContainText('75,0%')
+  await expect(page.getByText('Vendite organiche stimate').locator('..')).toContainText('600,00')
+  await expect(page.getByText('Vendite advertising', { exact: true }).last().locator('..')).toContainText('310,00')
+  await expect(page.getByText('n/d', { exact: true })).toHaveCount(0)
+})
+
+test('hidden Vendor Analytics bookmarks show the overview and never request a Vendor report', async ({ page }) => {
+  test.skip(process.env.VITE_VENDOR_ANALYTICS === 'true', 'Only runs when the Vendor tab is hidden')
+  await setup(page, true)
+  const requests: string[] = []
+  page.on('request', req => { if (req.url().includes('/reports/vendor-insights/')) requests.push(req.url()) })
+  await page.goto('/performance?tab=vendor-insights&account_id=' + id)
+  await expect(page.getByRole('tab', { name: 'Panoramica' })).toHaveAttribute('aria-selected', 'true')
+  await expect(page.getByRole('tab', { name: 'Vendor Analytics' })).toHaveCount(0)
+  await expect(page.getByText('Unità vendute', { exact: true })).toBeVisible()
+  expect(requests).toEqual([])
+})
+
+test('performance navigation has a tab for search terms', async ({ page }) => {
+  await setup(page)
+  await page.goto('/performance')
+  const tab = page.getByRole('tab', { name: 'Termini di ricerca' })
+  await expect(tab).toBeVisible()
+  await tab.click()
+  await expect(page).toHaveURL(/tab=search-terms/)
 })

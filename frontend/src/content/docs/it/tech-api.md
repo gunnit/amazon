@@ -1,7 +1,7 @@
 # API surface
 > Generated from the source by `backend/scripts/gen_tech_docs.py`. Re-run it after changing the code; do not edit this page by hand.
 
-186 endpoints across 16 routers, all under `/api/v1`.
+215 endpoints across 21 routers, all under `/api/v1`.
 
 ## accounts
 
@@ -13,6 +13,8 @@ Prefix `/accounts`.
 | POST | `/accounts` |
 | POST | `/accounts/oauth/start` |
 | GET | `/accounts/oauth/callback` |
+| GET | `/accounts/{account_id}/vendor-reconnect` |
+| POST | `/accounts/{account_id}/vendor-reconnect/{candidate_id}/activate` |
 | GET | `/accounts/summary` |
 | POST | `/accounts/advertising/profiles` |
 | GET | `/accounts/{account_id}` |
@@ -24,6 +26,33 @@ Prefix `/accounts`.
 | POST | `/accounts/{account_id}/backfill` |
 | POST | `/accounts/backfill-all` |
 | GET | `/accounts/{account_id}/status` |
+
+## ads_automation
+
+Prefix `/ads-automation`.
+
+| Method | Path |
+| --- | --- |
+| GET | `/ads-automation/{account_id}` |
+| GET | `/ads-automation/{account_id}/{campaign_id}` |
+| GET | `/ads-automation/{account_id}/{campaign_id}/schema` |
+| POST | `/ads-automation/{account_id}/{campaign_id}/evidence` |
+| POST | `/ads-automation/{account_id}/{campaign_id}/policy` |
+| POST | `/ads-automation/{account_id}/{campaign_id}/preview` |
+| POST | `/ads-automation/{account_id}/{campaign_id}/approve` |
+| POST | `/ads-automation/{account_id}/{campaign_id}/undo` |
+
+## ads_execution
+
+Prefix `/ads-execution`.
+
+| Method | Path |
+| --- | --- |
+| GET | `/ads-execution` |
+| POST | `/ads-execution/evidence` |
+| POST | `/ads-execution/preview` |
+| POST | `/ads-execution/confirm` |
+| POST | `/ads-execution/undo` |
 
 ## alerts
 
@@ -56,13 +85,17 @@ Prefix `/analytics`.
 | GET | `/analytics/trends` |
 | GET | `/analytics/returns` |
 | GET | `/analytics/comparison` |
+| GET | `/analytics/search-terms` |
 | GET | `/analytics/top-performers` |
+| POST | `/analytics/vendor-listing-identifiers` |
+| GET | `/analytics/vendor-po-identifiers` |
 | GET | `/analytics/per-product-performance` |
 | GET | `/analytics/product-trends` |
 | GET | `/analytics/product-trends/insights` |
 | GET | `/analytics/orders-by-hour` |
 | GET | `/analytics/advertising` |
 | GET | `/analytics/advertising/campaigns/{campaign_id}` |
+| POST | `/analytics/advertising/campaigns/{campaign_id}/history` |
 | GET | `/analytics/admin/data-health` |
 | GET | `/analytics/today` |
 | GET | `/analytics/profitability` |
@@ -104,6 +137,7 @@ Prefix `/brand-analysis`.
 | POST | `/brand-analysis/helium10/connect` |
 | POST | `/brand-analysis/helium10/connect/complete` |
 | GET | `/brand-analysis/helium10/markets` |
+| POST | `/brand-analysis/helium10/market-snapshot` |
 | POST | `/brand-analysis` |
 | GET | `/brand-analysis` |
 | POST | `/brand-analysis/{job_id}/upload/{year}` |
@@ -187,6 +221,7 @@ Prefix `/catalog-monitor`.
 | POST | `/catalog-monitor/changes/refresh-feed` |
 | GET | `/catalog-monitor/export` |
 | POST | `/catalog-monitor/bulk/upload` |
+| GET | `/catalog-monitor/new-items/product-types` |
 | GET | `/catalog-monitor/new-items/template` |
 | POST | `/catalog-monitor/new-items/upload` |
 
@@ -198,6 +233,7 @@ Prefix `/competitors`.
 | --- | --- |
 | GET | `/competitors` |
 | POST | `/competitors` |
+| POST | `/competitors/helium10/reviews` |
 | DELETE | `/competitors/{competitor_id}` |
 | GET | `/competitors/{competitor_id}/history` |
 
@@ -252,6 +288,25 @@ Prefix `/google-sheets`.
 | POST | `/google-sheets/syncs/{sync_id}/run-now` |
 | GET | `/google-sheets/syncs/{sync_id}/runs` |
 
+## helium_research
+
+Prefix `/brand-analysis`.
+
+| Method | Path |
+| --- | --- |
+| POST | `/brand-analysis/helium10/research` |
+
+## history
+
+Prefix `/history`.
+
+| Method | Path |
+| --- | --- |
+| GET | `/history/coverage` |
+| GET | `/history/{account_id}/archive` |
+| POST | `/history/{account_id}/archive` |
+| POST | `/history/{account_id}/recover` |
+
 ## market_research
 
 Prefix `/market-research`.
@@ -300,3 +355,12 @@ Prefix `/reports`.
 | GET | `/reports/schedules/{schedule_id}/runs` |
 | POST | `/reports/schedules/{schedule_id}/run-now` |
 | GET | `/reports/schedules/runs/{run_id}/download` |
+
+## vendor_insights
+
+Prefix `/reports`.
+
+| Method | Path |
+| --- | --- |
+| GET | `/reports/vendor-insights/{account_id}` |
+| POST | `/reports/vendor-insights/{account_id}` |

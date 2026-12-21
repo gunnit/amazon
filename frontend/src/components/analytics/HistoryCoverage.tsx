@@ -99,6 +99,9 @@ export function HistoryCoverage({ accountIds, dateRange }: { accountIds: string[
     <details open={open} onToggle={e => setOpen(e.currentTarget.open)}>
       <summary className="cursor-pointer font-semibold">
         {it ? 'Copertura dello storico dal 1° gennaio 2024' : 'History coverage since 1 January 2024'}
+        {admin && <span className="ml-3 inline-block text-sm font-medium text-primary">
+          {it ? 'Importa report vendite CSV' : 'Import sales report CSV'}
+        </span>}
       </summary>
       <p className="my-3 text-sm text-muted-foreground">
         {it ? 'Giorni documentati fino a oggi per gli account selezionati. Un giorno senza report non equivale a zero vendite. Le finestre di recupero dipendono dai permessi e dalla disponibilità su Amazon.'

@@ -82,3 +82,34 @@ for (const verified of [false, true]) {
     }
   })
 }
+
+test('returns show the catalogue title beside its ASIN and retain items without a title', async ({ page }) => {
+  const id = '10000000-0000-4000-8000-000000000002'
+  await page.addInitScript(() => localStorage.setItem('access_token', 'local-test-token'))
+  await page.route('**/api/v1/**', async route => {
+    const { pathname } = new URL(route.request().url())
+    let json: unknown = []
+    if (pathname.endsWith('/auth/me')) json = { id, email: 'qa@example.test', is_active: true }
+    if (pathname.endsWith('/auth/organization')) json = { id, name: 'Test', role: 'admin' }
+    if (pathname.endsWith('/accounts')) json = [{
+      id, account_name: 'Vendor', account_type: 'vendor', marketplace_country: 'IT', is_active: true,
+    }]
+    if (pathname.endsWith('/analytics/returns')) json = {
+      summary: { coverage: 'partial', total_returns: 6, sources: ['vendor_sourcing'], missing_marketplaces: [] },
+      return_rate_over_time: [], reason_breakdown: [], top_asins_by_return_rate: [],
+      top_asins_by_returns: [
+        { asin: 'B000123456', title: 'Biscotti al cacao', sku: '4006381333931', quantity_returned: 4 },
+        { asin: 'B000123457', title: null, sku: 'SHOP-123', quantity_returned: 2 },
+      ],
+    }
+    await route.fulfill({ json })
+  })
+  await page.goto('/performance?tab=returns')
+  const item = page.getByRole('row').filter({ hasText: 'B000123456' })
+  await expect(item).toContainText('Biscotti al cacao')
+  await expect(item).toContainText('EAN 4006381333931')
+  await expect(item.getByRole('link', { name: 'B000123456' })).toHaveAttribute('href', '/analytics/product/B000123456')
+  const unlisted = page.getByRole('row').filter({ hasText: 'B000123457' })
+  await expect(unlisted).toContainText('SKU SHOP-123')
+  await expect(unlisted).not.toContainText('Biscotti al cacao')
+})

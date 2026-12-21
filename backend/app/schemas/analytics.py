@@ -24,6 +24,8 @@ class DashboardKPIs(BaseModel):
     total_units: MetricValue
     total_orders: MetricValue
     average_order_value: MetricValue
+    average_unit_revenue: float | None = None
+    units_per_reporting_day: float | None = None
     return_rate: MetricValue
     total_ad_spend: MetricValue
     roas: MetricValue
@@ -107,6 +109,7 @@ class ReturnReasonBreakdown(BaseModel):
 class ReturnAsinMetric(BaseModel):
     """Per-ASIN returns aggregate."""
     asin: str
+    title: Optional[str] = None
     sku: Optional[str] = None
     quantity_returned: int
     primary_reason: Optional[str] = None
@@ -269,6 +272,25 @@ class ProductPerformance(BaseModel):
     # …falling back to a fee estimate at the current price when absent.
     estimated_fees: Optional[float] = None
     margin_source: Optional[str] = None
+
+
+class ProductSearchTerm(BaseModel):
+    account_id: UUID
+    marketplace_country: str
+    week_start: date
+    week_end: date
+    department: str
+    search_term: str
+    search_frequency_rank: int | None
+    asin: str
+    rank: int | None
+    click_share: float | None = Field(ge=0, le=100, description="Percentage of clicks on this ASIN")
+    conversion_share: float | None = Field(ge=0, le=100, description="Percentage of conversions on this ASIN")
+
+
+class ProductSearchTerms(BaseModel):
+    items: list[ProductSearchTerm]
+    total: int
 
 
 class TopPerformers(BaseModel):

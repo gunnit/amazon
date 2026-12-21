@@ -81,6 +81,9 @@ import TrendInsightsCard from '@/components/analytics/TrendInsightsCard'
 import { PerProductPerformanceTable } from '@/components/analytics/PerProductPerformanceTable'
 import { ComparableSales } from '@/components/analytics/ComparableSales'
 import { salesComparison } from '@/lib/adMetrics'
+import { getProductCodeType } from '@/lib/productCode'
+import { SearchTerms } from '@/components/analytics/SearchTerms'
+import { PerformanceSummary } from '@/components/analytics/PerformanceSummary'
 import { HistoryCoverage } from '@/components/analytics/HistoryCoverage'
 import { knownReturnDetail, returnDetails } from '@/lib/returnDetails'
 import { ReturnsCoverageNote } from '@/components/analytics/ReturnsCoverageNote'
@@ -101,7 +104,7 @@ import type {
   SalesAggregated,
 } from '@/types'
 
-type PerformanceTab = 'overview' | 'per-product' | 'returns' | 'ads-vs-organic' | 'inventory' | 'vendor-insights' | 'export'
+type PerformanceTab = 'overview' | 'per-product' | 'returns' | 'ads-vs-organic' | 'search-terms' | 'inventory' | 'vendor-insights' | 'export'
 
 const ALL_ASINS_VALUE = '__all_asins__'
 const RETURN_REASON_COLORS = CHART_SERIES
@@ -110,6 +113,8 @@ const VENDOR_COLOR = CHART_SERIES[2]
 type SalesRow = SalesAggregated & { origin: 'seller' | 'vendor' }
 
 // Map old ?tab= deep-links and origin pages onto the merged tab set.
+const vendorAnalyticsEnabled = import.meta.env.VITE_VENDOR_ANALYTICS === 'true'
+
 const TAB_ALIASES: Record<string, PerformanceTab> = {
   overview: 'overview',
   panoramica: 'overview',
@@ -121,11 +126,12 @@ const TAB_ALIASES: Record<string, PerformanceTab> = {
   returns: 'returns',
   resi: 'returns',
   'ads-vs-organic': 'ads-vs-organic',
+  'search-terms': 'search-terms',
   advertising: 'ads-vs-organic',
   pubblicita: 'ads-vs-organic',
   inventory: 'inventory',
   inventario: 'inventory',
-  'vendor-insights': 'vendor-insights',
+  'vendor-insights': vendorAnalyticsEnabled ? 'vendor-insights' : 'overview',
   export: 'export',
 }
 
@@ -476,7 +482,10 @@ function PanoramicaTab({
     enabled: active && isMixed && hasVendor,
   })
 
-  const { data: topPerformers, isLoading: topPerformersLoading } = useQuery({
+  // Prioritize sales and avoid overlapping retries of large product queries.
+  const salesReady = active && !!combinedSales && !salesError &&
+    (!isMixed || (!!sellerSales && !!vendorSales && !sellerError && !vendorError))
+  const { data: topPerformers, isFetching: fetchingTop, isError: topError, refetch: retryTop } = useQuery({
     queryKey: ['top-performers', dateRange, accountIds],
     queryFn: () => analyticsApi.getTopPerformers({
       start_date: dateRange.start,
@@ -484,7 +493,8 @@ function PanoramicaTab({
       limit: 10,
       account_ids: accountIds.length > 0 ? accountIds : undefined,
     }),
-    enabled: active,
+    enabled: salesReady,
+    retry: false,
   })
 
   const salesSplit = useSalesSplit({ active, dateRange, accountIds })
@@ -503,7 +513,7 @@ function PanoramicaTab({
   const hourlyAvailable = hourlyCoverage !== 'none' && (hasHourlySeller || hasHourlyVendor)
   const timezone = ordersByHour?.[0]?.timezone
 
-  const { data: kpis, isLoading: kpisLoading } = useQuery({
+  const { data: kpis, isLoading: kpisLoading, isError: kpisError, refetch: retryKpis } = useQuery({
     queryKey: ['dashboard-kpis-analytics', dateRange, accountIds],
     queryFn: () => analyticsApi.getDashboard({
       start_date: dateRange.start,
@@ -525,7 +535,8 @@ function PanoramicaTab({
       language,
       limit: 100,
     }),
-    enabled: active,
+    enabled: salesReady && !fetchingTop,
+    retry: false,
   })
 
   const { data: productTrendInsights, isFetching: productTrendInsightsFetching } = useQuery({
@@ -540,7 +551,8 @@ function PanoramicaTab({
       language,
       limit: 100,
     }),
-    enabled: active && (productTrends?.summary.eligible_products ?? 0) > 0,
+    enabled: salesReady && !fetchingTop && (productTrends?.summary.eligible_products ?? 0) > 0,
+    retry: false,
   })
 
   const handleTrendSort = (sortKey: TrendSortKey) => {
@@ -598,10 +610,6 @@ function PanoramicaTab({
   const overviewLoadingStates = [
     isLoading,
     isMixed && (sellerSalesLoading || vendorSalesLoading),
-    topPerformersLoading,
-    hourlyLoading,
-    kpisLoading,
-    productTrendsLoading,
   ]
   const completedRequests = overviewLoadingStates.filter((loading) => !loading).length
   const loadingProgress = (completedRequests / overviewLoadingStates.length) * 100
@@ -1025,7 +1033,9 @@ function PanoramicaTab({
         </CardHeader>
         <CardContent>
           <div className="h-[300px]">
-            {topProductsChartData.length > 0 ? (
+            {topError ? <QueryError message={t('analytics.summary.topError')} retry={retryTop} />
+              : fetchingTop && !topPerformers ? <p role="status">{t('common.loading')}</p>
+              : topProductsChartData.length > 0 ? (
               <ResponsiveContainer width="100%" height="100%">
                 <BarChart
                   data={topProductsChartData}
@@ -1088,6 +1098,7 @@ function PanoramicaTab({
         </CardHeader>
         <CardContent>
           {hourlyError ? <QueryError message={t('analytics.hourly.error')} retry={retryHourly} />
+            : hourlyLoading ? <p role="status">{t('common.loading')}</p>
             : hourlyAvailable ? (
             <div className="space-y-2">
               {hourlyCoverage !== 'full' && <p className="text-sm text-muted-foreground">{t('analytics.hourly.partial')}</p>}
@@ -1138,44 +1149,11 @@ function PanoramicaTab({
         </CardContent>
       </Card>
 
-      <Card>
-        <CardHeader>
-          <CardTitle>{t('analytics.performanceSummary')}</CardTitle>
-          <CardDescription>{t('analytics.keyMetrics')}</CardDescription>
-        </CardHeader>
-        <CardContent>
-          <div className="grid grid-cols-1 gap-4 md:grid-cols-4">
-            <div className="space-y-2">
-              <p className="text-sm text-muted-foreground">{t('analytics.avgOrderValue')}</p>
-              <p className="text-2xl font-bold">
-                {kpis?.average_order_value.is_available && kpis.currency && kpis.average_order_value.value != null
-                  ? formatCurrency(kpis.average_order_value.value, kpis.currency)
-                  : unavailable}
-              </p>
-            </div>
-            <div className="space-y-2">
-              <p className="text-sm text-muted-foreground">{t('analytics.conversionRate')}</p>
-              <p className="text-2xl font-bold">
-                {kpis?.conversion_rate.is_available && kpis.conversion_rate.value != null
-                  ? formatPercentValue(kpis.conversion_rate.value)
-                  : unavailable}
-              </p>
-            </div>
-            <div className="space-y-2">
-              <p className="text-sm text-muted-foreground">{t('analytics.returnRate')}</p>
-              <p className="text-2xl font-bold">
-                {kpis?.return_rate.is_available && kpis.return_rate.value != null
-                  ? formatPercentValue(kpis.return_rate.value)
-                  : unavailable}
-              </p>
-            </div>
-            <div className="space-y-2">
-              <p className="text-sm text-muted-foreground">{t('analytics.activeProducts')}</p>
-              <p className="text-2xl font-bold">{kpis?.active_asins != null ? formatNumber(kpis.active_asins) : unavailable}</p>
-            </div>
-          </div>
-        </CardContent>
-      </Card>
+      {kpisError ? <QueryError message={t('dashboard.kpiLoadError')} retry={retryKpis} />
+        : kpisLoading ? <p role="status">{t('common.loading')}</p>
+        : kpis && <PerformanceSummary kpis={kpis} vendor={vendorOnly} mixed={isMixed}
+            accounts={inScopeAccounts.length} reportedDays={reportedDays} expectedDays={expectedDays}
+            sellerSales={sellerSales} vendorSales={vendorSales} />}
 
       <Card>
         <CardHeader>
@@ -1187,13 +1165,15 @@ function PanoramicaTab({
             </div>
             <Badge variant="outline">
               {t('analytics.eligibleProducts', {
-                count: trendsError ? '—' : productTrends?.summary?.eligible_products ?? 0,
+                count: trendsError || !productTrends ? '—' : productTrends?.summary?.eligible_products ?? 0,
               })}
             </Badge>
           </div>
         </CardHeader>
         <CardContent className="space-y-4">
-          {trendsError ? <QueryError message={t('analytics.trendError')} retry={retryTrends} /> : productTrends?.summary?.eligible_products ? (
+          {trendsError ? <QueryError message={t('analytics.trendError')} retry={retryTrends} />
+            : productTrendsLoading || (fetchingTop && !productTrends) ? <p role="status">{t('common.loading')}</p>
+            : productTrends?.summary?.eligible_products ? (
             <>
               <div className="grid grid-cols-1 gap-4 md:grid-cols-3 xl:grid-cols-6">
                 <div className="rounded-lg border p-4">
@@ -1518,7 +1498,6 @@ function PanoramicaTab({
           }
         />
       )}
-      <HistoryCoverage accountIds={accountIds} dateRange={dateRange} />
     </div>
   )
 }
@@ -1555,6 +1534,7 @@ function ResiTab({ active, dateRange, accountIds }: TabProps) {
   const returnTrendAxisMax = getChartAxisMax(
     returnTrendChartData.map((point) => point.returned_units || 0)
   )
+  const showReturnTitle = returnsAnalytics?.top_asins_by_returns?.some(item => item.title)
   const highestReturnRateAsin = returnsAnalytics?.top_asins_by_return_rate?.[0]
 
   if (returnsError) return <QueryError message={t('reports.returnsError')} retry={retryReturns} />
@@ -1595,6 +1575,7 @@ function ResiTab({ active, dateRange, accountIds }: TabProps) {
         {highestReturnRateAsin && <div className="rounded-lg border p-4">
           <p className="text-sm text-muted-foreground">{t('analytics.returns.highestRateAsin')}</p>
           <p className="mt-2 text-2xl font-bold">{highestReturnRateAsin.asin}</p>
+          {highestReturnRateAsin.title && <p className="text-sm">{highestReturnRateAsin.title}</p>}
           <p className="mt-1 text-sm text-muted-foreground">{formatOptionalPercent(highestReturnRateAsin.return_rate)}</p>
         </div>}
       </div>
@@ -1755,6 +1736,7 @@ function ResiTab({ active, dateRange, accountIds }: TabProps) {
                 <thead>
                   <tr className="border-b">
                     <th className="px-2 py-3 text-left font-medium">{t('reports.asin')}</th>
+                    {showReturnTitle && <th className="px-2 py-3 text-left font-medium">{t('reports.product')}</th>}
                     <th className="px-2 py-3 text-right font-medium">{t('analytics.returns.quantityReturned')}</th>
                     {showReason && <th className="px-2 py-3 text-left font-medium">{t('analytics.returns.primaryReason')}</th>}
                     {showDisposition && <th className="px-2 py-3 text-left font-medium">{t('analytics.returns.disposition')}</th>}
@@ -1765,11 +1747,16 @@ function ResiTab({ active, dateRange, accountIds }: TabProps) {
                   {returnsAnalytics.top_asins_by_returns.map((item) => (
                     <tr key={item.asin} className="border-b last:border-0">
                       <td className="px-2 py-3 align-top">
-                        <div className="font-mono">{item.asin}</div>
+                        <Link className="font-mono text-primary hover:underline" to={'/analytics/product/' + encodeURIComponent(item.asin)}>
+                          {item.asin}
+                        </Link>
                         {item.sku && (
-                          <div className="text-xs text-muted-foreground">{item.sku}</div>
+                          <div className="text-xs text-muted-foreground">{getProductCodeType(item.sku)} {item.sku}</div>
                         )}
                       </td>
+                      {showReturnTitle && <td className="min-w-40 max-w-sm break-words px-2 py-3 align-top">
+                        {item.title || '—'}
+                      </td>}
                       <td className="px-2 py-3 text-right align-top">
                         {formatNumber(item.quantity_returned)}
                       </td>
@@ -1856,6 +1843,11 @@ function AdsVsOrganicTab({
   const hasRetailReports = retail === 'full' || retail === 'partial'
   const hasAdsReports = ads === 'full' || ads === 'partial'
   const { full: fullCoverage, excess, split: hasAdsSplit, separate } = salesComparison(adsVsOrganicData)
+  // Partial reports already show the three derived metrics in the card
+  // for matching dates. The independent source totals below cannot replace them.
+  const matchedDays = !fullCoverage && (adsVsOrganicData?.comparable_days ?? 0) > 0 &&
+    !!adsVsOrganicData?.comparable_summary && !!currency && adsVsOrganicData.granularity !== 'mixed' &&
+    (adsVsOrganicData.currencies?.length ?? 0) <= 1
   const hasAdsShare = hasAdsSplit && (adsVsOrganicData?.summary.total_sales.value ?? 0) > 0
   const periodLabel = t('analytics.vsPreviousPeriod')
   const adsComparisonLabel = ads === 'full' && adsVsOrganicData?.previous_ads_coverage === 'full' ? periodLabel : undefined
@@ -1971,7 +1963,7 @@ function AdsVsOrganicTab({
           comparisonLabel={adsComparisonLabel}
           partial={ads === 'partial'}
         />
-        {!excess && <>
+        {!excess && !matchedDays && <>
           <AdsVsOrganicKpiCard
             label={t('analytics.organicSales')}
             metric={hasAdsSplit ? adsVsOrganicData?.summary.organic_sales : undefined}
@@ -2345,7 +2337,7 @@ function InventarioTab({ active, accountIds }: TabProps) {
                   return (
                     <tr key={item.id} className="border-b last:border-0">
                       <td className="py-3 px-4 font-mono text-sm">{item.asin}</td>
-                      <td className="py-3 px-4">{item.title || item.sku || '-'}</td>
+                      <td className="py-3 px-4">{item.title || (item.sku ? getProductCodeType(item.sku) + ' ' + item.sku : '-')}</td>
                       {scopedInventoryAccounts.length > 1 && <td className="py-3 px-4">{account?.account_name ?? '—'}</td>}
                       <td className="py-3 px-4">{formatPeriodLabel(item.snapshot_date, 'day', language)}</td>
                       <td className="py-3 px-4 text-right">
@@ -2583,12 +2575,14 @@ export default function Performance() {
           <TabsTrigger value="per-product">{t('performance.perAsinTab')}</TabsTrigger>
           <TabsTrigger value="returns">{t('analytics.returnsTab')}</TabsTrigger>
           <TabsTrigger value="ads-vs-organic">{t('analytics.adsVsOrganicTab')}</TabsTrigger>
+          <TabsTrigger value="search-terms">{t('analytics.searchTermsTab')}</TabsTrigger>
           <TabsTrigger value="inventory">{t('reports.inventory')}</TabsTrigger>
-          <TabsTrigger value="vendor-insights">Vendor Analytics</TabsTrigger>
+          {vendorAnalyticsEnabled && <TabsTrigger value="vendor-insights">Vendor Analytics</TabsTrigger>}
           <TabsTrigger value="export">{t('performance.exportTab')}</TabsTrigger>
         </TabsList>
 
         <TabsContent value="overview" className="space-y-4">
+          <HistoryCoverage key={trendAccountIds.join(',')} accountIds={trendAccountIds} dateRange={dateRange} />
           <PanoramicaTab
             active={activeTab === 'overview'}
             dateRange={dateRange}
@@ -2629,6 +2623,10 @@ export default function Performance() {
           />
         </TabsContent>
 
+        <TabsContent value="search-terms">
+          <SearchTerms accountIds={trendAccountIds} dateRange={dateRange} />
+        </TabsContent>
+
         <TabsContent value="inventory">
           <InventarioTab
             key={JSON.stringify([trendAccountIds, reportsLowStockOnly])}
@@ -2638,13 +2636,13 @@ export default function Performance() {
           />
         </TabsContent>
 
-        <TabsContent value="vendor-insights">
+        {vendorAnalyticsEnabled && <TabsContent value="vendor-insights">
           {activeTab === 'vendor-insights' && !accountsFailed && (
             loadingAccounts ? <p role="status">{t('common.loading')}</p> : (
               <VendorReportPanel key={trendAccountIds.join(',')} accounts={allAccounts} selectedIds={trendAccountIds} />
             )
           )}
-        </TabsContent>
+        </TabsContent>}
 
         <TabsContent value="export" className="space-y-6">
           <ExportTab accountIds={trendAccountIds} />
