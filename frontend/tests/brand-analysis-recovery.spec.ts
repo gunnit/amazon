@@ -83,6 +83,9 @@ test('completed ASIN reports show selection, units and localized source limits',
     metrics: {
       total_units_sold_2025: 14733, market_share_2025: null,
       total_revenue_2024: 150, total_revenue_2025: 210,
+      report_scope: { selection: 'asin_list', account_type: 'vendor' },
+      content_health: { short_title_count: 1 },
+      top_5_asins: [{ asin: 'B0TEST0001', product_name: 'Product with a long name '.repeat(6), revenue_2025: 210 }],
       data_completeness: { missing_optional_fields_2025: ['buy_box_owner', 'reviews'] },
       capability_matrix: { product_pricing_available: false },
     },
@@ -90,6 +93,13 @@ test('completed ASIN reports show selection, units and localized source limits',
   await row.click()
   await expect(page.getByText('Il confronto riguarda i 2 ASIN selezionati.')).toBeVisible()
   await expect(page.getByText('14.733', { exact: true })).toBeVisible()
+  await expect(page.getByText('Unità spedite nel 2025')).toBeVisible()
+  await expect(page.getByText('Titoli brevi (1)')).toBeVisible()
+  for (const width of [390, 320]) {
+    await page.setViewportSize({ width, height: 850 })
+    await expect(page.getByText('B0TEST0001', { exact: true })).toBeVisible()
+    await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth)).toBe(width)
+  }
   await page.getByRole('tab', { name: 'Dati', exact: true }).click()
   await expect(page.getByText('Titolare della Buy Box', { exact: true })).toBeVisible()
   await expect(page.getByText('Prezzi dei prodotti', { exact: true })).toBeVisible()
@@ -175,8 +185,14 @@ test('a finished Market Tracker 360 report has no annual upload path', async ({ 
   const { row } = await openPage(page, {
     mode: 'helium10_mt360', account_id: null, status: 'completed', progress_pct: 100,
     progress_step: 'Complete', error_code: null, download_ready: true, completed_at: created,
+    metrics: {
+      prospect: { source: { scope: 'market', marketplace: 'IT', currency: 'EUR' } },
+      market_analysis: { status: 'not_available', limitation: 'Internal Amazon SP-API' },
+    },
   })
   await row.click()
+  await expect(page.getByText(/Il fatturato stimato comprende tutti i marchi/)).toBeVisible()
+  await expect(page.getByText(/SP-API/)).toHaveCount(0)
   await expect(page.getByRole('button', { name: 'Riesegui', exact: true })).toBeVisible()
   await expect(page.getByRole('tab', { name: /Carica export annuali/ })).toHaveCount(0)
   await expect(page.getByRole('button', { name: /Carica export annuali/ })).toHaveCount(0)

@@ -1990,6 +1990,11 @@ def calculate_brand_metrics(
         "La quota di mercato richiede un dataset di mercato a livello ASIN con il fatturato dei competitor. "
         "I dati interni Amazon sono limitati al brand/account e la ricerca a catalogo SP-API non espone un fatturato affidabile.",
     )
+    if export_2025.source_name == HELIUM10_MODE and not broad_market_available:
+        market_share_limitation = _lim(
+            "Brand share requires a selected brand and estimated sales from competing brands in the same market.",
+            "Per calcolare la quota occorrono un marchio selezionato e le vendite stimate dei concorrenti nello stesso mercato.",
+        )
 
     # Brand Analytics search-share signal (Brand Registry only). The search-terms
     # report exposes click share and conversion (purchase) share per term; we
