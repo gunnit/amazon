@@ -5,6 +5,7 @@ from celery.signals import setup_logging
 import os
 
 from app.config import settings
+from app.services.catalog_monitor.schedule import recovery_slots
 
 # Get Redis URL from environment
 CELERY_BROKER_URL = os.getenv("CELERY_BROKER_URL", "redis://localhost:6379/1")
@@ -178,6 +179,16 @@ celery_app.conf.beat_schedule = {
         "schedule": crontab(minute="*/30"),
     },
 }
+
+for index, (hour, minute) in enumerate(recovery_slots(
+    settings.CATALOG_SCAN_HOUR_UTC, settings.CATALOG_SCAN_MINUTE_UTC
+), start=1):
+    celery_app.conf.beat_schedule[f"catalog-monitor-recovery-{index}"] = {
+        "task": "workers.tasks.extraction.scan_catalogs",
+        "schedule": crontab(hour=hour, minute=minute),
+        "kwargs": {"recovery": True},
+        "options": {"expires": 600},
+    }
 
 if __name__ == "__main__":
     celery_app.start()

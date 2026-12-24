@@ -67,6 +67,7 @@ async def lifespan(app: FastAPI):
                 run_brand_intelligence_scan,
             )
             from app.services.catalog_monitor.scanner import run_catalog_scan_all
+            from app.services.catalog_monitor.schedule import recovery_slots
             from app.services.db_maintenance import run_partition_ensure
             from app.services.vendor_insight_runner import run_pending_vendor_insights
             from app.services.vendor_reconnect_verification import run_vendor_reconnect_verification
@@ -274,6 +275,15 @@ async def lifespan(app: FastAPI):
                 coalesce=True,
                 misfire_grace_time=3600,
             )
+            for index, (hour, minute) in enumerate(recovery_slots(
+                settings.CATALOG_SCAN_HOUR_UTC, settings.CATALOG_SCAN_MINUTE_UTC
+            ), start=1):
+                scheduler.add_job(
+                    run_catalog_scan_all,
+                    CronTrigger(hour=hour, minute=minute, timezone="UTC"),
+                    kwargs={"recovery": True}, id=f"catalog-monitor-recovery-{index}",
+                    max_instances=1, coalesce=True, misfire_grace_time=600,
+                )
             # Finalize brand-analysis jobs whose in-process thread was lost to a
             # web-process restart (deploy mid-run). Without this, such jobs hang
             # at "In preparazione" forever since there is no Celery beat in prod.

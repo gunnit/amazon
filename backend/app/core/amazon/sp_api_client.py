@@ -2644,6 +2644,41 @@ class SPAPIClient:
         response.raise_for_status()
         return response.json()
 
+    def fetch_schema_fields(self, url: str) -> tuple[list[str], list[str]]:
+        """Read only root requirements and property names for the catalogue scan.
+
+        Nested schemas, translations and enum lists can be large. Consume the
+        entire response to detect truncation before returning cacheable results.
+        """
+        import httpx
+        import ijson
+
+        required = set()
+        properties = set()
+        try:
+            with httpx.stream("GET", url, timeout=30) as response:
+                response.raise_for_status()
+                stream = _ReportReader(response.iter_bytes(chunk_size=65536))
+                events = ijson.parse(stream)
+                if next(events, None) != ("", "start_map", None):
+                    raise ValueError("Invalid product type schema")
+                for path, event, value in events:
+                    if path == "properties":
+                        if event == "map_key":
+                            properties.add(value)
+                        elif event not in ("start_map", "end_map"):
+                            raise ValueError("Invalid product type properties")
+                    elif path == "required" and event not in ("start_array", "end_array"):
+                        raise ValueError("Invalid product type requirements")
+                    elif path == "required.item":
+                        if event != "string":
+                            raise ValueError("Invalid required attribute")
+                        required.add(value)
+        except (ijson.JSONError, httpx.HTTPError):
+            # A signed URL from a failed download must never reach scan logs.
+            raise ValueError("Product type schema download failed") from None
+        return sorted(required), sorted(properties)
+
     # ---- Feeds ----
 
     def submit_json_listings_feed(self, document: Dict[str, Any]) -> str:

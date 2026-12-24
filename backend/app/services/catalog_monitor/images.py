@@ -42,26 +42,28 @@ def analyze_main_image(
     data: bytes, white_threshold: int = 245, border_ratio: float = 0.02
 ) -> ImageAnalysis:
     try:
-        img = Image.open(io.BytesIO(data))
-        if img.width * img.height > MAX_IMAGE_PIXELS:
-            return ImageAnalysis(False, 0.0, img.width, img.height, error="image_too_large")
-        # Downsample JPEGs during decoding on memory-constrained workers.
-        original_size = img.size
-        img.draft("RGB", (MAX_ANALYSIS_SIDE, MAX_ANALYSIS_SIDE))
-        img.load()
-        rgb = img.convert("RGB")
+        with Image.open(io.BytesIO(data)) as img:
+            width, height = img.size
+            if width * height > MAX_IMAGE_PIXELS:
+                return ImageAnalysis(False, 0.0, width, height, error="image_too_large")
+            if not width or not height:
+                return ImageAnalysis(False, 0.0, 0, 0, error="unreadable")
+            # draft downsamples JPEGs at decode time. For an already RGB
+            # image convert("RGB") would duplicate the full pixel buffer.
+            img.draft("RGB", (MAX_ANALYSIS_SIDE, MAX_ANALYSIS_SIDE))
+            img.load()
+            rgb = img if img.mode == "RGB" else img.convert("RGB")
+            if max(rgb.size) > MAX_ANALYSIS_SIDE:
+                scale = MAX_ANALYSIS_SIDE / max(rgb.size)
+                rgb = rgb.resize(
+                    (max(1, round(rgb.width * scale)), max(1, round(rgb.height * scale))),
+                    Image.BILINEAR,
+                )
+            if rgb is not img:
+                img.close()
     except (UnidentifiedImageError, OSError, ValueError, Image.DecompressionBombError):
         return ImageAnalysis(False, 0.0, 0, 0, error="unreadable")
 
-    width, height = original_size
-    if width == 0 or height == 0:
-        return ImageAnalysis(False, 0.0, 0, 0, error="unreadable")
-    if max(rgb.size) > MAX_ANALYSIS_SIDE:
-        scale = MAX_ANALYSIS_SIDE / max(rgb.size)
-        rgb = rgb.resize(
-            (max(1, round(rgb.width * scale)), max(1, round(rgb.height * scale))),
-            Image.BILINEAR,
-        )
     w, h = rgb.size
 
     # 255 where any channel is darker than the threshold, i.e. product pixels.

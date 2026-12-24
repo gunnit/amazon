@@ -187,10 +187,12 @@ def sync_brand_search_terms():
 
 
 @celery_app.task
-def scan_catalogs():
+def scan_catalogs(*, recovery=False):
     """Daily catalogue monitor scan of every account (R1-R3); also the listing-quality snapshots."""
     from app.services.catalog_monitor import scanner
 
+    if recovery:
+        return scanner.run_catalog_scan_all(recovery=True)
     return scanner.run_catalog_scan_all()
 
 

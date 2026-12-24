@@ -276,6 +276,42 @@ async def test_partial_progress_and_manual_rescan(account, session_factory, monk
 
 
 @pytest.mark.asyncio
+async def test_restart_recovery_uses_committed_observations_across_sessions(account, session_factory, monkeypatch):
+    acc, _ = account
+    now = datetime.now(timezone.utc)
+    day = now.date()
+    monkeypatch.setattr(scanner.settings, "CATALOG_SCAN_ACCOUNT_IDS", str(acc.id))
+    async with session_factory() as db:
+        assert await scanner._recovery_account_ids(db) == [acc.id]
+        assert await scanner._daily_remaining(db, acc.id, day) is None
+        db.add(ListingQualitySnapshot(account_id=acc.id, asin="B0TEST0001", snapshot_date=day, score=70))
+        repo = CatalogMonitorRepository(db)
+        for asin, stamp in [("B0TEST0002", now), ("B0TEST0003", now - timedelta(days=1))]:
+            await repo.open_or_touch_anomaly(
+                acc.id, asin, scanner.CATALOG_MISSING, scanner.CATALOG_ITEM_FIELD,
+                None, {"code": "NOT_FOUND"}, stamp,
+            )
+        await db.commit()
+
+    async with session_factory() as db:
+        assert await scanner._daily_remaining(db, acc.id, day) == ["B0TEST0003"]
+        assert await scanner._recovery_account_ids(db) == [acc.id]
+        monkeypatch.setattr(scanner.settings, "CATALOG_SCAN_ACCOUNT_IDS", str(uuid.uuid4()))
+        assert await scanner._recovery_account_ids(db) == []
+        monkeypatch.setattr(scanner.settings, "CATALOG_SCAN_ACCOUNT_IDS", str(acc.id))
+        db.add(ListingQualitySnapshot(account_id=acc.id, asin="B0TEST0003", snapshot_date=day, score=70))
+        await db.commit()
+
+    async with session_factory() as db:
+        assert await scanner._recovery_account_ids(db) == []
+        assert await scanner._daily_remaining(db, acc.id, day) == []
+        assert await scanner._daily_remaining(db, acc.id, day + timedelta(days=1)) is None
+        assert await db.scalar(select(func.count()).select_from(ListingQualitySnapshot).where(
+            ListingQualitySnapshot.account_id == acc.id,
+        )) == 2
+
+
+@pytest.mark.asyncio
 async def test_lock_released_after_exception(session_factory):
     aid = uuid.uuid4()
     with pytest.raises(RuntimeError):
@@ -287,3 +323,55 @@ async def test_lock_released_after_exception(session_factory):
             pass
 
     await asyncio.wait_for(reacquire(), timeout=5)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("committed", [1, 3])
+async def test_restart_before_family_pass_finishes_remaining_products_and_all_families(
+    account, session_factory, monkeypatch, committed
+):
+    acc, _ = account
+    monkeypatch.setattr(scanner.settings, "CATALOG_SCAN_ACCOUNT_IDS", str(acc.id))
+    asins = ["B0TEST0001", "B0TEST0002", "B0TEST0003"]
+    today = datetime.now(timezone.utc).date()
+    product_calls = []
+    family_calls = []
+
+    async def interrupt(self, account, selected):
+        assert selected is None
+        for asin in asins[:committed]:
+            self.db.add(ListingQualitySnapshot(account_id=acc.id, asin=asin, snapshot_date=today, score=55))
+        await self.db.commit()
+        raise RuntimeError("worker stopped")
+
+    async def product(self, run, row, prefetched=None):
+        product_calls.append(row.asin)
+        self.db.add(ListingQualitySnapshot(account_id=acc.id, asin=row.asin, snapshot_date=today, score=55))
+        await self.db.commit()
+
+    async def families(self, run, scanned, subset):
+        family_calls.append((scanned, subset))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(scanner.CatalogScanService, "scan_account", interrupt)
+        with pytest.raises(RuntimeError, match="worker stopped"):
+            await scanner._scan_account_by_id(acc.id, session_factory, scheduled=True)
+
+    async with session_factory() as db:
+        assert await scanner._recovery_account_ids(db) == [acc.id]
+
+    original = scanner.CatalogScanService.__init__
+
+    def offline(self, db, **kwargs):
+        original(self, db, client_factory=lambda *args: Client({}), sleep=lambda _: None, **kwargs)
+
+    monkeypatch.setattr(scanner.CatalogScanService, "__init__", offline)
+    monkeypatch.setattr(scanner.CatalogScanService, "_scan_product", product)
+    monkeypatch.setattr(scanner.CatalogScanService, "_check_families", families)
+    await scanner._scan_account_by_id(acc.id, session_factory, scheduled=True)
+    await scanner._scan_account_by_id(acc.id, session_factory, scheduled=True)
+    assert product_calls == asins[committed:]
+    assert family_calls == [(set(asins), False)]
+    async with session_factory() as db:
+        assert await scanner._recovery_account_ids(db) == []
+        assert await db.get(scanner.CatalogScanCheckpoint, acc.id) is None

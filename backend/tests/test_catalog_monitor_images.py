@@ -80,6 +80,20 @@ def test_large_image_reports_original_size():
     assert r.fill_ratio == pytest.approx(0.9, abs=0.02)
 
 
+def test_large_rgb_image_avoids_full_size_copy(monkeypatch):
+    data = _png((2000, 1500), (100, 100, 1899, 1399))
+    convert = Image.Image.convert
+
+    def checked_convert(img, *args, **kwargs):
+        assert max(img.size) <= images.MAX_ANALYSIS_SIDE
+        return convert(img, *args, **kwargs)
+
+    monkeypatch.setattr(Image.Image, "convert", checked_convert)
+    result = analyze_main_image(data)
+    assert result.error is None and result.white_background
+    assert result.fill_ratio == pytest.approx(0.9, abs=0.02)
+
+
 def test_unreadable_bytes_returns_error():
     r = analyze_main_image(b"not an image")
     assert (r.white_background, r.fill_ratio, r.width, r.height) == (False, 0.0, 0, 0)

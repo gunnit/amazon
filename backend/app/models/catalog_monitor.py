@@ -3,11 +3,12 @@ listing quality rules, Product Type Definition cache, image checks, API capabili
 from __future__ import annotations
 
 import uuid
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any, Optional
 
 from sqlalchemy import (
     Boolean,
+    Date,
     DateTime,
     Float,
     ForeignKey,
@@ -56,6 +57,17 @@ def _ts(nullable: bool = False) -> Mapped[datetime]:
     return mapped_column(
         DateTime(timezone=True), default=datetime.utcnow, nullable=nullable
     )
+
+
+class CatalogScanCheckpoint(Base):
+    """One unfinished scheduled pass per account. Product observations commit separately."""
+
+    __tablename__ = "catalog_scan_checkpoints"
+
+    account_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("amazon_accounts.id", ondelete="CASCADE"), primary_key=True
+    )
+    snapshot_date: Mapped[date] = mapped_column(Date, nullable=False)
 
 
 class ListingContentVersion(Base):
