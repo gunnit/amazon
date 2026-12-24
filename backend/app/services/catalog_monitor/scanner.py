@@ -132,6 +132,7 @@ class ScanSummary:
     aplus_read: int = 0
     listings_reasons: dict[str, int] = field(default_factory=dict)
     aplus_reasons: dict[str, int] = field(default_factory=dict)
+    failed_families: int = 0
 
     def record_reads(self, fetched: _Fetched) -> None:
         self.listings_read += int(fetched.listing_fetched)
@@ -765,6 +766,7 @@ class CatalogScanService:
                     )
                 await self.db.commit()
             except Exception as exc:  # noqa: BLE001 - one family never stops the scan
+                run.summary.failed_families += 1
                 run.summary.record_error(f"family {parent}", exc)
                 logger.warning("Variation check of %s failed: %s", parent, exc)
                 continue
@@ -956,9 +958,12 @@ async def _scan_account_by_id(
                 db.add(checkpoint)
             checkpoint.snapshot_date = day
             await db.commit()
-            service = CatalogScanService(db, today=lambda: day, recover_families=interrupted)
+            # An earlier worker can have committed only some products before
+            # checkpoints were introduced. Include those families on resume.
+            service = CatalogScanService(db, today=lambda: day, recover_families=interrupted or bool(asins))
             summary = await service.scan_account(account, asins)
-            await db.delete(checkpoint)
+            if not summary.failed_families:
+                await db.delete(checkpoint)
             await db.commit()
             return summary
         except Exception:

@@ -265,14 +265,14 @@ async def test_partial_progress_and_manual_rescan(account, session_factory, monk
     calls = []
 
     async def record(self, account, asins):
-        calls.append(asins)
+        calls.append((asins, self.recover_families))
         return scanner.ScanSummary(account_id=account.id)
 
     monkeypatch.setattr(scanner.CatalogScanService, "scan_account", record)
     await scanner._scan_account_by_id(acc.id, session_factory, scheduled=True)
     await scanner._scan_account_by_id(acc.id, session_factory)
     await scanner._scan_account_by_id(acc.id, session_factory, ["B0TEST0001"])
-    assert calls == [["B0TEST0002", "B0TEST0003"], None, ["B0TEST0001"]]
+    assert calls == [(["B0TEST0002", "B0TEST0003"], True), (None, False), (["B0TEST0001"], False)]
 
 
 @pytest.mark.asyncio
@@ -375,3 +375,40 @@ async def test_restart_before_family_pass_finishes_remaining_products_and_all_fa
     async with session_factory() as db:
         assert await scanner._recovery_account_ids(db) == []
         assert await db.get(scanner.CatalogScanCheckpoint, acc.id) is None
+
+
+@pytest.mark.asyncio
+async def test_failed_variation_keeps_checkpoint_until_the_family_check_succeeds(
+    account, session_factory, monkeypatch
+):
+    acc, _ = account
+    today = datetime.now(timezone.utc).date()
+    asins = ["B0TEST0001", "B0TEST0002", "B0TEST0003"]
+    async with session_factory() as db:
+        for asin in asins:
+            db.add(ListingQualitySnapshot(account_id=acc.id, asin=asin, snapshot_date=today, score=55))
+        db.add(scanner.CatalogScanCheckpoint(account_id=acc.id, snapshot_date=today))
+        await CatalogMonitorRepository(db).create_family_baseline_if_absent(acc.id, "PARENT", None, asins)
+        await db.commit()
+
+    calls = []
+
+    async def check(self, run, parent, *args, **kwargs):
+        calls.append(parent)
+        if len(calls) == 1:
+            raise RuntimeError("transient error")
+        return 0, 0
+
+    original = scanner.CatalogScanService.__init__
+
+    def offline(self, db, **kwargs):
+        original(self, db, client_factory=lambda *args: Client({}), **kwargs)
+
+    monkeypatch.setattr(scanner.CatalogScanService, "__init__", offline)
+    monkeypatch.setattr(scanner.CatalogScanService, "_check_family", check)
+    monkeypatch.setattr(scanner.CatalogScanService, "_relationships_only", lambda *args: None)
+    for expected in (1, 0, 0):
+        summary = await scanner._scan_account_by_id(acc.id, session_factory, scheduled=True)
+        assert summary.failed_families == expected
+        assert summary.scanned == 0
+    assert calls == ["PARENT", "PARENT"]
