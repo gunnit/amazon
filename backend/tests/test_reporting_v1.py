@@ -213,6 +213,26 @@ def test_provider_errors_are_not_empty_success(monkeypatch):
     other.close()
 
 
+@pytest.mark.parametrize("operation,status,temporary", [
+    ("create", 500, True), ("create", 502, True), ("create", 503, True), ("create", 504, True),
+    ("create", 400, False), ("create", 403, False), ("create", 501, False), ("retrieve", 502, False),
+])
+def test_only_transient_create_failures_can_defer_a_fresh_submission(monkeypatch, operation, status, temporary):
+    client = Source().client()
+    response = httpx.Response(status, text="private body", headers={"Retry-After": "1200"})
+    monkeypatch.setattr(client._client, "request", lambda *args, **kwargs: response)
+    monkeypatch.setattr(client, "_ensure_access_token", lambda: "test")
+    try:
+        with pytest.raises(AmazonAPIError) as exc:
+            client._request("POST", f"/adsApi/v1/{operation}/reports", profile_id=PROFILE)
+        assert (exc.value.error_code == "ADS_CREATE_TEMPORARY") is temporary
+        assert "private body" not in str(exc.value)
+        if temporary:
+            assert exc.value.retry_after == 1200
+    finally:
+        client.close()
+
+
 def test_french_marketplace_alias_is_country_bound():
     s = Source()
     s.kind = "sp_advertised_product"

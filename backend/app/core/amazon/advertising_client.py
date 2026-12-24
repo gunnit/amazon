@@ -432,7 +432,12 @@ class AdvertisingAPIClient:
             code = {401: "ADS_UNAUTHORIZED", 403: "ADS_UNAUTHORIZED", 410: "REPORT_EXPIRED"}.get(
                 response.status_code, "ADVERTISING_REQUEST_FAILED"
             )
-            raise AmazonAPIError(f"Reporting v1 returned HTTP {response.status_code} on {path}", error_code=code)
+            if method == "POST" and path == "/adsApi/v1/create/reports" and response.status_code in (500, 502, 503, 504):
+                code = "ADS_CREATE_TEMPORARY"
+            exc = AmazonAPIError(f"Reporting v1 returned HTTP {response.status_code} on {path}", error_code=code)
+            if code == "ADS_CREATE_TEMPORARY":
+                exc.retry_after = self._extract_retry_after(response)
+            raise exc
 
         # Signed report locations must never be included in journal errors.
         if not authenticated and not response.is_success and response.status_code != 429:

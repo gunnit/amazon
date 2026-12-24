@@ -54,6 +54,11 @@ def fetch_definition(
     link = ((definition.get("schema") or {}).get("link") or {}).get("resource")
     if not link:
         raise ValueError("product type definition has no schema link")
+    read_fields = getattr(client, "fetch_schema_fields", None)
+    if read_fields is not None:
+        required, names = read_fields(link)
+        return required_attributes_from_schema({"required": required}), names
+    # Offline fixture clients return a small, local schema.
     schema = client.fetch_json_schema(link)
     return required_attributes_from_schema(schema), sorted((schema.get("properties") or {}).keys())
 

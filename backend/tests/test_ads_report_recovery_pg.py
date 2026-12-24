@@ -355,11 +355,14 @@ class ThrottledReports(AmazonReports):
         return super().request_report(profile_id, report_type, date_range)
 
 
-async def test_throttled_submission_survives_rollback_and_retries_only_the_missing_format(accounts):
+@pytest.mark.parametrize("code", ["THROTTLED", "ADS_CREATE_TEMPORARY"])
+async def test_deferred_submission_survives_rollback_and_retries_only_the_missing_format(accounts, code):
     from app.services.extraction_runner import list_pending_advertising_account_ids
     sessions, (first, second) = accounts
-    client = ThrottledReports(1)
-    end = date.today()
+    client = ThrottledReports(1, code)
+    if code == "ADS_CREATE_TEMPORARY":
+        client.reporting_v1 = object()
+    end = datetime.now(timezone.utc).date()
     start = end - timedelta(days=30)
     await submit(sessions, first, client, start, end, rollback=True)
     async with sessions() as db:
@@ -368,6 +371,8 @@ async def test_throttled_submission_survives_rollback_and_retries_only_the_missi
         from app.models.advertising import AdvertisingReportRetry as Retry
         row = await db.scalar(select(Retry).where(Retry.account_id == first))
         assert row.attempts == 1
+        assert row.first_attempt_at is not None
+        assert row.transient_failures == int(code == "ADS_CREATE_TEMPORARY")
         assert row.retry_at > datetime.now(timezone.utc) + timedelta(minutes=38)
         row.retry_at = datetime.now(timezone.utc) - timedelta(seconds=1)
         await db.commit()
@@ -381,6 +386,61 @@ async def test_throttled_submission_survives_rollback_and_retries_only_the_missi
     assert await costs(sessions, first) == {end: 14}
     async with sessions() as db:
         assert first not in await list_pending_advertising_account_ids(db)
+        assert not await db.scalar(select(Retry).where(Retry.account_id == first))
+
+
+async def test_unified_temporary_failure_budget_survives_throttles_and_keeps_original_timestamp(accounts):
+    from app.models.advertising import AdvertisingReportRetry as Retry
+
+    sessions, (first, _) = accounts
+    end = datetime.now(timezone.utc).date()
+    client = ThrottledReports(20)
+    client.reporting_v1 = object()
+    await submit(sessions, first, client, end - timedelta(days=30), end)
+    original = None
+    failures = 0
+    for code in ["THROTTLED"] * 3 + ["ADS_CREATE_TEMPORARY"] * 3 + ["THROTTLED", "ADS_CREATE_TEMPORARY"]:
+        async with sessions() as db:
+            row = await db.scalar(select(Retry).where(Retry.account_id == first))
+            original = original or row.first_attempt_at
+            assert original is not None and original == row.first_attempt_at
+            assert row.transient_failures == failures
+            if failures == 3 and client.code == "ADS_CREATE_TEMPORARY":
+                assert row.retry_at > datetime.now(timezone.utc) + timedelta(minutes=58)
+            row.retry_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+            await db.commit()
+        client.code = code
+        failures += int(code == "ADS_CREATE_TEMPORARY")
+        await resume(sessions, first, client)
+    assert len(client.calls) == 9
+    async with sessions() as db:
+        assert not await db.scalar(select(Retry).where(Retry.account_id == first))
+
+
+@pytest.mark.parametrize("newer", [True, False])
+async def test_retry_only_skips_a_newer_completion_of_the_exact_window(accounts, newer):
+    from app.models.advertising import AdvertisingReportRetry as Retry
+
+    sessions, (first, _) = accounts
+    end = datetime.now(timezone.utc).date()
+    start = end - timedelta(days=30)
+    client = ThrottledReports(1, "ADS_CREATE_TEMPORARY")
+    client.reporting_v1 = object()
+    await submit(sessions, first, client, start, end)
+    async with sessions() as db:
+        row = await db.scalar(select(Retry).where(Retry.account_id == first))
+        row.retry_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+        for kind, lo, is_new in [("sp_campaigns", start, newer), ("sb_campaigns", start, True),
+                                 ("sp_campaigns", start + timedelta(days=1), True)]:
+            db.add(AdvertisingReportRequest(
+                account_id=first, profile_id=row.profile_id, report_type=kind, report_id=uuid4().hex,
+                start_date=lo, end_date=end, status="completed",
+                requested_at=row.first_attempt_at + timedelta(seconds=1 if is_new else -1),
+            ))
+        await db.commit()
+    await resume(sessions, first, client)
+    assert len(client.requests) == (0 if newer else 1)
+    async with sessions() as db:
         assert not await db.scalar(select(Retry).where(Retry.account_id == first))
 
 
@@ -413,7 +473,8 @@ async def test_deferred_report_rechecks_profile_and_limits_repeat_throttles(acco
         assert first not in await list_pending_advertising_account_ids(db)
 
 
-async def test_daily_throttle_does_not_sleep_in_the_transaction(accounts, monkeypatch):
+@pytest.mark.parametrize("status", [429, 502, 400])
+async def test_daily_http_failure_does_not_sleep_in_the_transaction(accounts, monkeypatch, status):
     from unittest.mock import Mock
     import httpx
     from app.core.amazon import advertising_client
@@ -422,18 +483,25 @@ async def test_daily_throttle_does_not_sleep_in_the_transaction(accounts, monkey
     sessions, (first, _) = accounts
     client = advertising_client.AdvertisingAPIClient("client", "secret", "refresh", "IT")
     monkeypatch.setattr(client, "_ensure_access_token", lambda: "test")
-    request = Mock(return_value=httpx.Response(429, headers={"Retry-After": "2400"}))
+    if status != 429:
+        client.configure_reporting("seller")
+        monkeypatch.setattr(client.reporting_v1, "resolve", lambda profile: "test-advertiser")
+    request = Mock(return_value=httpx.Response(status, headers={"Retry-After": "2400"}))
     monkeypatch.setattr(client._client, "request", request)
     sleep = Mock()
     monkeypatch.setattr(advertising_client.time, "sleep", sleep)
     try:
-        end = date.today()
+        end = datetime.now(timezone.utc).date()
         await submit(sessions, first, client, end - timedelta(days=30), end)
         sleep.assert_not_called()
         assert request.call_count == 1
         async with sessions() as db:
             retry = await db.scalar(select(Retry).where(Retry.account_id == first))
-            assert retry.retry_at > datetime.now(timezone.utc) + timedelta(minutes=38)
+            if status == 400:
+                assert retry is None
+            else:
+                assert retry.retry_at > datetime.now(timezone.utc) + timedelta(minutes=38)
+                assert retry.transient_failures == int(status == 502)
     finally:
         client.close()
 

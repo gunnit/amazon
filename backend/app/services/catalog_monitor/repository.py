@@ -8,6 +8,7 @@ from uuid import UUID
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import defer, load_only
 
 from app.models.catalog_monitor import (
     CatalogAnomaly,
@@ -34,6 +35,7 @@ class CatalogMonitorRepository:
     async def products_to_scan(self, account_id: UUID) -> list[Product]:
         result = await self.db.execute(
             select(Product)
+            .options(load_only(Product.asin, Product.sku, Product.main_keyword, Product.main_keyword_source))
             .where(Product.account_id == account_id, Product.is_active.is_(True))
             .order_by(Product.asin)
         )
@@ -217,8 +219,11 @@ class CatalogMonitorRepository:
     async def open_anomalies(
         self, account_id: UUID
     ) -> dict[tuple[str, str, str], CatalogAnomaly]:
+        """Scan index for resolving stale findings. Leave large JSON values in Postgres."""
         result = await self.db.execute(
-            select(CatalogAnomaly).where(
+            select(CatalogAnomaly)
+            .options(defer(CatalogAnomaly.baseline_value), defer(CatalogAnomaly.live_value))
+            .where(
                 CatalogAnomaly.account_id == account_id, CatalogAnomaly.status != "resolved"
             )
         )

@@ -9,6 +9,7 @@ from datetime import date, datetime, timezone
 
 import pytest
 import pytest_asyncio
+from sqlalchemy import inspect
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.models.amazon_account import AccountType, AmazonAccount
@@ -155,6 +156,22 @@ async def test_light_reads_for_catalogue_scale(db, account):
     assert list(await repo.baselines(account.id, ["B0TEST0002", "B0TEST0404"])) == ["B0TEST0002"]
     assert await repo.baselines(account.id, []) == {}
     assert sorted(await repo.baselines(account.id)) == ["B0TEST0001", "B0TEST0002"]
+
+
+@pytest.mark.asyncio
+async def test_scan_indexes_anomalies_without_loading_before_and_after_payloads(db, account):
+    repo = CatalogMonitorRepository(db)
+    anomaly, _ = await repo.open_or_touch_anomaly(
+        account.id, "B0TEST0001", "content_changed", "aplus", {"version": 1}, {"version": 2}, NOW
+    )
+    db.expunge(anomaly)
+    indexed = await repo.open_anomalies(account.id)
+    current = indexed[("B0TEST0001", "content_changed", "aplus")]
+    assert {"baseline_value", "live_value"} <= inspect(current).unloaded
+    await repo.resolve_anomaly(current, NOW)
+    assert current.status == "resolved"
+    await db.refresh(current, attribute_names=["baseline_value", "live_value"])
+    assert (current.baseline_value, current.live_value) == ({"version": 1}, {"version": 2})
 
 
 @pytest.mark.asyncio

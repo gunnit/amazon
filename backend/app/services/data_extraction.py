@@ -2552,9 +2552,15 @@ class DataExtractionService:
             if retry is not None and retry.retry_at > now:
                 self._ads_deferred.add(report_type)
                 return None
+            reusable = Receipt.status == "pending"
             if retry is not None:
+                # A parallel import can finish this exact window during the cooldown.
+                # Earlier refreshes must not satisfy a new request for restated metrics.
+                if retry.first_attempt_at is not None:
+                    reusable = or_(reusable, (Receipt.status == "completed") &
+                                   (Receipt.requested_at >= retry.first_attempt_at))
                 await journal.delete(retry)
-            existing = await journal.scalar(select(Receipt).where(*window, Receipt.status == "pending")
+            existing = await journal.scalar(select(Receipt).where(*window, reusable)
                                             .order_by(Receipt.requested_at.desc(), Receipt.id.desc()).limit(1))
             if existing is not None:
                 return existing
@@ -2589,26 +2595,34 @@ class DataExtractionService:
                     submit, profile_id=profile_id, report_type=report_type, date_range=(start_date, end_date),
                 )
             except (AmazonAPIError, httpx.HTTPError) as exc:
-                throttled = getattr(exc, "error_code", None) == "THROTTLED"
-                if not retry_only and not ((daily or unified) and throttled):
+                code = getattr(exc, "error_code", None)
+                throttled = code == "THROTTLED"
+                transient = code == "ADS_CREATE_TEMPORARY" or isinstance(exc, httpx.TransportError)
+                if not retry_only and not ((daily or unified) and throttled or unified and transient):
                     raise
-                # A 429 has no provider ID to poll. Commit this retry in the
-                # independent journal, even if the outer account sync rolls back.
+                # Without a provider ID, defer instead of immediately replaying a POST
+                # that Amazon may have accepted. Keep the journal independent of the sync.
                 attempts = retry.attempts + 1 if retry else 1
-                # A single LWA application may serve dozens of independent reports.
-                # Keep them eligible across the day, including explicit backfills.
-                shared_limit = unified and throttled
-                if attempts <= (96 if shared_limit else 3) and (throttled or isinstance(exc, httpx.HTTPError)):
-                    base_delay = min(900, 300 * attempts) if shared_limit else 900 * 2 ** (attempts - 1)
+                failures = (retry.transient_failures if retry else 0) + int(transient)
+                # Shared 429 cooldowns must not consume the three transient retries.
+                if attempts <= (96 if unified else 3) and (throttled or (transient and failures <= 3)):
+                    if unified and throttled:
+                        base_delay = min(900, 300 * attempts)
+                    else:
+                        base_delay = 900 * 2 ** ((failures if unified else attempts) - 1)
                     delay = max(base_delay, getattr(exc, "retry_after", None) or 0)
                     if delay <= 86400:
                         journal.add(Retry(account_id=account.id, profile_id=profile_id, report_type=report_type,
                                           start_date=start_date, end_date=end_date, attempts=attempts,
+                                          first_attempt_at=(retry and retry.first_attempt_at) or requested_at,
+                                          transient_failures=failures,
                                           retry_at=datetime.now(timezone.utc) + timedelta(seconds=delay)))
                         self._ads_deferred.add(report_type)
-                        logger.warning("Deferred Ads submission %s for account %s", report_type, account.id)
+                        logger.warning("Deferred Ads submission %s for account %s (%s, retry in %.0fs)",
+                                       report_type, account.id, code or type(exc).__name__, delay)
                         return None
-                logger.warning("Ads submission retries stopped for %s on account %s", report_type, account.id)
+                logger.warning("Ads submission retries stopped for %s on account %s (%s)",
+                               report_type, account.id, code or type(exc).__name__)
                 return None
             requested_at = getattr(client, "report_creation_times", {}).get(report_id, requested_at)
             await journal.execute(pg_insert(Receipt).values(

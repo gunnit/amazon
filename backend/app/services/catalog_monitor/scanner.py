@@ -44,6 +44,7 @@ from sqlalchemy import func, select
 from app.config import settings
 from app.core.exceptions import AmazonAPIError
 from app.models.amazon_account import AccountType, AmazonAccount
+from app.models.catalog_monitor import CatalogAnomaly, CatalogScanCheckpoint
 from app.models.listing_quality import ListingQualitySnapshot
 from app.models.product import Product
 from app.services.catalog_monitor.baselines import SOURCE_LIVE
@@ -131,6 +132,7 @@ class ScanSummary:
     aplus_read: int = 0
     listings_reasons: dict[str, int] = field(default_factory=dict)
     aplus_reasons: dict[str, int] = field(default_factory=dict)
+    failed_families: int = 0
 
     def record_reads(self, fetched: _Fetched) -> None:
         self.listings_read += int(fetched.listing_fetched)
@@ -293,6 +295,7 @@ class CatalogScanService:
         image_fetch: Optional[Callable[[str], Awaitable[bytes]]] = None,
         sleep: Callable[[float], None] = time.sleep,
         today: Callable[[], date] = date.today,
+        recover_families: bool = False,
     ):
         self.db = db
         self.repo = repo or CatalogMonitorRepository(db)
@@ -300,6 +303,7 @@ class CatalogScanService:
         self.image_fetch = image_fetch
         self.sleep = sleep
         self.today = today
+        self.recover_families = recover_families
         self.ptd = ProductTypeDefinitionService(db)
         self._catalog_calls = 0
 
@@ -309,6 +313,7 @@ class CatalogScanService:
         client = self.client_factory(account, organization)
         capability = await self.repo.capability(account.id)
         products = [p for p in await self.repo.products_to_scan(account.id) if p.asin]
+        family_scope = {p.asin for p in products} if self.recover_families else None
         if asins is not None:
             wanted = set(asins)
             products = [p for p in products if p.asin in wanted]
@@ -357,8 +362,12 @@ class CatalogScanService:
                 last_read = time.monotonic()
                 await self._scan_product(run, product, cached.pop(product.asin, None))
                 _progress(run.summary)
+        # A crash can occur after the last product commit and before any
+        # variation checks. Recover relationships for all affected families
+        # without downloading listings, images or A+ documents a second time.
         await self._check_families(
-            run, scanned={p.asin for p in products}, subset=asins is not None
+            run, scanned=family_scope if family_scope is not None else {p.asin for p in products},
+            subset=asins is not None and family_scope is None,
         )
         await self.db.commit()
 
@@ -672,26 +681,25 @@ class CatalogScanService:
         aplus_fetched: bool,
     ) -> tuple[int, int]:
         changes = diff_content(baseline, content) if baseline is not None else []
-        rows = run.open.setdefault(asin, {})
+        rows = run.open.get(asin, {})
         opened = resolved = 0
-        current: set[str] = set()
         # Carry-forward is for version continuity. It cannot confirm or clear an A+ alert.
         skip_aplus = not aplus_fetched or bool(baseline and baseline.aplus_snapshot and not content.aplus_snapshot)
         for change in changes:
             if change.field == "aplus" and skip_aplus:
                 continue
             name = change.field[:_FIELD_MAX_LENGTH]
-            current.add(name)
-            anomaly, is_new = await self.repo.open_or_touch_anomaly(
+            _, is_new = await self.repo.open_or_touch_anomaly(
                 run.account.id, asin, CONTENT_CHANGED, name, change.baseline, change.live, run.now
             )
-            rows[(CONTENT_CHANGED, name)] = anomaly
+            # Only untouched findings need resolving. Don't retain this
+            # product's before/after payloads through the family pass.
+            rows.pop((CONTENT_CHANGED, name), None)
             opened += int(is_new)
         for (kind, name), anomaly in list(rows.items()):
             if name == "aplus" and skip_aplus:
                 continue
-            if ((kind, name) == (CATALOG_MISSING, CATALOG_ITEM_FIELD)
-                    or (kind == CONTENT_CHANGED and name not in current)):
+            if (kind, name) == (CATALOG_MISSING, CATALOG_ITEM_FIELD) or kind == CONTENT_CHANGED:
                 await self.repo.resolve_anomaly(anomaly, run.now)
                 del rows[(kind, name)]
                 resolved += 1
@@ -758,6 +766,7 @@ class CatalogScanService:
                     )
                 await self.db.commit()
             except Exception as exc:  # noqa: BLE001 - one family never stops the scan
+                run.summary.failed_families += 1
                 run.summary.record_error(f"family {parent}", exc)
                 logger.warning("Variation check of %s failed: %s", parent, exc)
                 continue
@@ -897,18 +906,33 @@ async def _account_scan_lock(account_id: UUID, session_factory):
             raise
 
 
-async def _daily_remaining(db, account_id: UUID, day: date):
-    """Resume a daily run after another instance finished or was stopped."""
-    completed = set(await db.scalars(select(ListingQualitySnapshot.asin).where(
-        ListingQualitySnapshot.account_id == account_id,
+def _checked_today(day: date):
+    """A confirmed missing listing is an observation, never a quality score."""
+    start = datetime.combine(day, datetime.min.time(), tzinfo=timezone.utc)
+    scored = select(ListingQualitySnapshot.id).where(
+        ListingQualitySnapshot.account_id == Product.account_id,
+        ListingQualitySnapshot.asin == Product.asin,
         ListingQualitySnapshot.snapshot_date == day,
-    )))
-    if not completed:
+    ).exists()
+    missing = select(CatalogAnomaly.id).where(
+        CatalogAnomaly.account_id == Product.account_id,
+        CatalogAnomaly.asin == Product.asin,
+        CatalogAnomaly.kind == CATALOG_MISSING, CatalogAnomaly.field == CATALOG_ITEM_FIELD,
+        CatalogAnomaly.status != "resolved",
+        CatalogAnomaly.last_seen_at >= start, CatalogAnomaly.last_seen_at < start + timedelta(days=1),
+    ).exists()
+    return scored | missing
+
+
+async def _daily_remaining(db, account_id: UUID, day: date):
+    """Recheck durable progress under the per-account lock, including after restart."""
+    rows = (await db.execute(select(Product.asin, _checked_today(day)).where(
+        Product.account_id == account_id, Product.is_active.is_(True), Product.asin != "",
+    ))).all()
+    remaining = [asin for asin, checked in rows if not checked]
+    if remaining and len(remaining) == len(rows):
         return None  # full scan, including variation baseline discovery
-    active = set(await db.scalars(select(Product.asin).where(
-        Product.account_id == account_id, Product.is_active.is_(True),
-    )))
-    return sorted(active - completed) if active & completed else None
+    return sorted(remaining)
 
 
 async def _scan_account_by_id(
@@ -920,12 +944,28 @@ async def _scan_account_by_id(
         if account is None or not account.is_active:
             return None
         try:
-            if scheduled:
-                asins = await _daily_remaining(db, account_id, datetime.now(timezone.utc).date())
-                if asins == []:
-                    logger.info("Daily catalog scan already complete for %s", account_id)
-                    return ScanSummary(account_id=account_id)
-            return await CatalogScanService(db).scan_account(account, asins)
+            if not scheduled:
+                return await CatalogScanService(db).scan_account(account, asins)
+            day = datetime.now(timezone.utc).date()
+            asins = await _daily_remaining(db, account_id, day)
+            checkpoint = await db.get(CatalogScanCheckpoint, account_id)
+            interrupted = checkpoint is not None and checkpoint.snapshot_date == day
+            if asins == [] and not interrupted:
+                logger.info("Daily catalog scan already complete for %s", account_id)
+                return ScanSummary(account_id=account_id)
+            if checkpoint is None:
+                checkpoint = CatalogScanCheckpoint(account_id=account_id)
+                db.add(checkpoint)
+            checkpoint.snapshot_date = day
+            await db.commit()
+            # An earlier worker can have committed only some products before
+            # checkpoints were introduced. Include those families on resume.
+            service = CatalogScanService(db, today=lambda: day, recover_families=interrupted or bool(asins))
+            summary = await service.scan_account(account, asins)
+            if not summary.failed_families:
+                await db.delete(checkpoint)
+            await db.commit()
+            return summary
         except Exception:
             try:
                 await db.rollback()
@@ -982,7 +1022,24 @@ async def _scheduled_account_ids(db) -> list[UUID]:
     return ids if allowed is None else [i for i in ids if i in allowed]
 
 
-def run_catalog_scan_all() -> dict:
+async def _recovery_account_ids(db) -> list[UUID]:
+    # Skip completed accounts before claiming them, preserving their scan summaries.
+    ids = await _scheduled_account_ids(db)
+    if not ids:
+        return []
+    day = datetime.now(timezone.utc).date()
+    products = select(Product.account_id).where(
+        Product.account_id.in_(ids), Product.is_active.is_(True), Product.asin != "",
+        ~_checked_today(day),
+    )
+    interrupted = select(CatalogScanCheckpoint.account_id).where(
+        CatalogScanCheckpoint.account_id.in_(ids), CatalogScanCheckpoint.snapshot_date == day,
+    )
+    pending = set(await db.scalars(products.union(interrupted)))
+    return [account_id for account_id in ids if account_id in pending]
+
+
+def run_catalog_scan_all(*, recovery: bool = False) -> dict:
     """Scheduler entry (and its Celery twin): the daily scan; never raises.
 
     Does nothing unless CATALOG_SCAN_ENABLED; then scans the active accounts of
@@ -992,10 +1049,15 @@ def run_catalog_scan_all() -> dict:
     if not settings.CATALOG_SCAN_ENABLED:
         logger.info("Catalog monitor scan skipped: CATALOG_SCAN_ENABLED is off")
         return {"status": "disabled", "accounts": 0, "records": 0}
+    now = datetime.now(timezone.utc)
+    if recovery and (now.hour, now.minute) < (settings.CATALOG_SCAN_HOUR_UTC, settings.CATALOG_SCAN_MINUTE_UTC):
+        return {"status": "skipped", "accounts": 0, "records": 0}
     try:
         issues = []
 
         async def scan(account_id, factory):
+            if recovery and datetime.now(timezone.utc).date() != now.date():
+                return 0
             count = await _scheduled_scan_one(account_id, factory)
             state = scan_state(account_id)
             summary = state.get("summary") or {}
@@ -1004,9 +1066,9 @@ def run_catalog_scan_all() -> dict:
             return count
 
         result = _run_per_account_job(
-            "Catalog monitor scan",
+            "Catalog monitor recovery" if recovery else "Catalog monitor scan",
             scan,
-            _scheduled_account_ids,
+            _recovery_account_ids if recovery else _scheduled_account_ids,
             lock=_CATALOG_SCAN_LOCK,
         )
         if issues:

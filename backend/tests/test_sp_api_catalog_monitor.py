@@ -390,6 +390,51 @@ def test_fetch_json_schema_uses_httpx_get(monkeypatch):
     assert seen == {"url": "https://example.test/schema.json", "timeout": 30}
 
 
+def test_scan_streams_only_top_level_schema_fields(monkeypatch):
+    from contextlib import contextmanager
+
+    import httpx
+
+    from app.services.catalog_monitor.ptd import fetch_definition
+
+    client = _make_client()
+    url = "https://example.test/schema.json"
+    monkeypatch.setattr(client, "get_product_type_definition", lambda *a, **kw: {
+        "schema": {"link": {"resource": url}}
+    })
+    monkeypatch.setattr(client, "fetch_json_schema", lambda *a: pytest.fail("loaded entire schema"))
+    schema = {
+        "properties": {
+            "title": {"properties": {"nested": {}}, "required": ["nested"]},
+            "brand": {"enum": ["large payload"] * 20000},
+        },
+        "required": ["title", "purchasable_offer", "brand", "title"],
+        "allOf": [{"required": ["conditional"]}],
+    }
+    raw = json.dumps(schema).encode()
+
+    class Response:
+        def raise_for_status(self):
+            pass
+
+        def iter_bytes(self, chunk_size):
+            assert 0 < chunk_size <= 65536
+            for i in range(0, len(raw), 317):
+                yield raw[i:i + 317]
+
+    @contextmanager
+    def stream(method, link, **kwargs):
+        assert (method, link) == ("GET", url)
+        yield Response()
+
+    monkeypatch.setattr(httpx, "stream", stream)
+    assert fetch_definition(client, "TESTTYPE") == (["brand", "title"], ["brand", "title"])
+    # Never save partial names if the connection dies after the required array.
+    raw = raw[:-1]
+    with pytest.raises(ValueError):
+        fetch_definition(client, "TESTTYPE")
+
+
 def test_get_aplus_publish_record_count(monkeypatch):
     client = _make_client()
     fake = _install(

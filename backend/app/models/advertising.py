@@ -33,7 +33,7 @@ class AdvertisingReportRequest(Base):
 
 
 class AdvertisingReportRetry(Base):
-    """Daily Ads submissions throttled before Amazon assigned a report ID."""
+    """Ads submissions deferred before the worker received a report ID."""
     __tablename__ = "advertising_report_retries"
 
     account_id: Mapped[uuid.UUID] = mapped_column(
@@ -45,6 +45,8 @@ class AdvertisingReportRetry(Base):
     end_date: Mapped[date] = mapped_column(Date, primary_key=True)
     retry_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
     attempts: Mapped[int] = mapped_column(Integer, nullable=False)
+    first_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    transient_failures: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
 
 
 class AdvertisingCampaign(Base):
