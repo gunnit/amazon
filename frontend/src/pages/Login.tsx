@@ -128,6 +128,11 @@ export default function Login() {
             </p>
           )}
         </form>
+        <p className="text-center text-sm text-muted-foreground">
+          <a href="https://niuexa.ai/" className="underline underline-offset-4 hover:text-foreground">
+            Powered by Niuexa
+          </a>
+        </p>
       </div>
     </AuthLayout>
   )
